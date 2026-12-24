@@ -181,10 +181,32 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
       inflate_bounds = math::max(inflate_bounds, bl_material->inflate_bounds);
     }
 
+    if (GPU_material_flag_get(gpu_material, GPU_MATFLAG_OUTLINE)) {
+      inst_.outline.set_has_outline_materials(true);
+    }
+
     inst_.cryptomatte.sync_material(bl_material);
   }
 
+  bool has_sss_material = false;
+  bool has_rt_thickness_material = false;
+  for (GPUMaterial *gpu_material : gpu_materials) {
+    if (gpu_material == nullptr) {
+      continue;
+    }
+    has_sss_material |= GPU_material_flag_get(gpu_material, GPU_MATFLAG_SUBSURFACE);
+    has_rt_thickness_material |= GPU_material_flag_get(gpu_material,
+                                                       GPU_MATFLAG_SUBSURFACE_RT_THICKNESS);
+  }
+
   inst_.cryptomatte.sync_object(ob_handle);
+  if (ob_handle.object->type == OB_MESH) {
+    inst_.outline.sync_object(ob_handle.object, ob_handle.res_handle);
+    if (has_sss_material || has_rt_thickness_material) {
+      inst_.rt_thickness.sync_mesh_object(ob_handle, has_rt_thickness_material);
+    }
+  }
+  inst_.portals.sync_object(ob_handle, materials);
 
   inst_.shadows.sync_object(ob_handle,
                             is_alpha_blend,

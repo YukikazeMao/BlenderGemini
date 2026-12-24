@@ -91,6 +91,7 @@ void ShadingView::render()
   GPU_debug_group_begin(name_);
 
   /* Needs to be before anything else because it query its own gbuffer. */
+  inst_.portals.set_view(render_view_, extent_);
   inst_.planar_probes.set_view(render_view_, extent_);
 
   /* Hand off gsplat compute workload for the current view before draws. */
@@ -103,9 +104,10 @@ void ShadingView::render()
                       GPU_ATTACHMENT_TEXTURE(rbufs.combined_tx));
 
   const bool with_raycast = inst_.pipelines.has_raycast;
+  const bool with_prepass_normal = with_raycast || inst_.outline.enabled();
   prepass_fb_.ensure(
       GPU_ATTACHMENT_TEXTURE(rbufs.depth_tx),
-      with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) : GPU_ATTACHMENT_NONE,
+      with_prepass_normal ? GPU_ATTACHMENT_TEXTURE(rbufs.prepass_normal_tx) : GPU_ATTACHMENT_NONE,
       with_raycast ? GPU_ATTACHMENT_TEXTURE(rbufs.object_id_tx) : GPU_ATTACHMENT_NONE,
       GPU_ATTACHMENT_TEXTURE(rbufs.vector_tx));
 
@@ -127,9 +129,15 @@ void ShadingView::render()
   /* TODO: Clear using GPU_framebuffer. */
   float4 clear_velocity = float4(inst_.velocity.camera_has_motion() ? VELOCITY_INVALID : 0.0f);
   GPU_texture_clear(rbufs.vector_tx, GPU_DATA_FLOAT, &clear_velocity);
+  if (with_prepass_normal) {
+    rbufs.prepass_normal_tx.clear(float4(0.0f));
+  }
   if (with_raycast) {
     rbufs.object_id_tx.clear(uint4(0));
-    rbufs.prepass_normal_tx.clear(float4(0.0f));
+  }
+  if (inst_.outline.enabled()) {
+    rbufs.outline_color_tx.clear(float4(0.0f));
+    rbufs.outline_info_tx.clear(uint4(0));
   }
 
   GPU_framebuffer_bind(combined_fb_);
@@ -156,6 +164,8 @@ void ShadingView::render()
 
   inst_.pipelines.background.render(render_view_, combined_fb_);
 
+  inst_.outline.render(render_view_, extent_, rbufs.combined_tx);
+
   inst_.gbuffer.release();
 
   inst_.volume.draw_compute(main_view_, extent_);
@@ -175,6 +185,7 @@ void ShadingView::render()
   inst_.volume_probes.viewport_draw(render_view_, combined_fb_);
   inst_.sphere_probes.viewport_draw(render_view_, combined_fb_);
   inst_.planar_probes.viewport_draw(render_view_, combined_fb_);
+  inst_.ddgi.draw_debug(render_view_, combined_fb_);
 
   gpu::Texture *combined_final_tx = render_postfx(rbufs.combined_tx);
   inst_.film.accumulate(jitter_view_, combined_final_tx);

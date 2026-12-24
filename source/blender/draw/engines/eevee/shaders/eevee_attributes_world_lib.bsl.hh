@@ -40,9 +40,9 @@ float4 attr_load_color(WorldPoint /*point*/, float4 /*attr*/, int /*index*/)
 {
   return float4(0);
 }
-float3 attr_load_uv(WorldPoint /*point*/, float3 /*attr*/, int /*index*/)
+float3 attr_load_uv(WorldPoint point, float3 /*attr*/, int /*index*/)
 {
-  return float3(0);
+  return point.uv;
 }
 
 /** \} */

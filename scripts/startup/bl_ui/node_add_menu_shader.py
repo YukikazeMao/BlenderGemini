@@ -207,6 +207,11 @@ class NODE_MT_shader_node_output_base(node_add_menu.NodeMenu):
         )
         self.node_operator(
             layout,
+            "ShaderNodeOutlineControl",
+            poll=object_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
             "ShaderNodeOutputWorld",
             poll=world_shader_nodes_poll(context),
         )
@@ -314,6 +319,11 @@ class NODE_MT_shader_node_shader_base(node_add_menu.NodeMenu):
         )
         self.node_operator(
             layout,
+            "ShaderNodeGLSLNPR",
+            poll=object_eevee_shader_nodes_poll(context),
+        )
+        self.node_operator(
+            layout,
             "ShaderNodeSubsurfaceScattering",
             poll=object_material_shader_nodes_poll(context),
         )
@@ -389,6 +399,7 @@ class NODE_MT_shader_node_texture_base(node_add_menu.NodeMenu):
     def draw(self, _context):
         layout = self.layout
 
+        self.node_operator(layout, "ShaderNodeLightProjection")
         self.node_operator(layout, "ShaderNodeTexBrick")
         self.node_operator(layout, "ShaderNodeTexChecker")
         self.node_operator(layout, "ShaderNodeTexEnvironment")
@@ -539,6 +550,8 @@ class NODE_MT_shader_node_utilities_base(node_add_menu.NodeMenu):
         if cycles_shader_nodes_poll(context):
             layout.separator()
             self.node_operator(layout, "ShaderNodeScript")
+        if eevee_shader_nodes_poll(context):
+            self.node_operator(layout, "ShaderNodeGLSLFunction")
 
         self.draw_assets_for_catalog(layout, self.bl_label)
 

@@ -167,6 +167,36 @@ class DATA_PT_EEVEE_light_distance(DataButtonsPanel, Panel):
         layout.prop(light, "cutoff_distance", text="Distance")
 
 
+class DATA_PT_EEVEE_light_falloff(DataButtonsPanel, Panel):
+    bl_label = "自定义衰减"
+    bl_parent_id = "DATA_PT_EEVEE_light"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        light = context.light
+        engine = context.engine
+        return (light and light.type != 'SUN') and (engine in cls.COMPAT_ENGINES)
+
+    def draw_header(self, context):
+        light = context.light
+        self.layout.prop(light, "use_custom_falloff", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        light = context.light
+        layout.use_property_split = True
+
+        col = layout.column()
+        col.enabled = light.use_custom_falloff
+        col.prop(light, "falloff_strength", text="强度")
+
+        sub = layout.column()
+        sub.enabled = light.use_custom_falloff and (light.falloff_strength < 0.999)
+        sub.prop(light, "falloff_reference_distance", text="参考距离")
+
+
 class DATA_PT_EEVEE_light_shadow(DataButtonsPanel, Panel):
     bl_label = "Shadow"
     bl_parent_id = "DATA_PT_EEVEE_light"
@@ -230,6 +260,9 @@ class DATA_PT_EEVEE_light_influence(DataButtonsPanel, Panel):
         sub = col.column(align=True)
         sub.active = ob is None or ob.visible_volume_scatter
         sub.prop(light, "volume_factor", text="Volume Scatter", text_ctxt=i18n_contexts.id_id)
+
+        col.separator()
+        col.prop(light, "indirect_factor", text="间接光")
 
 
 class DATA_PT_spot(DataButtonsPanel, Panel):
@@ -305,6 +338,7 @@ classes = (
     DATA_PT_EEVEE_light_shadow,
     DATA_PT_EEVEE_light_influence,
     DATA_PT_EEVEE_light_distance,
+    DATA_PT_EEVEE_light_falloff,
     DATA_PT_light_animation,
     DATA_PT_custom_props_light,
 )

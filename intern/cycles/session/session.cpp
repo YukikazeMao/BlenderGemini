@@ -336,9 +336,26 @@ RenderWork Session::run_update_for_next_iteration()
 
   /* Update denoiser settings. */
   {
-    const DenoiseParams denoise_params = scene->integrator->get_denoise_params();
+    DenoiseParams denoise_params = scene->integrator->get_denoise_params();
+    if (scene->camera != nullptr && scene->camera->get_aperturesize() > 0.0f) {
+      denoise_params.use_dof = true;
+      const float focal_dist = max(scene->camera->get_focaldistance(), 1e-5f);
+      denoise_params.dof_focal_distance = focal_dist;
+      if (scene->camera->get_camera_type() == CAMERA_PERSPECTIVE) {
+        const float tan_half_fov = max(tanf(0.5f * scene->camera->get_fov()), 1e-4f);
+        denoise_params.dof_coc_scale = 0.5f * scene->camera->get_aperturesize() /
+                                       (focal_dist * tan_half_fov);
+      }
+      else {
+        denoise_params.dof_coc_scale = 0.5f * scene->camera->get_aperturesize() / focal_dist;
+      }
+    }
     path_trace_->set_denoiser_params(denoise_params);
   }
+
+  /* Notify path tracer if EEVEE DepthOfField takeover is enabled. */
+  path_trace_->set_eevee_dof_enabled(scene->camera != nullptr &&
+                                     scene->camera->get_use_ignore_dof());
 
   /* Update adaptive sampling. */
   {
@@ -721,6 +738,13 @@ bool Session::update_scene(const bool reset_samples)
   /* When multiple tiles are used SAMPLE_COUNT pass is used to keep track of possible partial
    * tile results. */
   scene->film->set_use_sample_count(tile_manager_.has_multiple_tiles());
+
+  /* Re-evaluate DLSS pixel jitter when camera DOF changes. */
+  if (scene->camera->is_modified() && scene->integrator->get_use_denoise() &&
+      scene->integrator->get_denoiser_type() == DENOISER_DLSS)
+  {
+    scene->integrator->tag_use_pixel_jitter_modified();
+  }
 
   const bool reset = scene->need_reset(false);
 

@@ -23,6 +23,10 @@
 
 #include "draw_pass.hh"
 
+namespace blender {
+struct Image;
+}
+
 namespace blender::eevee {
 
 using namespace draw;
@@ -57,13 +61,26 @@ class DepthOfField {
 
   /** Input/Output texture references. */
   gpu::Texture *input_color_tx_ = nullptr;
+  gpu::Texture *input_depth_tx_ = nullptr;
+  gpu::Texture *input_velocity_tx_ = nullptr;
   gpu::Texture *output_color_tx_ = nullptr;
+  gpu::Texture *post_denoise_linear_depth_tx_ = nullptr;
+  TextureFromPool post_denoise_depth_tx_ = {"dof_post_denoise_depth"};
+  Framebuffer depth_convert_fb_ = {"dof_depth_convert"};
+  PassSimple depth_convert_ps_ = {"DepthFromLinear"};
 
   /** Bokeh LUT precompute pass. */
   TextureFromPool bokeh_gather_lut_tx_ = {"dof_bokeh_gather_lut"};
   TextureFromPool bokeh_resolve_lut_tx_ = {"dof_bokeh_resolve_lut"};
   TextureFromPool bokeh_scatter_lut_tx_ = {"dof_bokeh_scatter_lut"};
   PassSimple bokeh_lut_ps_ = {"BokehLut"};
+
+  /** Custom RGB bokeh image kernel. */
+  Texture custom_bokeh_tx_ = {"dof_custom_bokeh"};
+  Texture custom_bokeh_fallback_tx_ = {"dof_custom_bokeh_fallback"};
+  const blender::Image *custom_bokeh_image_ = nullptr;
+  int2 custom_bokeh_image_size_ = int2(0);
+  bool use_custom_bokeh_ = false;
 
   /** Outputs half-resolution color and Circle Of Confusion. */
   TextureFromPool setup_coc_tx_ = {"dof_setup_coc"};
@@ -184,6 +201,11 @@ class DepthOfField {
               gpu::Texture **output_tx,
               DepthOfFieldBuffer &dof_buffer);
 
+  bool render_post_denoise(View &view,
+                           gpu::Texture *input_color_tx,
+                           gpu::Texture *linear_depth_tx,
+                           gpu::Texture *output_color_tx);
+
   bool postfx_enabled() const
   {
     return fx_radius_ > 0.0f;
@@ -194,8 +216,17 @@ class DepthOfField {
     return enabled_;
   }
 
+  /* Pure EEVEE post-FX mode when driven by Cycles (disable jitter split, scale max CoC for
+   * progressive viewport divider while keeping native `scene->eevee.bokeh_max_size`). */
+  void set_external_postfx_scale(const float res_scale)
+  {
+    do_jitter_ = false;
+    fx_max_coc_ = max_ff(1.0f, fx_max_coc_ * res_scale);
+  }
+
  private:
   void bokeh_lut_pass_sync();
+  void custom_bokeh_sync(const blender::Image *image);
   void setup_pass_sync();
   void stabilize_pass_sync();
   void downsample_pass_sync();
@@ -207,6 +238,12 @@ class DepthOfField {
   void scatter_pass_sync();
   void hole_fill_pass_sync();
   void resolve_pass_sync();
+  void depth_convert_pass_sync();
+  void render_internal(View &view,
+                       gpu::Texture **input_tx,
+                       gpu::Texture **output_tx,
+                       DepthOfFieldBuffer &dof_buffer,
+                       bool force_no_history);
 
   /**
    * Similar to #Film::update_sample_table()

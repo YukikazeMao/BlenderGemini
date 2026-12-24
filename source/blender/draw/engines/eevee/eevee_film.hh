@@ -127,6 +127,11 @@ class Film {
   void sync();
   void end_sync();
 
+  void invalidate_history()
+  {
+    data_.use_history = false;
+  }
+
   const FilmData &get_data()
   {
     return data_;

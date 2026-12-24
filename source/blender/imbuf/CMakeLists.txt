@@ -21,6 +21,7 @@ set(SRC
   intern/colormanagement.cc
   intern/colormanagement_inline.h
   intern/conversion.cc
+  intern/custom_lut.cc
   intern/filetype.cc
   intern/filter.cc
   intern/format_avif.cc

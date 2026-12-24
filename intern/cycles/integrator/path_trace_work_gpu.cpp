@@ -107,6 +107,7 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
       num_queued_paths_(device, "num_queued_paths", MEM_READ_WRITE, MEM_FLAG_NO_HOST_FALLBACK),
       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
       display_rgba_half_(device, "display buffer half", MEM_READ_WRITE),
+      depth_readback_buf_(device, "post_dof_depth_readback", MEM_READ_WRITE),
       max_num_paths_(0),
       min_num_active_main_paths_(0),
       max_active_main_path_index_(0)
@@ -1162,6 +1163,55 @@ void PathTraceWorkGPU::get_render_tile_film_pixels(const PassAccessor::Destinati
   const PassAccessorGPU pass_accessor(queue_.get(), pass_access_info, kfilm.exposure, num_samples);
 
   pass_accessor.get_render_tile_pixels(buffers_.get(), effective_buffer_params, destination);
+}
+
+bool PathTraceWorkGPU::copy_depth_pass_to_host(float *dst_depth,
+                                               const int dst_width,
+                                               const int dst_height)
+{
+  if (device_->have_error() || !buffers_->buffer.device_pointer || dst_depth == nullptr) {
+    return false;
+  }
+
+  const BufferPass *depth_pass = effective_buffer_params_.find_pass(PASS_DEPTH, PassMode::NOISY);
+  if (depth_pass == nullptr || depth_pass->offset == PASS_UNUSED) {
+    return false;
+  }
+
+  const int w = effective_buffer_params_.window_width;
+  const int h = effective_buffer_params_.window_height;
+  const int offset_y = (effective_buffer_params_.full_y + effective_buffer_params_.window_y) -
+                       (effective_big_tile_params_.full_y + effective_big_tile_params_.window_y);
+  if (w <= 0 || h <= 0 || w != dst_width || offset_y < 0 || offset_y + h > dst_height) {
+    return false;
+  }
+
+  const size_t needed = size_t(w) * h;
+  if (depth_readback_buf_.size() < needed || !depth_readback_buf_.device_pointer) {
+    depth_readback_buf_.alloc(needed);
+    queue_->zero_to_device(depth_readback_buf_);
+  }
+  if (!depth_readback_buf_.device_pointer) {
+    return false;
+  }
+
+  PassAccessor::PassAccessInfo pass_access_info(*depth_pass);
+  pass_access_info.use_sample_count = false;
+  const PassAccessorGPU pass_accessor(queue_.get(), pass_access_info, 1.0f, 1);
+
+  PassAccessor::Destination destination(PASS_DEPTH, PassMode::NOISY);
+  destination.d_pixels = depth_readback_buf_.device_pointer;
+  destination.num_components = 1;
+  destination.pixel_stride = 1;
+
+  pass_accessor.get_render_tile_pixels(buffers_.get(), effective_buffer_params_, destination);
+  queue_->copy_from_device(depth_readback_buf_);
+  queue_->synchronize();
+
+  memcpy(dst_depth + int64_t(offset_y) * dst_width,
+         depth_readback_buf_.data(),
+         needed * sizeof(float));
+  return true;
 }
 
 int PathTraceWorkGPU::adaptive_sampling_converge_filter_count_active(const float threshold,

@@ -1,0 +1,36 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#pragma once
+
+#include "gpu_shader_compat.hh"
+
+#include "eevee_defines.hh"
+
+namespace eevee::light {
+
+struct CookiePack {
+  [[sampler(0)]] sampler2D src_tx;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2DArray dst_tx;
+  [[push_constant]] const int dst_layer;
+};
+
+[[compute, local_size(LIGHT_COOKIE_PACK_GROUP_SIZE, LIGHT_COOKIE_PACK_GROUP_SIZE)]]
+void cookie_pack_main([[resource_table]] CookiePack &srt,
+                      [[global_invocation_id]] const uint3 global_id)
+{
+  int2 dst_size = imageSize(srt.dst_tx).xy;
+  int2 texel = int2(global_id.xy);
+  if (texel.x >= dst_size.x || texel.y >= dst_size.y) {
+    return;
+  }
+
+  float2 uv = (float2(texel) + 0.5f) / float2(dst_size);
+  float4 color = textureLod(srt.src_tx, uv, 0.0f);
+  imageStore(srt.dst_tx, int3(texel, srt.dst_layer), color);
+}
+
+PipelineCompute cookie_pack(cookie_pack_main);
+
+}  // namespace eevee::light

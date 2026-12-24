@@ -71,6 +71,7 @@ enum GPUNodeTag {
   GPU_NODE_TAG_AOV = (1 << 4),
   GPU_NODE_TAG_FUNCTION = (1 << 5),
   GPU_NODE_TAG_COMPOSITOR = (1 << 6),
+  GPU_NODE_TAG_OUTLINE = (1 << 7),
 };
 
 ENUM_OPERATORS(GPUNodeTag)
@@ -79,6 +80,10 @@ struct GPUNode {
   GPUNode *next, *prev;
 
   const char *name;
+  char custom_name[128];
+  char dependency_name[128];
+  eGPUCustomNodeDependencyFlag dependency_flags;
+  bool use_static_function;
 
   /* Internal flag to mark nodes during pruning */
   GPUNodeTag tag;
@@ -199,6 +204,7 @@ struct GPUNodeGraph {
   GPUNodeLink *outlink_thickness;
   /* List of GPUNodeGraphOutputLink */
   ListBaseT<GPUNodeGraphOutputLink> outlink_aovs;
+  GPUNodeLink *outlink_outline;
   /* List of GPUNodeGraphFunctionLink */
   ListBaseT<GPUNodeGraphFunctionLink> material_functions;
   /* List of GPUNodeGraphOutputLink */

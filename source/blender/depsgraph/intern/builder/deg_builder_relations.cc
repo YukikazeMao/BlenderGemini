@@ -772,6 +772,14 @@ void DepsgraphRelationBuilder::build_object(Object *object)
     add_relation(local_transform_key, parent_transform_key, "ObLocal -> ObParent");
   }
 
+  /* EEVEE Picture-in-Picture / Ray Portal target. */
+  if (object->portal_target != nullptr && object->portal_target != object) {
+    build_object(object->portal_target);
+    add_relation(ComponentKey(&object->portal_target->id, NodeType::TRANSFORM),
+                 ComponentKey(&object->id, NodeType::PARAMETERS),
+                 "Portal Target Transform -> Object Parameters");
+  }
+
   add_relation(OperationKey{&object->id, NodeType::INSTANCING, OperationCode::INSTANCE_GEOMETRY},
                OperationKey{&object->id, NodeType::INSTANCING, OperationCode::INSTANCE},
                "Instance Geometry -> Geometry");
@@ -1076,10 +1084,12 @@ void DepsgraphRelationBuilder::build_object_data_light(Object *object)
   Light *lamp = id_cast<Light *>(object->data);
   build_light(lamp);
   ComponentKey lamp_parameters_key(&lamp->id, NodeType::PARAMETERS);
+  ComponentKey lamp_shading_key(&lamp->id, NodeType::SHADING);
   ComponentKey object_parameters_key(&object->id, NodeType::PARAMETERS);
   add_relation(lamp_parameters_key, object_parameters_key, "Light -> Object");
   OperationKey object_shading_key(&object->id, NodeType::SHADING, OperationCode::SHADING);
   add_relation(lamp_parameters_key, object_shading_key, "Light -> Object Shading");
+  add_relation(lamp_shading_key, object_shading_key, "Light Shading -> Object Shading");
 }
 
 void DepsgraphRelationBuilder::build_object_data_lightprobe(Object *object)
@@ -3009,6 +3019,12 @@ void DepsgraphRelationBuilder::build_light(Light *lamp)
         &lamp->nodetree->id, NodeType::NTREE_OUTPUT, OperationCode::NTREE_OUTPUT);
     add_relation(ntree_key, shading_key, "NTree->Light Parameters");
     build_nested_nodetree(&lamp->id, lamp->nodetree);
+  }
+
+  if (lamp->style_image != nullptr) {
+    build_id(id_cast<ID *>(lamp->style_image));
+    ComponentKey image_key(&lamp->style_image->id, NodeType::PARAMETERS);
+    add_relation(image_key, shading_key, "Light Style Image");
   }
 }
 

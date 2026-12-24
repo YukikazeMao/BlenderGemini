@@ -56,7 +56,7 @@ void surf_world([[resource_table]] KernelGlobals &kg,
   sd.N = view.normal_view_to_world(view.view_incident_vector(interp.P));
   sd.Ng = sd.N;
   sd.P = -sd.N;
-  attrib_load(WorldPoint{sd.P});
+  attrib_load(WorldPoint{sd.P, float3(0.0f)});
 
   nodetree_surface(kg, sd, 0.0f);
 

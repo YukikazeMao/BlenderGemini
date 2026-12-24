@@ -86,6 +86,7 @@ enum eGPUMaterialFlag {
   GPU_MATFLAG_LIGHTING = (1 << 12),
   GPU_MATFLAG_LIGHT_ATTRIBUTE = (1 << 13),
   GPU_MATFLAG_SHADOW_OFFSET = (1 << 14),
+  GPU_MATFLAG_RAY_PORTAL = (1 << 15),
 
   GPU_MATFLAG_VOLUME_SCATTER = (1 << 16),
   GPU_MATFLAG_VOLUME_ABSORPTION = (1 << 17),
@@ -106,10 +107,36 @@ enum eGPUMaterialFlag {
   /* Signals scene time use. */
   GPU_MATFLAG_SCENE_TIME = (1 << 25),
 
+  /* Signals the material needs Eevee direct-light resources for GLSL Function helper access. */
+  GPU_MATFLAG_GLSL_LIGHT_ACCESS = (1 << 26),
+  GPU_MATFLAG_LIGHTPROBE_ACCESS = (1 << 27),
+  GPU_MATFLAG_OUTLINE = (1 << 28),
+
   /* Tells the render engine the material was just compiled or updated. */
   GPU_MATFLAG_UPDATED = (1 << 29),
+
+  /* Signals that the material uses hardware ray-traced geometric thickness for SSS. */
+  GPU_MATFLAG_SUBSURFACE_RT_THICKNESS = (1 << 30),
 };
 ENUM_OPERATORS(eGPUMaterialFlag);
+
+enum eGPUCustomNodeDependencyFlag {
+  GPU_CUSTOM_NODE_DEPENDENCY_NONE = 0,
+  GPU_CUSTOM_NODE_DEPENDENCY_GLSL_GEOMETRY_HELPERS = (1 << 0),
+  GPU_CUSTOM_NODE_DEPENDENCY_GLSL_LIGHTPROBE_HELPERS = (1 << 1),
+};
+ENUM_OPERATORS(eGPUCustomNodeDependencyFlag);
+
+inline constexpr const char *GPU_GLSL_FUNCTION_GEOMETRY_HELPER_FILENAME =
+    "__glsl_function_geometry_helpers.glsl";
+inline constexpr const char *GPU_GLSL_FUNCTION_LIGHTPROBE_HELPER_FILENAME =
+    "__glsl_function_lightprobe_helpers.glsl";
+
+struct GPUMaterialGeneratedSource {
+  std::string filename;
+  Vector<std::string> dependencies;
+  std::string content;
+};
 
 using GPUCodegenCallbackFn = void (*)(void *thunk,
                                       GPUMaterial *mat,
@@ -677,6 +704,23 @@ bool GPU_stack_link(GPUMaterial *mat,
                     GPUNodeStack *in,
                     GPUNodeStack *out,
                     ...);
+bool GPU_stack_link_custom(GPUMaterial *material,
+                           const bNode *bnode,
+                           StringRefNull name,
+                           StringRefNull dependency_name,
+                           eGPUCustomNodeDependencyFlag dependency_flags,
+                           GPUNodeStack *in,
+                           GPUNodeStack *out);
+
+void GPU_material_generated_source_add(GPUMaterial *material,
+                                       StringRefNull filename,
+                                       Span<StringRefNull> dependencies,
+                                       StringRefNull content);
+int GPU_material_generated_source_count(const GPUMaterial *material);
+const GPUMaterialGeneratedSource *GPU_material_generated_source_get(const GPUMaterial *material,
+                                                                    int index);
+void GPU_material_glsl_light_shader_eval_set(GPUMaterial *material);
+bool GPU_material_has_glsl_light_shader_eval(const GPUMaterial *mat);
 
 bool GPU_stack_link_zone(GPUMaterial *material,
                          const bNode *bnode,
@@ -694,6 +738,7 @@ void GPU_material_output_displacement(GPUMaterial *material, GPUNodeLink *link);
 void GPU_material_output_thickness(GPUMaterial *material, GPUNodeLink *link);
 
 void GPU_material_add_output_link_aov(GPUMaterial *material, GPUNodeLink *link, int hash);
+void GPU_material_add_output_link_outline(GPUMaterial *material, GPUNodeLink *link);
 
 void GPU_material_add_output_link_composite(GPUMaterial *material, GPUNodeLink *link);
 

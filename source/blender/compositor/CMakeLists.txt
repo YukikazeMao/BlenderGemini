@@ -206,6 +206,7 @@ set(GLSL_SRC
   shaders/infos/compositor_compute_preview_infos.hh
   shaders/infos/compositor_convert_infos.hh
   shaders/infos/compositor_cryptomatte_infos.hh
+  shaders/infos/compositor_custom_lut_infos.hh
   shaders/infos/compositor_defocus_infos.hh
   shaders/infos/compositor_deriche_gaussian_blur_infos.hh
   shaders/infos/compositor_despeckle_infos.hh
@@ -214,9 +215,11 @@ set(GLSL_SRC
   shaders/infos/compositor_double_edge_mask_infos.hh
   shaders/infos/compositor_edge_filter_infos.hh
   shaders/infos/compositor_ellipse_mask_infos.hh
+  shaders/infos/compositor_film_grain_infos.hh
   shaders/infos/compositor_filter_infos.hh
   shaders/infos/compositor_flip_infos.hh
   shaders/infos/compositor_gamma_correct_infos.hh
+  shaders/infos/compositor_gemini_infos.hh
   shaders/infos/compositor_glare_infos.hh
   shaders/infos/compositor_id_mask_infos.hh
   shaders/infos/compositor_image_coordinates_infos.hh
@@ -273,6 +276,7 @@ set(GLSL_SRC
   shaders/compositor_cryptomatte_image.glsl
   shaders/compositor_cryptomatte_matte.glsl
   shaders/compositor_cryptomatte_pick.glsl
+  shaders/compositor_custom_lut.glsl
   shaders/compositor_defocus_blur.glsl
   shaders/compositor_defocus_radius_from_depth.glsl
   shaders/compositor_defocus_radius_from_scale.glsl
@@ -286,9 +290,11 @@ set(GLSL_SRC
   shaders/compositor_double_edge_mask_compute_gradient.glsl
   shaders/compositor_edge_filter.glsl
   shaders/compositor_ellipse_mask.glsl
+  shaders/compositor_film_grain.glsl
   shaders/compositor_filter.glsl
   shaders/compositor_flip.glsl
   shaders/compositor_gamma_correct.glsl
+  shaders/compositor_gemini.glsl
   shaders/compositor_glare_bloom_downsample.glsl
   shaders/compositor_glare_bloom_upsample.glsl
   shaders/compositor_glare_ghost_accumulate.glsl

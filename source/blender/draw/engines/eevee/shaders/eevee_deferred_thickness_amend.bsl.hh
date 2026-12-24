@@ -120,6 +120,13 @@ void amend_frag([[resource_table]] ThicknessAmend &srt,
 {
   int2 texel = int2(frag_co.xy);
 
+  /* Do not overwrite thickness for pixels that requested Hardware RT Thickness estimation. */
+  const gbuffer::Header header = gbuffer::Header::from_data(
+      texelFetch(srt.gbuf_header_tx, int3(texel, 0), 0).r);
+  if (header.use_rt_thickness()) {
+    return;
+  }
+
   /* Bias the shading point position because of depth buffer precision.
    * Constant is taken from https://www.terathon.com/gdc07_lengyel.pdf. */
   constexpr float bias = 2.4e-7f;

@@ -37,6 +37,8 @@ void node_bsdf_glass(float4 color,
   reflection_data.color = color.rgb * (bsdf.x * weight);
   reflection_data.N = N;
   reflection_data.roughness = roughness;
+  reflection_data.anisotropy = 0.0f;
+  reflection_data.tangent_angle = 0.0f;
 
   ClosureRefraction refraction_data;
   refraction_data.color = color.rgb * (bsdf.y * weight);

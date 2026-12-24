@@ -162,6 +162,29 @@ class LightProbes : Overlay {
         }
         break;
       }
+      case LIGHTPROBE_TYPE_DDGI: {
+        clip_start = -1.0f;
+        clip_end = -1.0f;
+        call_buffers_.probe_grid_buf.append(data, select_id);
+        if (show_influence) {
+          call_buffers_.cube_buf.append(ExtraInstanceData(ob->object_to_world(), color, 1.0f),
+                                        select_id);
+        }
+        if (show_data) {
+          const int res_x = std::clamp(prb.ddgi_resolution[0], 2, 64);
+          const int res_y = std::clamp(prb.ddgi_resolution[1], 2, 64);
+          const int res_z = std::clamp(prb.ddgi_resolution[2], 2, 64);
+          matrix[0].w = res_x;
+          matrix[1].w = res_y;
+          matrix[2].w = res_z;
+          matrix[3].w = res.object_wire_theme_id(ob_ref, state) == TH_ACTIVE ? 1.0f : 2.0f;
+
+          const uint cell_count = uint(res_x) * uint(res_y) * uint(res_z);
+          ps_dots_.push_constant("grid_model_matrix", matrix);
+          ps_dots_.draw_procedural(GPU_PRIM_POINTS, 1, cell_count, 0, {0}, select_id.get());
+        }
+        break;
+      }
       case LIGHTPROBE_TYPE_PLANE:
         call_buffers_.probe_planar_buf.append(data, select_id);
 

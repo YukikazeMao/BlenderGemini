@@ -285,6 +285,45 @@ struct Film {
   {
 
     FilmSample film_sample = uniforms.uniform_buf.film.samples[sample_n];
+    const CameraData cam = uniforms.uniform_buf.camera;
+
+    if (cam.brown_conrady_k.w > 0.5f) {
+      /* Real-time Brown-Conrady 5-parameter (k1, k2, k3, p1, p2) + Anamorphic Squeeze film projection. */
+      float2 film_uv = (float2(texel_film) + 0.5f) * uniforms.uniform_buf.film.extent_inv;
+      float2 p = (film_uv - 0.5f) * (2.0f * cam.brown_conrady_p.w);
+      float aspect = float(uniforms.uniform_buf.film.extent.x) *
+                     uniforms.uniform_buf.film.extent_inv.y;
+      float squeeze = max(cam.brown_conrady_p.z, 0.25f);
+      float x = p.x * aspect / squeeze;
+      float y = p.y;
+      float r2 = x * x + y * y;
+      float r4 = r2 * r2;
+      float r6 = r4 * r2;
+
+      float radial = 1.0f + cam.brown_conrady_k.x * r2 + cam.brown_conrady_k.y * r4 +
+                     cam.brown_conrady_k.z * r6;
+      float xd = x * radial + 2.0f * cam.brown_conrady_p.x * x * y +
+                 cam.brown_conrady_p.y * (r2 + 2.0f * x * x);
+      float yd = y * radial + cam.brown_conrady_p.x * (r2 + 2.0f * y * y) +
+                 2.0f * cam.brown_conrady_p.y * x * y;
+      float2 distorted_uv = float2((xd * squeeze / aspect) * 0.5f + 0.5f, yd * 0.5f + 0.5f);
+
+      float2 render_coord = (distorted_uv * float2(uniforms.uniform_buf.film.extent)) /
+                                float(scaling_factor) +
+                            float2(uniforms.uniform_buf.film.overscan);
+      int2 base_texel = int2(floor(render_coord));
+      float2 subpixel_frac = (render_coord - float2(base_texel)) * float(scaling_factor);
+
+      float2 jittered_sample_coord = (0.5f - uniforms.uniform_buf.film.subpixel_offset +
+                                      float2(film_sample.texel)) *
+                                     float(scaling_factor);
+      float sample_dist_sqr = length_squared(jittered_sample_coord - subpixel_frac);
+      film_sample.weight = max(
+          film_filter_weight(uniforms.uniform_buf.film.filter_radius, sample_dist_sqr), 1e-8f);
+      film_sample.texel = clamp(
+          base_texel + film_sample.texel, int2(0, 0), uniforms.uniform_buf.film.render_extent - 1);
+      return film_sample;
+    }
 
     if (scaling_factor > 1) {
       /* We are working in the render pixel region on the film. We use film pixel units. */
@@ -332,7 +371,7 @@ struct Film {
   float weight_accumulation(int2 texel_film)
   {
     /* TODO(fclem): Reference implementation, also needed for panoramic cameras. */
-    if (scaling_factor > 1) {
+    if (scaling_factor > 1 || uniforms.uniform_buf.camera.brown_conrady_k.w > 0.5f) {
       float weight = 0.0f;
       for (int i = 0; i < samples_len; i++) {
         weight += sample_get(i, texel_film).weight;

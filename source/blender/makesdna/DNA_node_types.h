@@ -910,6 +910,7 @@ enum eNodeSubsurface_Type : short {
   SHD_SUBSURFACE_RANDOM_WALK_LEGACY = 4,
   SHD_SUBSURFACE_RANDOM_WALK_SKIN = 5,
   SHD_SUBSURFACE_RANDOM_WALK = 6,
+  SHD_SUBSURFACE_RT_THICKNESS = 7,
 };
 
 /* blur node */
@@ -1313,6 +1314,47 @@ enum GeometryNodeCurveSampleMode : uint8_t {
 enum GeometryNodeCurveFilletMode : uint8_t {
   GEO_NODE_CURVE_FILLET_BEZIER = 0,
   GEO_NODE_CURVE_FILLET_POLY = 1,
+};
+
+enum NodeGLSLFunctionSourceMode {
+  SHD_GLSL_FUNCTION_SOURCE_INTERNAL = 0,
+  SHD_GLSL_FUNCTION_SOURCE_EXTERNAL = 1,
+};
+
+enum NodeGLSLFunctionParseStatus {
+  SHD_GLSL_FUNCTION_PARSE_DIRTY = 0,
+  SHD_GLSL_FUNCTION_PARSE_READY = 1,
+  SHD_GLSL_FUNCTION_PARSE_ERROR = 2,
+};
+
+enum NodeGLSLFunctionDefineType {
+  SHD_GLSL_FUNCTION_DEFINE_BOOL = 0,
+  SHD_GLSL_FUNCTION_DEFINE_INT = 1,
+};
+
+enum NodeShaderGLSLNPRPreset {
+  SHD_GLSL_NPR_UNIVERSAL_CEL = 0,
+  SHD_GLSL_NPR_SKIN_FACE_SDF = 1,
+  SHD_GLSL_NPR_METAL_ENDFIELD = 2,
+  SHD_GLSL_NPR_EYE_PARALLAX = 3,
+  SHD_GLSL_NPR_HAIR_WET_CLOTH = 4,
+};
+
+enum NodeShaderGLSLNPRSpecStyle {
+  SHD_GLSL_NPR_SPEC_STYLIZED = 0,
+  SHD_GLSL_NPR_SPEC_GGX = 1,
+  SHD_GLSL_NPR_SPEC_BLINN_STEP = 2,
+  SHD_GLSL_NPR_SPEC_SILK = 3,
+};
+
+enum NodeShaderGLSLNPRFlag {
+  SHD_GLSL_NPR_SPEC_MASK = 0x0003,
+  SHD_GLSL_NPR_FLAG_MULTI_LIGHT_FLATTEN = (1 << 2),
+  SHD_GLSL_NPR_FLAG_RECEIVE_SHADOWS = (1 << 3),
+  SHD_GLSL_NPR_FLAG_USE_FACE_SDF = (1 << 4),
+  SHD_GLSL_NPR_FLAG_WET_CLOTH_MODE = (1 << 5),
+  SHD_GLSL_NPR_FLAG_SDF_INVERT_X = (1 << 6),
+  SHD_GLSL_NPR_FLAG_USE_CUSTOM_GLSL = (1 << 7),
 };
 
 enum GeometryNodeAttributeTransferMode : uint8_t {
@@ -2609,6 +2651,14 @@ struct NodeConvertToDisplay {
   ColorManagedViewSettings view_settings;
 };
 
+struct NodeCustomLUT {
+  DNA_DEFINE_CXX_METHODS(NodeCustomLUT)
+
+  char filepath[1024] = "";
+  int input_space = 0;
+  int layout = 0;
+};
+
 struct NodeDilateErode {
   DNA_DEFINE_CXX_METHODS(NodeDilateErode)
 
@@ -2903,6 +2953,41 @@ struct NodeShaderScript {
 
   char bytecode_hash[64] = "";
   char *bytecode = nullptr;
+};
+
+struct NodeShaderGLSLDefineValue {
+  DNA_DEFINE_CXX_METHODS(NodeShaderGLSLDefineValue)
+
+  char name[64] = "";
+  /** #NodeGLSLFunctionDefineType. */
+  int type = SHD_GLSL_FUNCTION_DEFINE_BOOL;
+  int value = 0;
+};
+
+struct NodeShaderGLSLFunction {
+  DNA_DEFINE_CXX_METHODS(NodeShaderGLSLFunction)
+
+  int source_mode = SHD_GLSL_FUNCTION_SOURCE_INTERNAL;
+  int parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  int flags = 0;
+  int signature_hash = 0;
+  int meta_hash = 0;
+  int sampler_interpolation = SHD_INTERP_LINEAR;
+  int sampler_extension = SHD_IMAGE_EXTENSION_REPEAT;
+
+  char function_name[64] = "";
+  char filepath[/*FILE_MAX*/ 1024] = "";
+  int define_values_num = 0;
+  char *packed_source = nullptr;
+  NodeShaderGLSLDefineValue *define_values = nullptr;
+};
+
+struct NodeShaderGLSLNPR {
+  DNA_DEFINE_CXX_METHODS(NodeShaderGLSLNPR)
+
+  struct Text *preset_text = nullptr;
+  struct Text *glsl_script = nullptr;
+  char preset_name[64] = "NPR_Preset";
 };
 
 struct NodeShaderTangent {

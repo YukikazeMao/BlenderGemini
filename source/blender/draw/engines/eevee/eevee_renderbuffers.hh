@@ -38,6 +38,8 @@ class RenderBuffers {
   TextureFromPool raycast_depth_tx;
   TextureFromPool object_id_tx;
   TextureFromPool prepass_normal_tx;
+  TextureFromPool outline_color_tx;
+  TextureFromPool outline_info_tx;
   TextureFromPool cryptomatte_tx;
   TextureFromPool rp_color_tx;
   TextureFromPool rp_value_tx;

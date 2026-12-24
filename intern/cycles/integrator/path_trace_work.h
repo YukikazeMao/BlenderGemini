@@ -109,6 +109,10 @@ class PathTraceWork {
   virtual bool copy_render_buffers_from_device() = 0;
   virtual bool copy_render_buffers_to_device() = 0;
 
+  /* Fast single-channel PASS_DEPTH readback into a contiguous `dst_width * dst_height` float
+   * buffer (avoids transferring all 15+ render passes from GPU to CPU). */
+  virtual bool copy_depth_pass_to_host(float *dst_depth, int dst_width, int dst_height);
+
   /* Zero render buffers to/from device using an appropriate device queue when needed so that
    * things are executed in order with the `render_samples()`. */
   virtual bool zero_render_buffers() = 0;

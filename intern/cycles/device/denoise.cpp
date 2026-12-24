@@ -77,6 +77,10 @@ NODE_DEFINE(DenoiseParams)
   SOCKET_ENUM(type, "Type", *type_enum, DENOISER_OPENIMAGEDENOISE);
 
   SOCKET_INT(start_sample, "Start Sample", 0);
+  SOCKET_BOOLEAN(after_sampling, "After Sampling", false);
+  SOCKET_BOOLEAN(use_dof, "Use DOF", false);
+  SOCKET_FLOAT(dof_focal_distance, "DOF Focal Distance", 0.0f);
+  SOCKET_FLOAT(dof_coc_scale, "DOF CoC Scale", 0.0f);
 
   SOCKET_INT(passes, "Passes", DENOISER_PASS_ALBEDO | DENOISER_PASS_NORMAL);
   SOCKET_BOOLEAN(temporally_stable, "Temporally Stable", false);

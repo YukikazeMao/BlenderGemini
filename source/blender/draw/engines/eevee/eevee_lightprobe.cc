@@ -199,6 +199,9 @@ void LightProbeModule::sync_probe(const ObjectRef &ob_ref)
     case LIGHTPROBE_TYPE_VOLUME:
       sync_volume(ob_ref);
       return;
+    case LIGHTPROBE_TYPE_DDGI:
+      /* Handled independently by DDGIModule. */
+      return;
   }
   BLI_assert_unreachable();
 }

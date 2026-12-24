@@ -618,6 +618,7 @@ static ShaderNode *add_node(Scene *scene,
         subsurface->set_method(CLOSURE_BSSRDF_BURLEY_ID);
         break;
       case blender::SHD_SUBSURFACE_RANDOM_WALK:
+      case blender::SHD_SUBSURFACE_RT_THICKNESS:
         subsurface->set_method(CLOSURE_BSSRDF_RANDOM_WALK_ID);
         break;
       case blender::SHD_SUBSURFACE_RANDOM_WALK_SKIN:
@@ -751,6 +752,7 @@ static ShaderNode *add_node(Scene *scene,
         principled->set_subsurface_method(CLOSURE_BSSRDF_BURLEY_ID);
         break;
       case blender::SHD_SUBSURFACE_RANDOM_WALK:
+      case blender::SHD_SUBSURFACE_RT_THICKNESS:
         principled->set_subsurface_method(CLOSURE_BSSRDF_RANDOM_WALK_ID);
         break;
       case blender::SHD_SUBSURFACE_RANDOM_WALK_SKIN:
@@ -1345,6 +1347,698 @@ static void add_nodes(Scene *scene,
                       const ProxyMap &proxy_input_map,
                       const ProxyMap &proxy_output_map);
 
+static ShaderOutput *lp_math(ShaderGraph *graph,
+                             NodeMathType type,
+                             ShaderOutput *a,
+                             float a_val,
+                             ShaderOutput *b = nullptr,
+                             float b_val = 0.0f,
+                             bool clamp_res = false)
+{
+  MathNode *n = graph->create_node<MathNode>();
+  n->set_math_type(type);
+  n->set_use_clamp(clamp_res);
+  if (a) {
+    graph->connect(a, n->input("Value1"));
+  }
+  else {
+    n->set_value1(a_val);
+  }
+  if (b) {
+    graph->connect(b, n->input("Value2"));
+  }
+  else {
+    n->set_value2(b_val);
+  }
+  return n->output("Value");
+}
+
+static ShaderOutput *lp_vmath(ShaderGraph *graph,
+                              NodeVectorMathType type,
+                              ShaderOutput *v1,
+                              float3 v1_val,
+                              ShaderOutput *v2 = nullptr,
+                              float3 v2_val = zero_float3(),
+                              ShaderOutput *scale_in = nullptr,
+                              float scale_val = 1.0f,
+                              bool scalar_out = false)
+{
+  VectorMathNode *n = graph->create_node<VectorMathNode>();
+  n->set_math_type(type);
+  if (v1) {
+    graph->connect(v1, n->input("Vector1"));
+  }
+  else {
+    n->set_vector1(v1_val);
+  }
+  if (v2) {
+    graph->connect(v2, n->input("Vector2"));
+  }
+  else {
+    n->set_vector2(v2_val);
+  }
+  if (scale_in) {
+    graph->connect(scale_in, n->input("Scale"));
+  }
+  else {
+    n->set_scale(scale_val);
+  }
+  return n->output(scalar_out ? "Value" : "Vector");
+}
+
+static ShaderOutput *lp_mix_col(ShaderGraph *graph,
+                                NodeMix type,
+                                ShaderOutput *fac,
+                                float fac_val,
+                                ShaderOutput *a,
+                                float3 a_val,
+                                ShaderOutput *b,
+                                float3 b_val,
+                                bool clamp_res = false)
+{
+  MixColorNode *n = graph->create_node<MixColorNode>();
+  n->set_blend_type(type);
+  n->set_use_clamp(true);
+  n->set_use_clamp_result(clamp_res);
+  if (fac) {
+    graph->connect(fac, n->input("Factor"));
+  }
+  else {
+    n->set_fac(fac_val);
+  }
+  if (a) {
+    graph->connect(a, n->input("A"));
+  }
+  else {
+    n->set_a(a_val);
+  }
+  if (b) {
+    graph->connect(b, n->input("B"));
+  }
+  else {
+    n->set_b(b_val);
+  }
+  return n->output("Result");
+}
+
+static ShaderOutput *lp_smoothstep(ShaderGraph *graph,
+                                   ShaderOutput *val,
+                                   ShaderOutput *from_min,
+                                   float from_min_val,
+                                   ShaderOutput *from_max,
+                                   float from_max_val)
+{
+  MapRangeNode *n = graph->create_node<MapRangeNode>();
+  n->set_range_type(NODE_MAP_RANGE_SMOOTHSTEP);
+  n->set_clamp(true);
+  graph->connect(val, n->input("Value"));
+  if (from_min) {
+    graph->connect(from_min, n->input("From Min"));
+  }
+  else {
+    n->set_from_min(from_min_val);
+  }
+  if (from_max) {
+    graph->connect(from_max, n->input("From Max"));
+  }
+  else {
+    n->set_from_max(from_max_val);
+  }
+  n->set_to_min(0.0f);
+  n->set_to_max(1.0f);
+  return n->output("Result");
+}
+
+static ShaderOutput *lp_noise(ShaderGraph *graph,
+                              ShaderOutput *vec,
+                              float scale,
+                              float detail,
+                              float roughness,
+                              ShaderOutput *w_in = nullptr,
+                              int dims = 3)
+{
+  NoiseTextureNode *n = graph->create_node<NoiseTextureNode>();
+  n->set_dimensions(dims);
+  n->set_type(NODE_NOISE_FBM);
+  n->set_use_normalize(true);
+  n->set_scale(scale);
+  n->set_detail(detail);
+  n->set_roughness(roughness);
+  if (vec) {
+    graph->connect(vec, n->input("Vector"));
+  }
+  if (w_in) {
+    graph->connect(w_in, n->input("W"));
+  }
+  return n->output("Fac");
+}
+
+static ShaderOutput *lp_voronoi(ShaderGraph *graph,
+                                NodeVoronoiFeature feature,
+                                ShaderOutput *vec,
+                                float scale,
+                                float randomness,
+                                ShaderOutput *w_in = nullptr,
+                                int dims = 3,
+                                const char *out_name = "Distance")
+{
+  VoronoiTextureNode *n = graph->create_node<VoronoiTextureNode>();
+  n->set_dimensions(dims);
+  n->set_feature(feature);
+  n->set_scale(scale);
+  n->set_randomness(randomness);
+  if (vec) {
+    graph->connect(vec, n->input("Vector"));
+  }
+  if (w_in) {
+    graph->connect(w_in, n->input("W"));
+  }
+  return n->output(out_name);
+}
+
+static ShaderOutput *build_light_projection_color(Scene *scene,
+                                                  blender::RenderEngine &b_engine,
+                                                  blender::Main &b_data,
+                                                  blender::Scene &b_scene,
+                                                  ShaderGraph *graph,
+                                                  int preset,
+                                                  bool invert,
+                                                  blender::Image *b_image,
+                                                  ShaderOutput *base_vec,
+                                                  ShaderOutput *tint_out,
+                                                  ShaderOutput *scale_out,
+                                                  ShaderOutput *blend_out,
+                                                  ShaderOutput *cov_out,
+                                                  ShaderOutput *soft_out,
+                                                  ShaderOutput *phase_out,
+                                                  ShaderOutput *disp_out,
+                                                  bool is_spot,
+                                                  float spot_tan)
+{
+  ShaderOutput *proj_vec = base_vec;
+  if (is_spot && spot_tan > 1e-4f) {
+    /* Match EEVEE spot light perspective Gobo projection: proj = (dir.xy / max(|dir.z|, 1e-4)) / spot_tan. */
+    SeparateXYZNode *sep = graph->create_node<SeparateXYZNode>();
+    graph->connect(base_vec, sep->input("Vector"));
+    ShaderOutput *abs_z = lp_math(graph, NODE_MATH_ABSOLUTE, sep->output("Z"), 1.0f);
+    ShaderOutput *safe_z = lp_math(graph, NODE_MATH_MAXIMUM, abs_z, 1.0f, nullptr, 1e-4f);
+    ShaderOutput *denom = lp_math(graph, NODE_MATH_MULTIPLY, safe_z, 1.0f, nullptr, spot_tan);
+    ShaderOutput *px = lp_math(graph, NODE_MATH_DIVIDE, sep->output("X"), 0.0f, denom);
+    ShaderOutput *py = lp_math(graph, NODE_MATH_DIVIDE, sep->output("Y"), 0.0f, denom);
+    CombineXYZNode *comb = graph->create_node<CombineXYZNode>();
+    graph->connect(px, comb->input("X"));
+    graph->connect(py, comb->input("Y"));
+    comb->set_z(0.0f);
+    proj_vec = comb->output("Vector");
+  }
+
+  ShaderOutput *safe_scale = lp_math(graph, NODE_MATH_MAXIMUM, scale_out, 1.0f, nullptr, 1e-4f);
+  ShaderOutput *coord_3d = lp_vmath(
+      graph,
+      NODE_VECTOR_MATH_SCALE,
+      proj_vec,
+      zero_float3(),
+      nullptr,
+      zero_float3(),
+      lp_math(graph, NODE_MATH_MULTIPLY, safe_scale, 1.0f, nullptr, 2.0f));
+  ShaderOutput *uv_coord = lp_vmath(
+      graph,
+      NODE_VECTOR_MATH_ADD,
+      lp_vmath(graph,
+               NODE_VECTOR_MATH_SCALE,
+               proj_vec,
+               zero_float3(),
+               nullptr,
+               zero_float3(),
+               lp_math(graph, NODE_MATH_MULTIPLY, safe_scale, 1.0f, nullptr, 0.5f)),
+      zero_float3(),
+      nullptr,
+      make_float3(0.5f, 0.5f, 0.0f));
+
+  ShaderOutput *pattern_out = nullptr;
+
+  if (preset == blender::LA_STYLE_IMAGE && b_image != nullptr) {
+    ImageTextureNode *img = graph->create_node<ImageTextureNode>();
+    img->set_colorspace(ustring(b_image->colorspace_settings.name));
+    img->set_alpha_type(get_image_alpha_type(*b_image));
+    if (image_is_builtin(*b_image, b_engine)) {
+      blender::ImageUser b_iuser{};
+      b_iuser.frames = 1;
+      b_iuser.sfra = 1;
+      img->handle = scene->image_manager->add_image(
+          make_unique<BlenderImageLoader>(
+              b_image, &b_iuser, 0, 0, (b_engine.flag & blender::RE_ENGINE_PREVIEW) != 0),
+          img->image_params());
+    }
+    else {
+      blender::ImageUser b_iuser{};
+      img->set_filename(
+          ustring(image_user_file_path(b_data, b_iuser, *b_image, b_scene.r.cfra)));
+    }
+    graph->connect(uv_coord, img->input("Vector"));
+    pattern_out = img->output("Color");
+  }
+  else if (preset == blender::LA_STYLE_LEAVES) {
+    ShaderOutput *w4 = lp_math(graph, NODE_MATH_MULTIPLY, phase_out, 0.0f, nullptr, 0.25f);
+    ShaderOutput *macro = lp_noise(graph, coord_3d, 1.1f, 4.0f, 0.55f, w4, 4);
+    ShaderOutput *leaf = lp_voronoi(graph, NODE_VORONOI_F1, coord_3d, 3.4f, 0.95f, w4, 4);
+    ShaderOutput *mask = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        lp_math(graph, NODE_MATH_MULTIPLY, macro, 0.0f, nullptr, 0.45f),
+        0.0f,
+        lp_math(graph, NODE_MATH_MULTIPLY, leaf, 0.0f, nullptr, 0.55f));
+    ShaderOutput *thr = lp_math(
+        graph,
+        NODE_MATH_SUBTRACT,
+        nullptr,
+        0.78f,
+        lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 0.53f));
+    ShaderOutput *feather = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.03f,
+        lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 0.29f));
+    ShaderOutput *shaft = lp_smoothstep(
+        graph,
+        mask,
+        lp_math(graph, NODE_MATH_SUBTRACT, thr, 0.0f, feather),
+        0.0f,
+        lp_math(graph, NODE_MATH_ADD, thr, 0.0f, feather),
+        1.0f);
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, shaft, 1.0f, nullptr, make_float3(0.04f), nullptr, one_float3(), true);
+  }
+  else if (preset == blender::LA_STYLE_CLOUDS) {
+    ShaderOutput *w4 = lp_math(graph, NODE_MATH_MULTIPLY, phase_out, 0.0f, nullptr, 0.2f);
+    ShaderOutput *clouds = lp_noise(graph, coord_3d, 0.8f, 5.0f, 0.56f, w4, 4);
+    ShaderOutput *thr = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.25f,
+        lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 0.53f));
+    ShaderOutput *feather = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.04f,
+        lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 0.34f));
+    ShaderOutput *sky = lp_math(
+        graph,
+        NODE_MATH_SUBTRACT,
+        nullptr,
+        1.0f,
+        lp_smoothstep(graph,
+                      clouds,
+                      lp_math(graph, NODE_MATH_SUBTRACT, thr, 0.0f, feather),
+                      0.0f,
+                      lp_math(graph, NODE_MATH_ADD, thr, 0.0f, feather),
+                      1.0f));
+    ShaderOutput *shadow_tint = lp_mix_col(graph,
+                                           NODE_MIX_BLEND,
+                                           disp_out,
+                                           0.0f,
+                                           nullptr,
+                                           make_float3(0.08f),
+                                           nullptr,
+                                           make_float3(0.12f, 0.16f, 0.24f));
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, sky, 1.0f, shadow_tint, zero_float3(), nullptr, one_float3(), true);
+  }
+  else if (preset == blender::LA_STYLE_CAUSTICS) {
+    ShaderOutput *w4 = lp_math(graph, NODE_MATH_MULTIPLY, phase_out, 0.0f, nullptr, 0.35f);
+    ShaderOutput *edge = lp_voronoi(
+        graph, NODE_VORONOI_DISTANCE_TO_EDGE, coord_3d, 2.4f, 0.9f, w4, 4);
+    ShaderOutput *inv_edge = lp_math(
+        graph,
+        NODE_MATH_SUBTRACT,
+        nullptr,
+        1.0f,
+        lp_math(graph,
+                NODE_MATH_MULTIPLY,
+                edge,
+                0.0f,
+                lp_math(graph,
+                        NODE_MATH_SUBTRACT,
+                        nullptr,
+                        3.2f,
+                        lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 1.4f))),
+        0.0f,
+        true);
+    ShaderOutput *sharp = lp_math(
+        graph,
+        NODE_MATH_SUBTRACT,
+        nullptr,
+        9.0f,
+        lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 6.8f));
+    ShaderOutput *lum = lp_math(
+        graph, NODE_MATH_POWER, inv_edge, 0.0f, sharp, 2.0f, true);
+    ShaderOutput *tint = lp_mix_col(graph,
+                                    NODE_MIX_BLEND,
+                                    disp_out,
+                                    0.0f,
+                                    nullptr,
+                                    one_float3(),
+                                    nullptr,
+                                    make_float3(0.65f, 0.92f, 1.15f));
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, lum, 1.0f, nullptr, make_float3(0.08f), tint, one_float3());
+  }
+  else if (preset == blender::LA_STYLE_DISCO) {
+    ShaderOutput *w4 = lp_math(graph, NODE_MATH_MULTIPLY, phase_out, 0.0f, nullptr, 0.25f);
+    VoronoiTextureNode *vor = graph->create_node<VoronoiTextureNode>();
+    vor->set_dimensions(4);
+    vor->set_feature(NODE_VORONOI_F1);
+    vor->set_scale(8.0f);
+    vor->set_randomness(0.35f);
+    graph->connect(coord_3d, vor->input("Vector"));
+    graph->connect(w4, vor->input("W"));
+    ShaderOutput *spot = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.18f,
+        lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 0.4f));
+    ShaderOutput *edge = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.015f,
+        lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 0.205f));
+    ShaderOutput *glint = lp_math(
+        graph,
+        NODE_MATH_SUBTRACT,
+        nullptr,
+        1.0f,
+        lp_smoothstep(graph,
+                      vor->output("Distance"),
+                      lp_math(graph, NODE_MATH_SUBTRACT, spot, 0.0f, edge),
+                      0.0f,
+                      lp_math(graph, NODE_MATH_ADD, spot, 0.0f, edge),
+                      1.0f));
+    ShaderOutput *col = lp_mix_col(graph,
+                                   NODE_MIX_BLEND,
+                                   disp_out,
+                                   0.0f,
+                                   nullptr,
+                                   one_float3(),
+                                   vor->output("Color"),
+                                   one_float3());
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_MUL, nullptr, 1.0f, col, one_float3(), lp_vmath(graph, NODE_VECTOR_MATH_SCALE, nullptr, zero_float3(), nullptr, zero_float3(), lp_math(graph, NODE_MATH_MULTIPLY, glint, 0.0f, nullptr, 2.0f)), one_float3());
+  }
+  else if (preset == blender::LA_STYLE_BLINDS || preset == blender::LA_STYLE_RAIN) {
+    WaveTextureNode *wave = graph->create_node<WaveTextureNode>();
+    wave->set_wave_type(NODE_WAVE_BANDS);
+    wave->set_bands_direction(preset == blender::LA_STYLE_BLINDS ? NODE_WAVE_BANDS_DIRECTION_Y :
+                                                                   NODE_WAVE_BANDS_DIRECTION_DIAGONAL);
+    wave->set_scale(preset == blender::LA_STYLE_BLINDS ? 2.5f : 5.0f);
+    wave->set_distortion(preset == blender::LA_STYLE_BLINDS ? 0.0f : 1.5f);
+    wave->set_detail(preset == blender::LA_STYLE_BLINDS ? 0.0f : 3.0f);
+    graph->connect(coord_3d, wave->input("Vector"));
+    graph->connect(phase_out, wave->input("Phase Offset"));
+    ShaderOutput *thr = lp_math(
+        graph,
+        NODE_MATH_SUBTRACT,
+        nullptr,
+        0.8f,
+        lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 0.55f));
+    ShaderOutput *feather = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.02f,
+        lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 0.25f));
+    ShaderOutput *mask = lp_smoothstep(
+        graph,
+        wave->output("Fac"),
+        lp_math(graph, NODE_MATH_SUBTRACT, thr, 0.0f, feather),
+        0.0f,
+        lp_math(graph, NODE_MATH_ADD, thr, 0.0f, feather),
+        1.0f);
+    float3 tint_col = (preset == blender::LA_STYLE_RAIN) ? make_float3(0.65f, 0.82f, 1.0f) :
+                                                           one_float3();
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, mask, 1.0f, nullptr, make_float3(0.03f), nullptr, tint_col, true);
+  }
+  else if (preset == blender::LA_STYLE_WINDOW) {
+    WaveTextureNode *wx = graph->create_node<WaveTextureNode>();
+    wx->set_wave_type(NODE_WAVE_BANDS);
+    wx->set_bands_direction(NODE_WAVE_BANDS_DIRECTION_X);
+    wx->set_scale(2.0f);
+    graph->connect(uv_coord, wx->input("Vector"));
+    WaveTextureNode *wy = graph->create_node<WaveTextureNode>();
+    wy->set_wave_type(NODE_WAVE_BANDS);
+    wy->set_bands_direction(NODE_WAVE_BANDS_DIRECTION_Y);
+    wy->set_scale(2.0f);
+    graph->connect(uv_coord, wy->input("Vector"));
+    ShaderOutput *bar = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.25f,
+        lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 0.65f));
+    ShaderOutput *feather = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.01f,
+        lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 0.2f));
+    ShaderOutput *px = lp_smoothstep(graph, wx->output("Fac"), bar, 0.0f, lp_math(graph, NODE_MATH_ADD, bar, 0.0f, feather), 1.0f);
+    ShaderOutput *py = lp_smoothstep(graph, wy->output("Fac"), bar, 0.0f, lp_math(graph, NODE_MATH_ADD, bar, 0.0f, feather), 1.0f);
+    ShaderOutput *pane = lp_math(graph, NODE_MATH_MULTIPLY, px, 0.0f, py);
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, pane, 1.0f, nullptr, make_float3(0.02f), nullptr, one_float3(), true);
+  }
+  else if (preset == blender::LA_STYLE_AURORA || preset == blender::LA_STYLE_FIRE) {
+    ShaderOutput *w4 = lp_math(
+        graph,
+        NODE_MATH_MULTIPLY,
+        phase_out,
+        0.0f,
+        nullptr,
+        (preset == blender::LA_STYLE_FIRE) ? 0.6f : 0.2f);
+    ShaderOutput *n1 = lp_noise(graph, coord_3d, 1.2f, 4.0f, 0.58f, w4, 4);
+    ShaderOutput *thr = lp_math(
+        graph,
+        NODE_MATH_SUBTRACT,
+        nullptr,
+        0.7f,
+        lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 0.45f));
+    ShaderOutput *feather = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.05f,
+        lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 0.35f));
+    ShaderOutput *lum = lp_smoothstep(
+        graph,
+        n1,
+        lp_math(graph, NODE_MATH_SUBTRACT, thr, 0.0f, feather),
+        0.0f,
+        lp_math(graph, NODE_MATH_ADD, thr, 0.0f, feather),
+        1.0f);
+    float3 col_a = (preset == blender::LA_STYLE_AURORA) ? make_float3(0.1f, 0.95f, 0.55f) :
+                                                          make_float3(1.0f, 0.22f, 0.02f);
+    float3 col_b = (preset == blender::LA_STYLE_AURORA) ? make_float3(0.55f, 0.25f, 0.95f) :
+                                                          make_float3(1.0f, 0.88f, 0.45f);
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, lum, 1.0f, nullptr, col_a * 0.15f, nullptr, col_b * 1.4f, false);
+  }
+  else if (preset == blender::LA_STYLE_PRISM) {
+    ShaderOutput *w4 = lp_math(graph, NODE_MATH_MULTIPLY, phase_out, 0.0f, nullptr, 0.2f);
+    VoronoiTextureNode *vor = graph->create_node<VoronoiTextureNode>();
+    vor->set_dimensions(4);
+    vor->set_feature(NODE_VORONOI_F1);
+    vor->set_scale(2.2f);
+    vor->set_randomness(0.85f);
+    graph->connect(coord_3d, vor->input("Vector"));
+    graph->connect(w4, vor->input("W"));
+    ShaderOutput *edge = lp_voronoi(
+        graph, NODE_VORONOI_DISTANCE_TO_EDGE, coord_3d, 2.5f, 0.85f, w4, 4);
+    ShaderOutput *caustic = lp_math(
+        graph,
+        NODE_MATH_POWER,
+        lp_math(graph, NODE_MATH_SUBTRACT, nullptr, 1.0f, edge, 0.0f, true),
+        0.0f,
+        lp_math(graph,
+                NODE_MATH_SUBTRACT,
+                nullptr,
+                5.0f,
+                lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 3.5f)),
+        2.0f,
+        true);
+    ShaderOutput *spec = lp_mix_col(graph,
+                                    NODE_MIX_BLEND,
+                                    disp_out,
+                                    0.0f,
+                                    nullptr,
+                                    one_float3(),
+                                    vor->output("Color"),
+                                    one_float3());
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, caustic, 1.0f, nullptr, make_float3(0.25f), spec, one_float3());
+  }
+  else {
+    /* LA_STYLE_IES or LA_STYLE_STARBURST */
+    SeparateXYZNode *sep = graph->create_node<SeparateXYZNode>();
+    graph->connect(coord_3d, sep->input("Vector"));
+    ShaderOutput *ang = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        lp_math(graph, NODE_MATH_ARCTAN2, sep->output("Y"), 0.0f, sep->output("X")),
+        0.0f,
+        phase_out);
+    ShaderOutput *rays = lp_math(
+        graph,
+        NODE_MATH_ROUND,
+        lp_math(graph,
+                NODE_MATH_ADD,
+                nullptr,
+                4.0f,
+                lp_math(graph, NODE_MATH_MULTIPLY, cov_out, 0.0f, nullptr, 12.0f)),
+        0.0f);
+    ShaderOutput *rib = lp_math(
+        graph,
+        NODE_MATH_ADD,
+        nullptr,
+        0.5f,
+        lp_math(graph,
+                NODE_MATH_MULTIPLY,
+                lp_math(
+                    graph, NODE_MATH_COSINE, lp_math(graph, NODE_MATH_MULTIPLY, ang, 0.0f, rays), 0.0f),
+                0.0f,
+                nullptr,
+                0.5f));
+    ShaderOutput *rad = lp_vmath(
+        graph,
+        NODE_VECTOR_MATH_LENGTH,
+        coord_3d,
+        zero_float3(),
+        nullptr,
+        zero_float3(),
+        nullptr,
+        1.0f,
+        true);
+    ShaderOutput *core = lp_math(
+        graph,
+        NODE_MATH_POWER,
+        lp_math(graph,
+                NODE_MATH_SUBTRACT,
+                nullptr,
+                1.0f,
+                lp_math(graph, NODE_MATH_MULTIPLY, rad, 0.0f, nullptr, 0.35f),
+                0.0f,
+                true),
+        0.0f,
+        lp_math(graph,
+                NODE_MATH_ADD,
+                nullptr,
+                1.2f,
+                lp_math(graph, NODE_MATH_MULTIPLY, soft_out, 0.0f, nullptr, 2.5f)),
+        2.0f,
+        true);
+    ShaderOutput *lum = lp_math(
+        graph, NODE_MATH_MULTIPLY, core, 0.0f, lp_math(graph, NODE_MATH_ADD, nullptr, 0.35f, rib));
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_BLEND, lum, 1.0f, nullptr, zero_float3(), nullptr, one_float3(), true);
+  }
+
+  if (pattern_out == nullptr) {
+    ConvertNode *white = graph->create_node<ConvertNode>(SocketType::COLOR, SocketType::COLOR);
+    white->inputs[0]->set(one_float3());
+    pattern_out = white->outputs[0];
+  }
+
+  if (invert) {
+    pattern_out = lp_mix_col(
+        graph, NODE_MIX_SUB, nullptr, 1.0f, nullptr, one_float3(), pattern_out, zero_float3(), true);
+  }
+
+  ShaderOutput *blended = lp_mix_col(
+      graph, NODE_MIX_BLEND, blend_out, 1.0f, nullptr, one_float3(), pattern_out, one_float3(), false);
+  ShaderOutput *final_out = lp_mix_col(
+      graph, NODE_MIX_MUL, nullptr, 1.0f, tint_out, one_float3(), blended, one_float3(), false);
+
+  return final_out;
+}
+
+static void add_light_projection_subgraph(Scene *scene,
+                                          blender::RenderEngine &b_engine,
+                                          blender::Main &b_data,
+                                          blender::Scene &b_scene,
+                                          ShaderGraph *graph,
+                                          blender::bNodeTree &b_ntree,
+                                          blender::bNode &b_node,
+                                          bool is_light_tree,
+                                          PtrInputMap &input_map,
+                                          PtrOutputMap &output_map)
+{
+  /* Create passthrough proxy nodes for the 8 Blender input sockets. */
+  std::vector<ConvertNode *> proxies;
+  for (blender::bNodeSocket *b_input : b_node.input_sockets()) {
+    const SocketType::Type st = convert_socket_type(*b_input);
+    if (st == SocketType::UNDEFINED) {
+      proxies.push_back(nullptr);
+      continue;
+    }
+    ConvertNode *proxy = graph->create_node<ConvertNode>(st, st, true);
+    input_map.emplace(b_input, proxy->inputs[0]);
+    set_default_value(proxy->inputs[0], *b_input, b_data, b_ntree.id);
+    proxies.push_back(proxy);
+  }
+  if (proxies.size() < 8) {
+    return;
+  }
+
+  /* Base coordinate: user-linked Vector, or Light Normal / Surface Generated. */
+  ShaderOutput *base_vec = nullptr;
+  if (b_node.input_socket(1).is_logically_linked()) {
+    base_vec = proxies[1]->outputs[0];
+  }
+  else {
+    TextureCoordinateNode *tc = graph->create_node<TextureCoordinateNode>();
+    if (is_light_tree) {
+      base_vec = tc->output("Normal");
+    }
+    else {
+      /* Center Generated [0,1] around 0 so surface shaders match GPU node_light_projection. */
+      base_vec = lp_vmath(graph,
+                          NODE_VECTOR_MATH_SUBTRACT,
+                          tc->output("Generated"),
+                          zero_float3(),
+                          nullptr,
+                          make_float3(0.5f, 0.5f, 0.0f));
+    }
+  }
+
+  const int preset = b_node.custom1;
+  const bool invert = (b_node.custom2 & blender::LA_STYLE_INVERT) != 0;
+  blender::Image *b_image = (b_node.id != nullptr) ? blender::id_cast<blender::Image *>(b_node.id) :
+                                                     nullptr;
+
+  output_map[&b_node.output_socket(0)] = build_light_projection_color(scene,
+                                                                      b_engine,
+                                                                      b_data,
+                                                                      b_scene,
+                                                                      graph,
+                                                                      preset,
+                                                                      invert,
+                                                                      b_image,
+                                                                      base_vec,
+                                                                      proxies[0]->outputs[0],
+                                                                      proxies[2]->outputs[0],
+                                                                      proxies[3]->outputs[0],
+                                                                      proxies[4]->outputs[0],
+                                                                      proxies[5]->outputs[0],
+                                                                      proxies[6]->outputs[0],
+                                                                      proxies[7]->outputs[0],
+                                                                      false,
+                                                                      0.0f);
+}
+
 static void add_nodes_inlined(Scene *scene,
                               blender::RenderEngine &b_engine,
                               blender::Main &b_data,
@@ -1459,6 +2153,19 @@ static void add_nodes_inlined(Scene *scene,
           }
         }
       }
+    }
+    else if (b_node->is_type("ShaderNodeLightProjection"_ustr)) {
+      add_light_projection_subgraph(scene,
+                                    b_engine,
+                                    b_data,
+                                    b_scene,
+                                    graph,
+                                    b_ntree,
+                                    *b_node,
+                                    output_node != nullptr &&
+                                        output_node->is_type("ShaderNodeOutputLight"_ustr),
+                                    input_map,
+                                    output_map);
     }
     /* TODO: All the previous cases can be removed? */
     else {
@@ -2016,8 +2723,81 @@ void BlenderSync::sync_lights(blender::Depsgraph &b_depsgraph, bool update_all, 
         emission->set_color(one_float3());
         emission->set_strength(1.0f);
 
+        /* Sync EEVEE Light Panel Gobo / Projection Style to Cycles so direct Cycles rendering
+         * and Light Probe RT baking match EEVEE's projected light color & pattern. */
+        if (b_light.style_mode != blender::LA_STYLE_NONE) {
+          auto make_float_const = [&](float val) -> ShaderOutput * {
+            ConvertNode *c = graph->create_node<ConvertNode>(
+                SocketType::FLOAT, SocketType::FLOAT, true);
+            c->inputs[0]->set(val);
+            return c->outputs[0];
+          };
+          ConvertNode *tint_c = graph->create_node<ConvertNode>(
+              SocketType::COLOR, SocketType::COLOR, true);
+          tint_c->inputs[0]->set(one_float3());
+
+          TextureCoordinateNode *tc = graph->create_node<TextureCoordinateNode>();
+          const bool is_spot = (b_light.type == blender::LA_SPOT);
+          const float spot_tan = is_spot ? tanf(std::clamp(b_light.spotsize * 0.5f, 0.01f, 1.56f)) :
+                                           0.0f;
+          ShaderOutput *proj_col = build_light_projection_color(
+              scene,
+              *b_engine,
+              *b_data,
+              *b_scene,
+              graph.get(),
+              b_light.style_mode,
+              (b_light.style_flag & blender::LA_STYLE_INVERT) != 0,
+              b_light.style_image,
+              tc->output("Normal"),
+              tint_c->outputs[0],
+              make_float_const(b_light.style_scale),
+              make_float_const(b_light.style_intensity),
+              make_float_const(b_light.style_coverage),
+              make_float_const(b_light.style_softness),
+              make_float_const(b_light.style_phase),
+              make_float_const(b_light.style_dispersion),
+              is_spot,
+              spot_tan);
+          graph->connect(proj_col, emission->input("Color"));
+        }
+
         ShaderNode *out = graph->output();
         graph->connect(emission->output("Emission"), out->input("Surface"));
+      }
+
+      if (b_light.indirect_fac != 1.0f) {
+        const float indirect_fac = std::max(b_light.indirect_fac, 0.0f);
+        LightPathNode *lp = graph->create_node<LightPathNode>();
+        MathNode *is_indirect = graph->create_node<MathNode>();
+        is_indirect->set_math_type(NODE_MATH_GREATER_THAN);
+        is_indirect->set_value2(0.0f);
+        graph->connect(lp->output("Ray Depth"), is_indirect->input("Value1"));
+
+        MathNode *scale_node = graph->create_node<MathNode>();
+        scale_node->set_math_type(NODE_MATH_MULTIPLY_ADD);
+        scale_node->set_value2(indirect_fac - 1.0f);
+        scale_node->set_value3(1.0f);
+        graph->connect(is_indirect->output("Value"), scale_node->input("Value1"));
+
+        for (ShaderNode *node : graph->nodes) {
+          if (node->type == EmissionNode::get_node_type()) {
+            EmissionNode *em = static_cast<EmissionNode *>(node);
+            ShaderInput *str_in = em->input("Strength");
+            MathNode *mul = graph->create_node<MathNode>();
+            mul->set_math_type(NODE_MATH_MULTIPLY);
+            if (str_in->link) {
+              ShaderOutput *orig_out = str_in->link;
+              graph->disconnect(str_in);
+              graph->connect(orig_out, mul->input("Value1"));
+            }
+            else {
+              mul->set_value1(em->get_strength());
+            }
+            graph->connect(scale_node->output("Value"), mul->input("Value2"));
+            graph->connect(mul->output("Value"), str_in);
+          }
+        }
       }
 
       resolve_view_layer_attributes(shader, graph.get(), b_depsgraph);

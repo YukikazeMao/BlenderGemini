@@ -5,6 +5,7 @@
 #pragma once
 
 #include "gpu_shader_material_transform_utils.bsl.hh"
+#include "gpu_shader_math_vector_safe.bsl.hh"
 
 [[node]]
 void tangent_orco_x(float3 orco_in, float3 &orco_out)
@@ -34,5 +35,5 @@ void node_tangentmap(float4 attr_tangent, float3 &tangent)
 void node_tangent(float3 orco, [[resource_table]] KernelGlobals &kg, ShadingData &sd, float3 &T)
 {
   direction_transform_object_to_world(orco, kg, sd, T);
-  T = cross(sd.N, normalize(cross(T, sd.N)));
+  T = cross(sd.N, safe_normalize(cross(T, sd.N)));
 }

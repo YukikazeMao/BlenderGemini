@@ -58,7 +58,8 @@ VKTopLevelAS::~VKTopLevelAS()
 
 InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
                                       const float4x4 &mat,
-                                      const uint8_t mask)
+                                      const uint8_t mask,
+                                      const uint32_t custom_index)
 {
   BLI_assert_msg(vk_acceleration_structure_ == VK_NULL_HANDLE,
                  "Adding instances to an existing acceleration structure isn't supported. "
@@ -81,11 +82,11 @@ InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
       {{{mat.x.x, mat.y.x, mat.z.x, mat.w.x},
         {mat.x.y, mat.y.y, mat.z.y, mat.w.y},
         {mat.x.z, mat.y.z, mat.z.z, mat.w.z}}},
-      0,    /* instanceCustomIndex */
-      mask, /* mask */
-      0,    /* instanceShaderBindingTableRecordOffset */
-      0,    /* flags */
-      0,    /* device address */
+      custom_index & 0x00FFFFFFu, /* instanceCustomIndex */
+      mask,                       /* mask */
+      0,                          /* instanceShaderBindingTableRecordOffset */
+      0,                          /* flags */
+      0,                          /* device address */
   });
   blas_per_instance_.append(&blas_);
   max_primitive_count_ += 1;

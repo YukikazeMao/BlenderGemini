@@ -98,6 +98,11 @@ struct VisibleLightIterator {
   }
 
  public:
+  int index_get() const
+  {
+    return index;
+  }
+
   void init(const eevee::LightRenderData &lrd,
             float2 pixel,
             float linear_view_z,

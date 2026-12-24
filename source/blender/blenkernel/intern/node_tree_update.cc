@@ -816,6 +816,13 @@ class NodeTreeMainUpdater {
     if (node.runtime->changed_flag & NTREE_CHANGED_NODE_PROPERTY) {
       return true;
     }
+    if (ntree.runtime->changed_flag & NTREE_CHANGED_SOCKET_PROPERTY) {
+      for (const bNodeSocket *socket : node.input_sockets()) {
+        if (socket->runtime->changed_flag & NTREE_CHANGED_SOCKET_PROPERTY) {
+          return true;
+        }
+      }
+    }
     if (ntree.runtime->changed_flag & NTREE_CHANGED_LINK) {
       /* Currently we have no way to tell if a node needs to be updated when a link changed. */
       return true;

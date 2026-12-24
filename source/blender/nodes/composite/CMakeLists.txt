@@ -48,6 +48,7 @@ set(SRC
   nodes/node_composite_corner_pin.cc
   nodes/node_composite_crop.cc
   nodes/node_composite_cryptomatte.cc
+  nodes/node_composite_custom_lut.cc
   nodes/node_composite_defocus.cc
   nodes/node_composite_denoise.cc
   nodes/node_composite_depth_combine.cc
@@ -61,8 +62,10 @@ set(SRC
   nodes/node_composite_ellipse_mask.cc
   nodes/node_composite_exposure.cc
   nodes/node_composite_file_output.cc
+  nodes/node_composite_film_grain.cc
   nodes/node_composite_filter.cc
   nodes/node_composite_flip.cc
+  nodes/node_composite_gemini.cc
   nodes/node_composite_glare.cc
   nodes/node_composite_group.cc
   nodes/node_composite_hue_correct.cc

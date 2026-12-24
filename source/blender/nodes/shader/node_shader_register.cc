@@ -52,6 +52,8 @@ void register_shader_nodes()
   register_node_type_sh_fresnel();
   register_node_type_sh_gamma();
   register_node_type_sh_geometry();
+  register_node_type_sh_glsl_function();
+  register_node_type_sh_glsl_npr();
   register_node_type_sh_hair_info();
   register_node_type_sh_holdout();
   register_node_type_sh_hue_sat();
@@ -64,6 +66,7 @@ void register_shader_nodes()
   register_node_type_sh_light_iter_internal_input();
   register_node_type_sh_light_iter_internal_output();
   register_node_type_sh_light_path();
+  register_node_type_sh_light_projection();
   register_node_type_sh_map_range();
   register_node_type_sh_mapping();
   register_node_type_sh_math();
@@ -77,6 +80,7 @@ void register_shader_nodes()
   register_node_type_sh_output_light();
   register_node_type_sh_output_linestyle();
   register_node_type_sh_output_material();
+  register_node_type_sh_outline_control();
   register_node_type_sh_output_world();
   register_node_type_sh_particle_info();
   register_node_type_sh_point_info();

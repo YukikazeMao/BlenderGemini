@@ -265,4 +265,25 @@ void PathTraceDisplay::flush()
   driver_->flush();
 }
 
+bool PathTraceDisplay::supports_eevee_dof() const
+{
+  return driver_ && driver_->supports_eevee_dof();
+}
+
+void PathTraceDisplay::set_eevee_dof_enabled(const bool enabled)
+{
+  if (driver_) {
+    driver_->set_eevee_dof_enabled(enabled);
+  }
+}
+
+void PathTraceDisplay::update_eevee_dof_depth(const float *depth_pixels,
+                                              const int width,
+                                              const int height)
+{
+  if (driver_) {
+    driver_->update_eevee_dof_depth(depth_pixels, width, height);
+  }
+}
+
 CCL_NAMESPACE_END

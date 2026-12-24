@@ -83,6 +83,8 @@ inline bool operator==(const CameraData &a, const CameraData &b)
          (a.fisheye_polynomial_bias == b.fisheye_polynomial_bias) &&
          (a.fisheye_polynomial_coefficients == b.fisheye_polynomial_coefficients) &&
          (a.central_cylindrical_range == b.central_cylindrical_range) &&
+         (a.brown_conrady_k == b.brown_conrady_k) &&
+         (a.brown_conrady_p == b.brown_conrady_p) &&
          (a.panoramic_view_mask == b.panoramic_view_mask) && (a.type == b.type);
 }
 

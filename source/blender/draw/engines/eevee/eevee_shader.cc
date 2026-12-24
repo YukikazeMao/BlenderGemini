@@ -165,7 +165,8 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        DOF_STABILIZE,
                                        DOF_TILES_DILATE_MINABS,
                                        DOF_TILES_DILATE_MINMAX,
-                                       DOF_TILES_FLATTEN};
+                                       DOF_TILES_FLATTEN,
+                                       DOF_DEPTH_FROM_LINEAR};
     request(DEPTH_OF_FIELD_SHADERS, AS_SPAN(shader_list));
   }
   {
@@ -178,7 +179,8 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
     request(FAST_GI_SHADERS, AS_SPAN(shader_list));
   }
   {
-    const eShaderType shader_list[] = {LIGHT_CULLING_DEBUG,
+    const eShaderType shader_list[] = {LIGHT_COOKIE_PACK,
+                                       LIGHT_CULLING_DEBUG,
                                        LIGHT_CULLING_SELECT,
                                        LIGHT_CULLING_SORT,
                                        LIGHT_CULLING_TILE,
@@ -446,6 +448,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_depth_of_field_tiles_dilate_minmax";
     case DOF_TILES_FLATTEN:
       return "eevee_depth_of_field_tiles_flatten";
+    case DOF_DEPTH_FROM_LINEAR:
+      return "eevee_depth_of_field_depth_from_linear";
+    case LIGHT_COOKIE_PACK:
+      return "eevee_light_cookie_pack";
     case LIGHT_CULLING_DEBUG:
       return "eevee_light_culling_debug";
     case LIGHT_CULLING_SELECT:
@@ -480,6 +486,40 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_tile_compact";
     case RENDERPASS_CLEAR:
       return "eevee_renderpass_clear";
+    case OUTLINE_DETECT:
+      return "eevee_outline_detect";
+    case OUTLINE_FACTOR_BLUR:
+      return "eevee_outline_factor_blur";
+    case OUTLINE_JFA_INIT:
+      return "eevee_outline_jfa_init";
+    case OUTLINE_JFA_STEP:
+      return "eevee_outline_jfa_step";
+    case OUTLINE_RESOLVE:
+      return "eevee_outline_resolve";
+    case OUTLINE_FREESTYLE:
+      return "eevee_outline_freestyle";
+    case VBAO_TRACE:
+      return "eevee_vbao_trace";
+    case VBAO_TEMPORAL:
+      return "eevee_vbao_temporal";
+    case VBAO_RESOLVE:
+      return "eevee_vbao_resolve";
+    case DDGI_RAY_TRACE:
+      return "eevee_ddgi_ray_trace";
+    case DDGI_CLASSIFY:
+      return "eevee_ddgi_classify";
+    case DDGI_BLEND_IRRADIANCE:
+      return "eevee_ddgi_blend_irradiance";
+    case DDGI_BLEND_DISTANCE:
+      return "eevee_ddgi_blend_distance";
+    case DDGI_DEBUG_PROBES:
+      return "eevee_ddgi_debug_probes";
+    case RT_THICKNESS_EVAL:
+      return "eevee_rt_thickness_eval";
+    case RT_THICKNESS_FILTER:
+      return "eevee_rt_thickness_filter";
+    case RT_THICKNESS_DEBUG:
+      return "eevee_rt_thickness_debug";
     case LIGHTPROBE_IRRADIANCE_BOUNDS:
       return "eevee_lightprobe_volume_bounds";
     case LIGHTPROBE_IRRADIANCE_OFFSET:
@@ -777,6 +817,13 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.fragment_source("eevee_surf_volume.bsl.hh");
           info.fragment_function("eevee_surf_volume");
           break;
+        case MAT_PIPE_LIGHT_BAKE:
+          pipeline_info_name = "eevee_surf_light_bake_infos_";
+          info.name_ += "_light_bake";
+          info.define("closure_to_rgba", "closure_to_rgba_light_bake");
+          info.fragment_source("eevee_surf_light_bake.bsl.hh");
+          info.fragment_function("eevee_surf_light_bake");
+          break;
         default:
           pipeline_info_name = "eevee_surf_world_infos_";
           info.name_ += "_world";
@@ -968,6 +1015,11 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
 
   info.compilation_constant(
       gpu::shader::Type::bool_t, "use_aov_output", pipeline_type == MAT_PIPE_DEFERRED);
+  info.compilation_constant(
+      gpu::shader::Type::bool_t,
+      "use_outline_output",
+      (pipeline_type == MAT_PIPE_DEFERRED) && !is_hybrid &&
+          !ELEM(geometry_type, MAT_GEOM_WORLD, MAT_GEOM_VOLUME));
 
   if (!pipeline_info_name.is_empty()) {
     info.additional_info(pipeline_info_name);
@@ -1114,6 +1166,9 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     info.compilation_constant(gpu::shader::Type::bool_t,
                               "gbuffer_has_subsurface",
                               GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE));
+    info.compilation_constant(gpu::shader::Type::bool_t,
+                              "gbuffer_use_rt_thickness",
+                              GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE_RT_THICKNESS));
     info.compilation_constant(gpu::shader::Type::bool_t,
                               "gbuffer_has_translucent",
                               GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT));
@@ -1334,6 +1389,56 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
 
   std::stringstream vert_gen, frag_gen;
 
+  auto resolve_generated_deps = [&](Vector<StringRefNull> &deps, std::stringstream &out_gen) {
+    if (GPU_material_generated_source_count(gpumat) == 0) {
+      return out_gen.str();
+    }
+    Set<StringRefNull> static_deps;
+    Vector<StringRefNull> static_deps_ordered;
+    Set<StringRefNull> emitted;
+    std::stringstream gen_block;
+    auto find_gen = [&](const StringRefNull filename) -> const GPUMaterialGeneratedSource * {
+      for (int i = 0; i < GPU_material_generated_source_count(gpumat); i++) {
+        const GPUMaterialGeneratedSource *src = GPU_material_generated_source_get(gpumat, i);
+        if (src != nullptr && src->filename == filename) {
+          return src;
+        }
+      }
+      return nullptr;
+    };
+    auto append_dep = [&](auto &self, const StringRefNull dep_name) -> void {
+      if (dep_name.is_empty()) {
+        return;
+      }
+      const GPUMaterialGeneratedSource *src = find_gen(dep_name);
+      if (src == nullptr) {
+        if (static_deps.add(dep_name)) {
+          static_deps_ordered.append(dep_name);
+        }
+        return;
+      }
+      if (!emitted.add(dep_name)) {
+        return;
+      }
+      for (const std::string &sub_dep : src->dependencies) {
+        self(self, StringRefNull(sub_dep.c_str()));
+      }
+      gen_block << src->content;
+      if (!src->content.empty() && src->content.back() != '\n') {
+        gen_block << "\n";
+      }
+      gen_block << "\n";
+    };
+    for (const StringRefNull dep : deps) {
+      append_dep(append_dep, dep);
+    }
+    deps.clear();
+    for (const StringRefNull dep : static_deps_ordered) {
+      deps.append(dep);
+    }
+    return gen_block.str() + out_gen.str();
+  };
+
   if (do_vertex_attrib_load) {
     vert_gen << global_vars.str() << "void attrib_load(" << domain_type_vert << " domain)"
              << attr_load.str();
@@ -1402,8 +1507,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
       dependencies.extend(codegen.displacement.dependencies);
     }
 
-    info.generated_sources.append(
-        {"eevee_nodetree_vert_lib.bsl.hh", dependencies, vert_gen.str()});
+    std::string vert_str = resolve_generated_deps(dependencies, vert_gen);
+    info.generated_sources.append({"eevee_nodetree_vert_lib.bsl.hh", dependencies, vert_str});
   }
 
   if (pipeline_type != MAT_PIPE_VOLUME_OCCUPANCY) {
@@ -1479,8 +1584,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     dependencies.extend(codegen.volume.dependencies);
     frag_gen << "}\n\n";
 
-    info.generated_sources.append(
-        {"eevee_nodetree_frag_lib.bsl.hh", dependencies, frag_gen.str()});
+    std::string frag_str = resolve_generated_deps(dependencies, frag_gen);
+    info.generated_sources.append({"eevee_nodetree_frag_lib.bsl.hh", dependencies, frag_str});
   }
 
   const char *material_name = (info.name_.c_str() + 2);
@@ -1645,6 +1750,29 @@ GPUMaterial *ShaderModule::world_shader_get(blender::World *blender_world,
       nodetree,
       &blender_world->gpumaterial,
       blender_world->id.name,
+      GPU_MAT_EEVEE,
+      shader_uuid,
+      deferred_compilation,
+      codegen_callback,
+      &thunk);
+  store_node_tree_errors(material_from_tree);
+  return material_from_tree.material;
+}
+
+GPUMaterial *ShaderModule::light_shader_get(const char *name,
+                                            bNodeTree *nodetree,
+                                            ListBaseT<LinkData> *gpumaterials,
+                                            bool deferred_compilation)
+{
+  uint64_t shader_uuid = shader_uuid_from_material_type(MAT_PIPE_LIGHT_BAKE, MAT_GEOM_WORLD);
+
+  CallbackThunk thunk = {this, nullptr};
+
+  GPUMaterialFromNodeTreeResult material_from_tree = GPU_material_from_nodetree(
+      nullptr,
+      nodetree,
+      gpumaterials,
+      name,
       GPU_MAT_EEVEE,
       shader_uuid,
       deferred_compilation,

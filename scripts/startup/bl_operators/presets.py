@@ -390,7 +390,8 @@ class AddPresetCamera(AddPresetBase, Operator):
     preset_menu = "CAMERA_PT_presets"
 
     preset_defines = [
-        "cam = bpy.context.camera"
+        "cam = bpy.context.camera",
+        "dof = cam.dof",
     ]
 
     preset_subdir = "camera"
@@ -398,6 +399,11 @@ class AddPresetCamera(AddPresetBase, Operator):
     use_focal_length: BoolProperty(
         name="Include Focal Length",
         description="Include focal length into the preset",
+        options={'SKIP_SAVE'},
+    )
+    use_dof: BoolProperty(
+        name="Include Depth of Field",
+        description="Include depth of field and stylized bokeh settings in the preset",
         options={'SKIP_SAVE'},
     )
 
@@ -411,7 +417,50 @@ class AddPresetCamera(AddPresetBase, Operator):
         if self.use_focal_length:
             preset_values.append("cam.lens")
             preset_values.append("cam.lens_unit")
+        if self.use_dof:
+            preset_values.extend(AddPresetCameraDOF.preset_values)
         return preset_values
+
+
+class AddPresetCameraDOF(AddPresetBase, Operator):
+    """Add or remove a Camera Depth of Field / Bokeh Preset"""
+    bl_idname = "camera.dof_preset_add"
+    bl_label = "Add Bokeh Preset"
+    preset_menu = "CAMERA_PT_dof_presets"
+
+    preset_defines = [
+        "cam = bpy.context.camera",
+        "dof = cam.dof",
+    ]
+
+    preset_values = [
+        "dof.use_dof",
+        "dof.focus_distance",
+        "dof.aperture_fstop",
+        "dof.aperture_blades",
+        "dof.aperture_rotation",
+        "dof.aperture_ratio",
+        "dof.bokeh_bubble",
+        "dof.bokeh_cats_eye",
+        "dof.bokeh_swirl",
+        "dof.bokeh_field_curvature",
+        "dof.bokeh_outline_strength",
+        "dof.bokeh_cats_eye_rim_mode",
+        "dof.bokeh_dirt_strength",
+        "dof.bokeh_dirt_shape",
+        "dof.bokeh_dirt_seed",
+        "dof.bokeh_dirt_rotation",
+        "dof.bokeh_dirt_diffraction",
+        "dof.bokeh_dispersion_mode",
+        "dof.bokeh_dispersion_strength",
+        "dof.bokeh_dispersion_invert_fg",
+        "dof.bokeh_preserve_energy",
+        "dof.bokeh_bloom",
+        "dof.bokeh_bloom_radius",
+        "dof.bokeh_gamma",
+    ]
+
+    preset_subdir = "camera/dof"
 
 
 class AddPresetCameraSafeAreas(AddPresetBase, Operator):
@@ -1073,6 +1122,7 @@ class AddPresetGpencilMaterial(AddPresetBase, Operator):
 
 classes = (
     AddPresetCamera,
+    AddPresetCameraDOF,
     AddPresetCloth,
     AddPresetFluid,
     AddPresetHairDynamics,

@@ -137,6 +137,9 @@ void PathTrace::reset(const BufferParams &full_params,
   }
 
   render_state_.has_denoised_result = false;
+  render_state_.eevee_dof_depth_uploaded = false;
+  render_state_.eevee_dof_depth_width = 0;
+  render_state_.eevee_dof_depth_height = 0;
   render_state_.tile_written = false;
 
   did_draw_after_reset_ = false;
@@ -243,6 +246,11 @@ void PathTrace::render_pipeline(RenderWork render_work)
   }
 
   denoise_volume_guiding_buffers(render_work, has_volume);
+  if (render_cancel_.is_requested) {
+    return;
+  }
+
+  update_eevee_dof_depth(render_work);
   if (render_cancel_.is_requested) {
     return;
   }
@@ -731,6 +739,59 @@ void PathTrace::denoise_volume_guiding_buffers(const RenderWork &render_work,
   render_scheduler_.report_volume_guiding_denoise_time(render_work, time_dt() - start_time);
 }
 
+void PathTrace::set_eevee_dof_enabled(const bool enabled)
+{
+  eevee_dof_enabled_ = enabled;
+  if (display_) {
+    display_->set_eevee_dof_enabled(enabled);
+  }
+}
+
+void PathTrace::update_eevee_dof_depth(const RenderWork &render_work)
+{
+  if (!eevee_dof_enabled_ || !render_work.display.update || !display_ ||
+      !display_->supports_eevee_dof())
+  {
+    return;
+  }
+
+  display_->set_eevee_dof_enabled(true);
+
+  const BufferParams &depth_params = render_state_.effective_big_tile_params;
+  const int depth_offset = depth_params.get_pass_offset(PASS_DEPTH, PassMode::NOISY);
+  const int w = depth_params.window_width;
+  const int h = depth_params.window_height;
+  const bool need_depth = !render_state_.eevee_dof_depth_uploaded ||
+                          render_state_.eevee_dof_depth_width != w ||
+                          render_state_.eevee_dof_depth_height != h;
+  if (depth_offset == PASS_UNUSED || w <= 1 || h <= 1 || !need_depth) {
+    return;
+  }
+
+  vector<float> depth_plane(size_t(w) * h, 1e10f);
+  bool ok = true;
+  for (auto &&path_trace_work : path_trace_works_) {
+    if (!path_trace_work->copy_depth_pass_to_host(depth_plane.data(), w, h)) {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    /* Convert Cycles background depth (<= 0 or non-finite) to 1e10f for EEVEE DOF_DEPTH_FROM_LINEAR.
+     */
+    parallel_for(int64_t(0), int64_t(w) * h, [&](int64_t i) {
+      const float d = depth_plane[i];
+      if (!isfinite(d) || d <= 0.0f) {
+        depth_plane[i] = 1e10f;
+      }
+    });
+    display_->update_eevee_dof_depth(depth_plane.data(), w, h);
+    render_state_.eevee_dof_depth_uploaded = true;
+    render_state_.eevee_dof_depth_width = w;
+    render_state_.eevee_dof_depth_height = h;
+  }
+}
+
 void PathTrace::set_output_driver(unique_ptr<OutputDriver> driver)
 {
   output_driver_ = std::move(driver);
@@ -745,6 +806,7 @@ void PathTrace::set_display_driver(unique_ptr<DisplayDriver> driver)
 
   if (driver) {
     display_ = make_unique<PathTraceDisplay>(std::move(driver));
+    display_->set_eevee_dof_enabled(eevee_dof_enabled_);
   }
   else {
     display_ = nullptr;
@@ -1290,6 +1352,14 @@ const BufferParams &PathTrace::get_render_tile_params() const
 bool PathTrace::has_denoised_result() const
 {
   return render_state_.has_denoised_result;
+}
+
+bool PathTrace::has_denoised_upscaling() const
+{
+  return render_state_.effective_denoised_big_tile_params.width !=
+             render_state_.effective_big_tile_params.width ||
+         render_state_.effective_denoised_big_tile_params.height !=
+             render_state_.effective_big_tile_params.height;
 }
 
 void PathTrace::destroy_gpu_resources()

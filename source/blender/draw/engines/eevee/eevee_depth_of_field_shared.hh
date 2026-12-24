@@ -55,9 +55,49 @@ struct [[host_shared]] DepthOfFieldData {
   float filter_center_weight;
   /** Max number of sprite in the scatter pass for each ground. */
   uint scatter_max_rect;
+  /** Stylized bokeh parameters. */
+  float bokeh_bubble;
+  float bokeh_cats_eye;
 
-  int _pad0;
-  int _pad1;
+  float bokeh_swirl;
+  float bokeh_field_curvature;
+  float focus_distance;
+  int use_custom_bokeh;
+
+  float bokeh_bloom;
+  float bokeh_bloom_radius;
+  float bokeh_gamma;
+  float bokeh_dirt_strength;
+
+  int bokeh_dirt_shape;
+  int bokeh_dirt_seed;
+  float bokeh_outline_strength;
+  int bokeh_cats_eye_rim_mode;
+
+  int bokeh_dispersion_mode;
+  float bokeh_dispersion_strength;
+  float bokeh_dirt_rotation;
+  float bokeh_dirt_diffraction;
+
+  int bokeh_dispersion_invert_fg;
+  int bokeh_preserve_energy;
+  int bokeh_cats_eye_invert_fg;
+  int bokeh_bubble_invert_fg;
+
+  float bokeh_cats_eye_asymmetry;
+  float bokeh_hood_cut;
+  float bokeh_blade_curvature;
+  float bokeh_donut_radius;
+
+  float bokeh_donut_eccentricity;
+  float bokeh_donut_spider;
+  float bokeh_astigmatism;
+  float bokeh_coma;
+
+  int bokeh_anamorphic_flip_fg;
+  int _pad_bokeh0;
+  int _pad_bokeh1;
+  int _pad_bokeh2;
 };
 
 struct [[host_shared]] ScatterRect {
@@ -88,6 +128,29 @@ static inline float circle_to_polygon_radius(float sides_count, float theta)
   float side_angle = (2.0f * EEVEE_PI) / sides_count;
   return cosf(side_angle * 0.5f) /
          cosf(theta - side_angle * floorf((sides_count * theta + EEVEE_PI) / (2.0f * EEVEE_PI)));
+}
+
+/* Curved iris blade variant of circle_to_polygon_radius:
+ * curvature > 0 bows edges outward toward a rounded iris;
+ * curvature < 0 pinches blade midpoints inward into concave Contax ninja-star blades. */
+static inline float circle_to_curved_polygon_radius(float sides_count,
+                                                    float theta,
+                                                    float curvature)
+{
+  float side_angle = (2.0f * EEVEE_PI) / sides_count;
+  float local_theta = theta -
+                      side_angle * floorf((sides_count * theta + EEVEE_PI) / (2.0f * EEVEE_PI));
+  float r_poly = cosf(side_angle * 0.5f) / cosf(local_theta);
+  if (curvature > 0.0f) {
+    return r_poly + (1.0f - r_poly) * (curvature * 0.85f);
+  }
+  if (curvature < 0.0f) {
+    float u = local_theta / (side_angle * 0.5f);
+    float pinch = (1.0f - u * u) * (-curvature) * 0.42f;
+    float r_curved = r_poly * (1.0f - pinch);
+    return (r_curved > 0.15f) ? r_curved : 0.15f;
+  }
+  return r_poly;
 }
 
 /* Remap input angle to have homogenous spacing of points along a polygon edge.

@@ -72,6 +72,8 @@ NODE_DEFINE(Camera)
   SOCKET_UINT(blades, "Blades", 0);
   SOCKET_FLOAT(bladesrotation, "Blades Rotation", 0.0f);
 
+  SOCKET_BOOLEAN(use_ignore_dof, "Use Ignore DOF", false);
+
   SOCKET_TRANSFORM(matrix, "Matrix", transform_identity());
   SOCKET_TRANSFORM_ARRAY(motion, "Motion", array<Transform>());
 
@@ -450,11 +452,11 @@ void Camera::update(Scene *scene)
     }
   }
 
-  /* depth of field */
-  kcam->aperturesize = aperturesize;
+  /* depth of field (hard-disabled in Cycles kernel when EEVEE post-DOF takeover is active) */
+  kcam->aperturesize = use_ignore_dof ? 0.0f : aperturesize;
   kcam->focaldistance = max(focaldistance, 1e-5f);
-  kcam->blades = (blades < 3) ? 0.0f : blades;
-  kcam->bladesrotation = bladesrotation;
+  kcam->blades = (use_ignore_dof || blades < 3) ? 0.0f : blades;
+  kcam->bladesrotation = use_ignore_dof ? 0.0f : bladesrotation;
 
   /* motion blur */
   kcam->shuttertime = (need_motion == Scene::MOTION_BLUR) ? shuttertime : -1.0f;

@@ -78,6 +78,7 @@ enum eShaderType {
   DOF_TILES_DILATE_MINABS,
   DOF_TILES_DILATE_MINMAX,
   DOF_TILES_FLATTEN,
+  DOF_DEPTH_FROM_LINEAR,
 
   HIZ_UPDATE,
   HIZ_UPDATE_LAYER,
@@ -88,6 +89,7 @@ enum eShaderType {
   FAST_GI_SCAN,
   FAST_GI_SETUP,
 
+  LIGHT_COOKIE_PACK,
   LIGHT_CULLING_DEBUG,
   LIGHT_CULLING_SELECT,
   LIGHT_CULLING_SORT,
@@ -159,6 +161,27 @@ enum eShaderType {
   SURFEL_LIST_PREPARE,
   SURFEL_LIST_SORT,
   SURFEL_RAY,
+
+  OUTLINE_DETECT,
+  OUTLINE_FACTOR_BLUR,
+  OUTLINE_JFA_INIT,
+  OUTLINE_JFA_STEP,
+  OUTLINE_RESOLVE,
+  OUTLINE_FREESTYLE,
+
+  VBAO_TRACE,
+  VBAO_TEMPORAL,
+  VBAO_RESOLVE,
+
+  DDGI_RAY_TRACE,
+  DDGI_CLASSIFY,
+  DDGI_BLEND_IRRADIANCE,
+  DDGI_BLEND_DISTANCE,
+  DDGI_DEBUG_PROBES,
+
+  RT_THICKNESS_EVAL,
+  RT_THICKNESS_FILTER,
+  RT_THICKNESS_DEBUG,
 
   TRANSPARENCY_RESOLVE,
 
@@ -289,6 +312,10 @@ class ShaderModule {
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,
+                                bool deferred_compilation);
+  GPUMaterial *light_shader_get(const char *name,
+                                bNodeTree *nodetree,
+                                ListBaseT<LinkData> *gpumaterials,
                                 bool deferred_compilation);
 
   void material_create_info_amend(GPUMaterial *mat, GPUCodegenOutput *codegen);

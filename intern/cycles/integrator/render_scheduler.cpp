@@ -893,6 +893,12 @@ int RenderScheduler::get_num_samples_to_path_trace() const
     return 1;
   }
 
+  /* Interactive temporal denoisers like DLSS require 1 sample per update with per-sample pixel
+   * jitter so temporal accumulation converges properly in background renders as well. */
+  if (background_ && is_denoiser_interactive()) {
+    return 1;
+  }
+
   const int num_samples_per_update = calculate_num_samples_per_update();
   const int path_trace_start_sample = get_start_sample_to_path_trace();
 
@@ -980,6 +986,14 @@ int RenderScheduler::get_num_samples_to_path_trace() const
     num_samples_to_render = min(limit_samples_per_update_, num_samples_to_render);
   }
 
+  if (denoiser_params_.use && !denoiser_params_.after_sampling &&
+      denoiser_params_.start_sample > 1 &&
+      state_.num_rendered_samples < denoiser_params_.start_sample)
+  {
+    num_samples_to_render = min(num_samples_to_render,
+                                denoiser_params_.start_sample - state_.num_rendered_samples);
+  }
+
   /* If adaptive sampling is not use, render as many samples per update as possible, keeping
    * the device fully occupied, without much overhead of display updates. */
   if (!adaptive_sampling_.use) {
@@ -1053,7 +1067,16 @@ bool RenderScheduler::work_need_denoise(bool &delayed, bool &ready_to_display)
     return true;
   }
 
-  if (background_) {
+  if (denoiser_params_.after_sampling) {
+    ready_to_display = false;
+    return false;
+  }
+
+  if (is_denoiser_interactive()) {
+    return true;
+  }
+
+  if (background_ && denoiser_params_.type != DENOISER_DLSS) {
     /* Background render, only denoise when rendering the last sample. */
     /* TODO(sergey): Follow similar logic to viewport, giving an overview of how final denoised
      * image looks like even for the background rendering. */
@@ -1061,10 +1084,6 @@ bool RenderScheduler::work_need_denoise(bool &delayed, bool &ready_to_display)
   }
 
   /* Viewport render. */
-
-  if (is_denoiser_interactive()) {
-    return true;
-  }
 
   /* Navigation might render multiple samples at a lower resolution. Those are not to be counted as
    * final samples. */
@@ -1252,7 +1271,7 @@ bool RenderScheduler::is_denoise_active_during_update() const
     return false;
   }
 
-  if (denoiser_params_.start_sample > 1) {
+  if (denoiser_params_.after_sampling || denoiser_params_.start_sample > 1) {
     return false;
   }
 
@@ -1261,7 +1280,9 @@ bool RenderScheduler::is_denoise_active_during_update() const
 
 bool RenderScheduler::is_denoiser_interactive() const
 {
-  return denoiser_params_.use && denoiser_params_.type == DENOISER_DLSS;
+  return denoiser_params_.use && denoiser_params_.type == DENOISER_DLSS &&
+         !denoiser_params_.after_sampling && denoiser_params_.start_sample <= 1 &&
+         !denoiser_params_.use_dof;
 }
 
 bool RenderScheduler::work_is_usable_for_first_render_estimation(const RenderWork &render_work)

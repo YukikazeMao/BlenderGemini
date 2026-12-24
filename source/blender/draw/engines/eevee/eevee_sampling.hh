@@ -158,6 +158,12 @@ class Sampling {
     return sample_;
   }
 
+  /* Consecutive viewport sample count since last reset. */
+  int64_t viewport_sample_index() const
+  {
+    return viewport_sample_;
+  }
+
   /* Updates the current progress towards the time limit. Must be called after a sample has been
    * rendered and before `finished` or `finished_viewport` are called. */
   void update_time();

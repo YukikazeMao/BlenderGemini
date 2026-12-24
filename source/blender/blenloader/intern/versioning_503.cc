@@ -7,13 +7,16 @@
  */
 
 #define DNA_DEPRECATED_ALLOW
+#define DNA_GENFILE_VERSIONING_MACROS
 
 #include "DNA_ID.h"
 #include "DNA_brush_types.h"
 #include "DNA_camera_types.h"
 #include "DNA_collection_types.h"
 #include "DNA_curves_types.h"
+#include "DNA_genfile.h"
 #include "DNA_grease_pencil_types.h"
+#include "DNA_light_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_node_tree_interface_types.h"
@@ -348,7 +351,7 @@ void do_versions_after_linking_503(FileData * /*fd*/, Main *bmain)
    */
 }
 
-void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
+void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
 {
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 503, 1)) {
     for (Scene &scene : bmain->scenes) {
@@ -740,6 +743,66 @@ void blo_do_versions_503(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
    */
   for (Mesh &mesh : bmain->meshes) {
     bke::mesh_skin_to_generic(mesh);
+  }
+
+  if (fd && !DNA_struct_member_exists(fd->filesdna, "Light", "float", "indirect_fac")) {
+    for (Light &la : bmain->lights) {
+      la.indirect_fac = 1.0f;
+    }
+  }
+
+  if (fd && !DNA_struct_member_exists(fd->filesdna, "SceneEEVEE", "int", "portal_max_bounces")) {
+    for (Scene &scene : bmain->scenes) {
+      scene.eevee.portal_max_bounces = 1;
+    }
+  }
+
+  if (fd) {
+    /* These settings may be absent even in files with the same subversion, including startup. */
+    const bool missing_ddgi = !DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "float", "ddgi_intensity");
+    const bool missing_vbao = !DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "float", "vbao_intensity");
+    const bool missing_rt_thickness = !DNA_struct_member_exists(
+        fd->filesdna, "SceneEEVEE", "float", "rt_thickness_max_distance");
+    const SceneEEVEE defaults{};
+
+    if (missing_ddgi) {
+      for (Scene &scene : bmain->scenes) {
+        SceneEEVEE &eevee = scene.eevee;
+        eevee.ddgi_flags = defaults.ddgi_flags;
+        eevee.ddgi_rays_per_probe = defaults.ddgi_rays_per_probe;
+        eevee.ddgi_intensity = defaults.ddgi_intensity;
+        eevee.ddgi_hysteresis = defaults.ddgi_hysteresis;
+        eevee.ddgi_max_ray_distance = defaults.ddgi_max_ray_distance;
+        eevee.ddgi_bounce_energy = defaults.ddgi_bounce_energy;
+        eevee.ddgi_normal_bias = defaults.ddgi_normal_bias;
+        eevee.ddgi_view_bias = defaults.ddgi_view_bias;
+      }
+    }
+    if (missing_vbao) {
+      for (Scene &scene : bmain->scenes) {
+        SceneEEVEE &eevee = scene.eevee;
+        eevee.vbao_flags = defaults.vbao_flags;
+        eevee.vbao_slices = defaults.vbao_slices;
+        eevee.vbao_steps = defaults.vbao_steps;
+        eevee.vbao_resolution_scale = defaults.vbao_resolution_scale;
+        eevee.vbao_intensity = defaults.vbao_intensity;
+        eevee.vbao_radius = defaults.vbao_radius;
+        eevee.vbao_thickness = defaults.vbao_thickness;
+        eevee.vbao_ddgi_weight = defaults.vbao_ddgi_weight;
+      }
+    }
+    if (missing_rt_thickness) {
+      for (Scene &scene : bmain->scenes) {
+        SceneEEVEE &eevee = scene.eevee;
+        eevee.rt_thickness_flags = defaults.rt_thickness_flags;
+        eevee.rt_thickness_samples = defaults.rt_thickness_samples;
+        eevee.rt_thickness_resolution = defaults.rt_thickness_resolution;
+        eevee.rt_thickness_override_mode = defaults.rt_thickness_override_mode;
+        eevee.rt_thickness_max_distance = defaults.rt_thickness_max_distance;
+      }
+    }
   }
 }
 

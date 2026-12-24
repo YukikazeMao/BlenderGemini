@@ -1337,8 +1337,18 @@ struct UserDef {
 
   UserDef_Experimental experimental;
 
+  /** BlenderGemini5.3 feature compatibility disable flags (0 = all enabled). */
+  int gemini_compat_flags = 0;
+  int _pad_gemini = 0;
+
   /** Runtime data (keep last). */
   UserDef_Runtime runtime;
+};
+
+enum eUserpref_GeminiCompatFlag : int {
+  USER_GEMINI_DISABLE_PROBE_RT = (1 << 1),
+  USER_GEMINI_DISABLE_LIGHT_PROJ = (1 << 2),
+  USER_GEMINI_DISABLE_BOKEH_FX = (1 << 3),
 };
 
 /** From `source/blender/blenkernel/intern/blender.cc`. */

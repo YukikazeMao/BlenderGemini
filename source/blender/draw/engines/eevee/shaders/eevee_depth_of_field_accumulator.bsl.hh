@@ -45,6 +45,10 @@ namespace eevee::dof {
 struct DofGatherData {
   float4 color;
   float weight;
+  float3 weight_rgb;
+  float3 kernel_rgb;
+  float kernel_alpha;
+  float shape_mask;
   float dist; /* TODO remove */
   /* For scatter occlusion. */
   float coc;
@@ -83,6 +87,7 @@ struct Accumulator {
   [[resource_table]] AccumulatorConstants consts;
 
   [[sampler(5), condition(use_lut)]] sampler2D bokeh_lut_tx;
+  [[sampler(6)]] sampler2D custom_bokeh_tx;
 
   [[uniform(0)]] const DepthOfFieldData &dof_buf;
 
@@ -116,22 +121,273 @@ struct Accumulator {
     return saturate(coc - bordering_radius);
   }
 
+  float dof_gather_eval_channel_weight(float2 kc,
+                                       float2 screen_ndc,
+                                       bool is_fg,
+                                       bool check_disk,
+                                       float stylize_fade,
+                                       float aa_norm,
+                                       int channel)
+  {
+    float2 k_eval = kc;
+    float coma_weight = 1.0f;
+    if (dof_buf.bokeh_coma != 0.0f) {
+      dof_coma_eval(kc, screen_ndc, dof_buf.texel_size, dof_buf.bokeh_coma, is_fg, k_eval, coma_weight);
+    }
+
+    float sdf_main = length(k_eval) - 1.0f;
+    float sdf_vig_outer = -1.0f;
+    float sdf_vig_inner = -1.0f;
+    float sdf_vig = dof_cats_eye_sdf(k_eval,
+                                     screen_ndc,
+                                     dof_buf.texel_size,
+                                     dof_buf.bokeh_cats_eye,
+                                     dof_buf.bokeh_cats_eye_asymmetry,
+                                     dof_buf.bokeh_hood_cut,
+                                     is_fg,
+                                     dof_buf.bokeh_cats_eye_invert_fg,
+                                     sdf_vig_outer,
+                                     sdf_vig_inner);
+    float sdf_donut = dof_donut_sdf(k_eval,
+                                    screen_ndc,
+                                    dof_buf.texel_size,
+                                    dof_buf.bokeh_donut_radius,
+                                    dof_buf.bokeh_donut_eccentricity,
+                                    dof_buf.bokeh_donut_spider,
+                                    dof_buf.bokeh_rotation,
+                                    is_fg);
+    bool has_shape_cut = (dof_buf.bokeh_cats_eye > 0.0f) || (dof_buf.bokeh_hood_cut > 0.0f) ||
+                         (dof_buf.bokeh_donut_radius > 0.0f) || (dof_buf.bokeh_coma != 0.0f);
+    float sdf_comb = sdf_main;
+    if (dof_buf.bokeh_cats_eye > 0.0f || dof_buf.bokeh_hood_cut > 0.0f) {
+      sdf_comb = max(sdf_comb, sdf_vig);
+    }
+    if (dof_buf.bokeh_donut_radius > 0.0f) {
+      sdf_comb = max(sdf_comb, sdf_donut);
+    }
+
+    float w = coma_weight;
+    if (check_disk || has_shape_cut) {
+      w *= saturate(0.5f - sdf_comb / aa_norm);
+    }
+    if (w <= 0.0f) {
+      return 0.0f;
+    }
+
+    float outline_eff = dof_buf.bokeh_outline_strength * stylize_fade;
+    float bubble_eff = dof_buf.bokeh_bubble * stylize_fade;
+    float dirt_eff = dof_buf.bokeh_dirt_strength * stylize_fade;
+
+    if (outline_eff > 0.0f) {
+      w *= dof_outline_rim_weight(sdf_comb,
+                                  sdf_vig_outer,
+                                  sdf_vig_inner,
+                                  dof_buf.bokeh_cats_eye,
+                                  dof_buf.bokeh_cats_eye_rim_mode,
+                                  is_fg,
+                                  dof_buf.bokeh_cats_eye_invert_fg,
+                                  0.22f,
+                                  outline_eff);
+    }
+
+    if (bubble_eff != 0.0f) {
+      w *= dof_bubble_weight(
+          saturate(length(k_eval)), bubble_eff, is_fg, dof_buf.bokeh_bubble_invert_fg);
+    }
+
+    if (dirt_eff > 0.0f) {
+      w *= dof_bokeh_dirt(is_fg ? -k_eval : k_eval,
+                          screen_ndc,
+                          dof_buf.bokeh_dirt_shape,
+                          dof_buf.bokeh_dirt_seed,
+                          dof_buf.bokeh_dirt_rotation,
+                          dirt_eff,
+                          dof_buf.bokeh_dirt_diffraction);
+    }
+
+    if (dof_buf.use_custom_bokeh != 0) {
+      float2 tex_uv = (is_fg ? -k_eval : k_eval) * 0.5f + 0.5f;
+      float3 tex_rgb = textureLod(custom_bokeh_tx, saturate(tex_uv), 0.0f).rgb;
+      float c_val = (channel == 0) ? tex_rgb.r : ((channel == 1) ? tex_rgb.g : tex_rgb.b);
+      w *= c_val * step(length(k_eval), 1.001f);
+    }
+    return w;
+  }
+
+  void dof_gather_stylized_kernel_weight(float2 k_uv,
+                                           float2 screen_ndc,
+                                           bool is_fg,
+                                           float signed_coc_px,
+                                           float3 &out_rgb,
+                                           float &out_alpha,
+                                           float &out_shape_mask)
+  {
+    float stylize_fade = dof_stylized_coc_fade(signed_coc_px);
+    float aa_norm = clamp(2.4f / max(abs(signed_coc_px), 2.0f), 0.04f, 0.28f);
+    float disp_eff = dof_buf.bokeh_dispersion_strength * stylize_fade;
+    float outline_eff = dof_buf.bokeh_outline_strength * stylize_fade;
+    float bubble_eff = dof_buf.bokeh_bubble * stylize_fade;
+    float dirt_eff = dof_buf.bokeh_dirt_strength * stylize_fade;
+    float energy_comp = dof_stylized_energy_compensation(dof_buf.bokeh_dirt_shape,
+                                                         dirt_eff,
+                                                         outline_eff,
+                                                         dof_buf.bokeh_cats_eye,
+                                                         dof_buf.bokeh_cats_eye_rim_mode,
+                                                         dof_buf.bokeh_donut_radius,
+                                                         dof_buf.bokeh_preserve_energy);
+
+    if (dof_buf.bokeh_dispersion_mode != 0 && disp_eff > 0.0f) {
+      float2 k_r = dof_dispersion_channel_uv(k_uv,
+                                             screen_ndc,
+                                             dof_buf.bokeh_dispersion_mode,
+                                             disp_eff,
+                                             0,
+                                             signed_coc_px,
+                                             dof_buf.bokeh_dispersion_invert_fg);
+      float2 k_g = dof_dispersion_channel_uv(k_uv,
+                                             screen_ndc,
+                                             dof_buf.bokeh_dispersion_mode,
+                                             disp_eff,
+                                             1,
+                                             signed_coc_px,
+                                             dof_buf.bokeh_dispersion_invert_fg);
+      float2 k_b = dof_dispersion_channel_uv(k_uv,
+                                             screen_ndc,
+                                             dof_buf.bokeh_dispersion_mode,
+                                             disp_eff,
+                                             2,
+                                             signed_coc_px,
+                                             dof_buf.bokeh_dispersion_invert_fg);
+
+      out_rgb.r = dof_gather_eval_channel_weight(
+          k_r, screen_ndc, is_fg, true, stylize_fade, aa_norm, 0);
+      out_rgb.g = dof_gather_eval_channel_weight(
+          k_g, screen_ndc, is_fg, true, stylize_fade, aa_norm, 1);
+      out_rgb.b = dof_gather_eval_channel_weight(
+          k_b, screen_ndc, is_fg, true, stylize_fade, aa_norm, 2);
+      out_rgb /= energy_comp;
+      out_alpha = dot(out_rgb, float3(1.0f / 3.0f));
+      bool has_cut = (dof_buf.bokeh_cats_eye > 0.0f) || (dof_buf.bokeh_hood_cut > 0.0f) ||
+                     (dof_buf.bokeh_donut_radius > 0.0f) || (dof_buf.bokeh_coma != 0.0f);
+      out_shape_mask = has_cut ? saturate(max(out_rgb.r, max(out_rgb.g, out_rgb.b)) * 4.0f) : 1.0f;
+      return;
+    }
+
+    float2 k_eval = k_uv;
+    float coma_weight = 1.0f;
+    if (dof_buf.bokeh_coma != 0.0f) {
+      dof_coma_eval(k_uv, screen_ndc, dof_buf.texel_size, dof_buf.bokeh_coma, is_fg, k_eval, coma_weight);
+    }
+
+    float sdf_main = length(k_eval) - 1.0f;
+    float sdf_vig_outer = -1.0f;
+    float sdf_vig_inner = -1.0f;
+    float sdf_vig = dof_cats_eye_sdf(k_eval,
+                                     screen_ndc,
+                                     dof_buf.texel_size,
+                                     dof_buf.bokeh_cats_eye,
+                                     dof_buf.bokeh_cats_eye_asymmetry,
+                                     dof_buf.bokeh_hood_cut,
+                                     is_fg,
+                                     dof_buf.bokeh_cats_eye_invert_fg,
+                                     sdf_vig_outer,
+                                     sdf_vig_inner);
+    float sdf_donut = dof_donut_sdf(k_eval,
+                                    screen_ndc,
+                                    dof_buf.texel_size,
+                                    dof_buf.bokeh_donut_radius,
+                                    dof_buf.bokeh_donut_eccentricity,
+                                    dof_buf.bokeh_donut_spider,
+                                    dof_buf.bokeh_rotation,
+                                    is_fg);
+    float sdf_comb = sdf_main;
+    float sdf_cut = -1.0f;
+    bool has_shape_cut = false;
+    if (dof_buf.bokeh_cats_eye > 0.0f || dof_buf.bokeh_hood_cut > 0.0f) {
+      sdf_comb = max(sdf_comb, sdf_vig);
+      sdf_cut = max(sdf_cut, sdf_vig);
+      has_shape_cut = true;
+    }
+    if (dof_buf.bokeh_donut_radius > 0.0f) {
+      sdf_comb = max(sdf_comb, sdf_donut);
+      sdf_cut = max(sdf_cut, sdf_donut);
+      has_shape_cut = true;
+    }
+    if (dof_buf.bokeh_coma != 0.0f) {
+      sdf_cut = max(sdf_cut, sdf_main);
+      has_shape_cut = true;
+    }
+
+    out_shape_mask = has_shape_cut ? saturate(0.5f - sdf_cut / aa_norm) : 1.0f;
+    if (out_shape_mask <= 0.0f) {
+      out_rgb = float3(0.0f);
+      out_alpha = 0.0f;
+      return;
+    }
+
+    float w = coma_weight;
+    if (outline_eff > 0.0f) {
+      w *= dof_outline_rim_weight(sdf_comb,
+                                  sdf_vig_outer,
+                                  sdf_vig_inner,
+                                  dof_buf.bokeh_cats_eye,
+                                  dof_buf.bokeh_cats_eye_rim_mode,
+                                  is_fg,
+                                  dof_buf.bokeh_cats_eye_invert_fg,
+                                  0.22f,
+                                  outline_eff);
+    }
+
+    if (bubble_eff != 0.0f) {
+      w *= dof_bubble_weight(
+          saturate(length(k_eval)), bubble_eff, is_fg, dof_buf.bokeh_bubble_invert_fg);
+    }
+
+    if (dirt_eff > 0.0f) {
+      w *= dof_bokeh_dirt(is_fg ? -k_eval : k_eval,
+                          screen_ndc,
+                          dof_buf.bokeh_dirt_shape,
+                          dof_buf.bokeh_dirt_seed,
+                          dof_buf.bokeh_dirt_rotation,
+                          dirt_eff,
+                          dof_buf.bokeh_dirt_diffraction);
+    }
+
+    w /= energy_comp;
+    out_rgb = float3(w);
+    out_alpha = w;
+
+    if (dof_buf.use_custom_bokeh != 0) {
+      float2 tex_uv = (is_fg ? -k_eval : k_eval) * 0.5f + 0.5f;
+      float3 tex_rgb = textureLod(custom_bokeh_tx, saturate(tex_uv), 0.0f).rgb;
+      float in_disk = step(length(k_eval), 1.001f);
+      tex_rgb *= in_disk;
+      out_rgb *= tex_rgb;
+      out_alpha *= dot(tex_rgb, float3(1.0f / 3.0f));
+    }
+  }
+
   void dof_gather_amend_weight(DofGatherData &sample_data, float weight)
   {
     sample_data.color *= weight;
     sample_data.coc *= weight;
     sample_data.coc_sqr *= weight;
     sample_data.weight *= weight;
+    sample_data.weight_rgb *= weight;
   }
 
   void dof_gather_accumulate_sample(DofGatherData sample_data,
                                     float weight,
                                     DofGatherData &accum_data)
   {
-    accum_data.color += sample_data.color * weight;
-    accum_data.coc += sample_data.coc * weight;
-    accum_data.coc_sqr += sample_data.coc * (sample_data.coc * weight);
-    accum_data.weight += weight;
+    float3 w_rgb = weight * sample_data.kernel_rgb;
+    float w_a = weight * sample_data.kernel_alpha;
+    accum_data.color.rgb += sample_data.color.rgb * w_rgb;
+    accum_data.color.a += sample_data.color.a * w_a;
+    accum_data.coc += sample_data.coc * w_a;
+    accum_data.coc_sqr += sample_data.coc * (sample_data.coc * w_a);
+    accum_data.weight += w_a;
+    accum_data.weight_rgb += w_rgb;
   }
 
   void dof_gather_accumulate_sample_pair(DofGatherData pair_data[2],
@@ -171,7 +427,7 @@ struct Accumulator {
       float sample_weight = dof_sample_weight(pair_data[i].coc);
       float layer_weight = dof_layer_weight(pair_data[i].coc, foreground, consts.is_resolve);
       float inter_weight = dof_intersection_weight(
-          pair_data[i].coc, pair_data[i].dist, intersection_multiplier);
+          pair_data[i].coc, pair_data[i].dist, intersection_multiplier) * pair_data[i].shape_mask;
       float weight = inter_weight * layer_weight * sample_weight;
 
       /* If a CoC is larger than bordering radius we accumulate it to the general accumulator.
@@ -214,6 +470,7 @@ struct Accumulator {
       accum_data.coc = ring_data.coc;
       accum_data.coc_sqr = ring_data.coc_sqr;
       accum_data.weight = ring_data.weight;
+      accum_data.weight_rgb = ring_data.weight_rgb;
 
       accum_data.transparency = ring_data.transparency / float(sample_count);
       return;
@@ -255,6 +512,7 @@ struct Accumulator {
       accum_data.coc += ring_data.coc * one_minus_alpha;
       accum_data.coc_sqr += ring_data.coc_sqr * one_minus_alpha;
       accum_data.weight += ring_data.weight * one_minus_alpha;
+      accum_data.weight_rgb += ring_data.weight_rgb * one_minus_alpha;
 
       accum_data.transparency *= 1.0f - ring_opacity;
     }
@@ -267,6 +525,7 @@ struct Accumulator {
       accum_data.coc = accum_data.coc * one_minus_alpha + ring_data.coc;
       accum_data.coc_sqr = accum_data.coc_sqr * one_minus_alpha + ring_data.coc_sqr;
       accum_data.weight = accum_data.weight * one_minus_alpha + ring_data.weight;
+      accum_data.weight_rgb = accum_data.weight_rgb * one_minus_alpha + ring_data.weight_rgb;
     }
   }
 
@@ -315,10 +574,14 @@ struct Accumulator {
 
       /* Logic of dof_gather_accumulate_sample(). */
       weight *= (1.0f - accum_weight);
-      center_data.coc_sqr = center_data.coc * (center_data.coc * weight);
-      center_data.color *= weight;
-      center_data.coc *= weight;
-      center_data.weight = weight;
+      float3 w_rgb = weight * center_data.kernel_rgb;
+      float w_a = weight * center_data.kernel_alpha;
+      center_data.coc_sqr = center_data.coc * (center_data.coc * w_a);
+      center_data.color.rgb *= w_rgb;
+      center_data.color.a *= w_a;
+      center_data.coc *= w_a;
+      center_data.weight = w_a;
+      center_data.weight_rgb = w_rgb;
 
       if (foreground && !resolve) {
         /* Reduce issue with closer foreground over distant foreground. */
@@ -352,7 +615,11 @@ struct Accumulator {
                                      float2 &out_occlusion)
   {
     float weight_inv = safe_rcp(accum_data.weight);
-    out_col = accum_data.color * weight_inv;
+    float3 weight_rgb_inv = float3(safe_rcp(accum_data.weight_rgb.x),
+                                   safe_rcp(accum_data.weight_rgb.y),
+                                   safe_rcp(accum_data.weight_rgb.z));
+    out_col.rgb = accum_data.color.rgb * weight_rgb_inv;
+    out_col.a = accum_data.color.a * weight_inv;
     out_occlusion = float2(abs(accum_data.coc), accum_data.coc_sqr) * weight_inv;
 
     if (consts.is_foreground) {
@@ -416,7 +683,10 @@ struct Accumulator {
     /* Jitter center half a ring to reduce undersampling. */
     float2 jitter_ofs = 0.499f * sample_disk(noise);
     if (consts.use_lut) {
-      jitter_ofs *= dof_buf.bokeh_anisotropic_scale;
+      float2 aniso = (consts.is_foreground && dof_buf.bokeh_anamorphic_flip_fg != 0) ?
+                         dof_buf.bokeh_anisotropic_scale.yx :
+                         dof_buf.bokeh_anisotropic_scale;
+      jitter_ofs *= aniso;
     }
     center_co = frag_coord + jitter_ofs * base_radius * unit_sample_radius;
 
@@ -470,6 +740,9 @@ struct Accumulator {
 
     DofGatherData accum_data = {};
 
+    const float2 screen_ndc = ((frag_coord + 0.5f) * dof_buf.texel_size) * 2.0f - 1.0f;
+    const bool has_stylized = dof_has_stylized_bokeh(dof_buf) && !do_fast_gather;
+
     int density_change = 0;
     for (int ring = gather_ring_count; ring > 0; ring--) {
       int sample_pair_count = gather_ring_density * ring;
@@ -492,13 +765,29 @@ struct Accumulator {
         DofGatherData pair_data[2];
         for (int i = 0; i < 2; i++) {
           float2 offset_co = ((i == 0) ? offset : -offset);
+          float2 k_base = offset_co;
           if (consts.use_lut) [[static_branch]] {
             /* Scaling to 0.25 for speed. Improves texture cache hit. */
             offset_co = texture(bokeh_lut_tx, offset_co * 0.25f + 0.5f).rg;
-            offset_co *= (consts.is_foreground) ? -dof_buf.bokeh_anisotropic_scale :
-                                                  dof_buf.bokeh_anisotropic_scale;
+            k_base = offset_co;
+            float2 aniso = (consts.is_foreground && dof_buf.bokeh_anamorphic_flip_fg != 0) ?
+                               dof_buf.bokeh_anisotropic_scale.yx :
+                               dof_buf.bokeh_anisotropic_scale;
+            offset_co *= (consts.is_foreground) ? -aniso : aniso;
           }
-          float2 sample_co = center_co + offset_co * ring_radius;
+          if (dof_buf.bokeh_swirl > 0.0f) {
+            offset_co = dof_swirl_warp(offset_co, screen_ndc, dof_buf.bokeh_swirl, true);
+          }
+          if (dof_buf.bokeh_astigmatism != 0.0f) {
+            offset_co = dof_astigmatism_warp(offset_co,
+                                             screen_ndc,
+                                             dof_buf.texel_size,
+                                             dof_buf.bokeh_astigmatism,
+                                             consts.is_foreground,
+                                             true);
+          }
+          float2 sample_offset = offset_co * ring_radius;
+          float2 sample_co = center_co + sample_offset;
           float2 sample_uv = sample_co * dof_buf.gather_uv_fac;
           if (do_fast_gather) {
             pair_data[i].color = textureLod(color_bilinear_tx, sample_uv, lod);
@@ -508,6 +797,25 @@ struct Accumulator {
           }
           pair_data[i].coc = dof_load_gather_coc(coc_tx, sample_uv, lod);
           pair_data[i].dist = ring_radius;
+          if (has_stylized) {
+            /* Normalize pupil coordinate by THIS sample's own CoC radius (not tile max CoC)
+             * so objects closer than background infinity receive full Cat's Eye / rim shaping. */
+            float sample_coc = max(abs(pair_data[i].coc), 1e-4f);
+            float2 k_uv = -k_base * (ring_radius / sample_coc);
+            float signed_coc_px = pair_data[i].coc * 2.0f;
+            dof_gather_stylized_kernel_weight(k_uv,
+                                              screen_ndc,
+                                              consts.is_foreground,
+                                              signed_coc_px,
+                                              pair_data[i].kernel_rgb,
+                                              pair_data[i].kernel_alpha,
+                                              pair_data[i].shape_mask);
+          }
+          else {
+            pair_data[i].kernel_rgb = float3(1.0f);
+            pair_data[i].kernel_alpha = 1.0f;
+            pair_data[i].shape_mask = 1.0f;
+          }
         }
 
         dof_gather_accumulate_sample_pair(pair_data,
@@ -571,6 +879,21 @@ struct Accumulator {
       }
       center_data.coc = dof_load_gather_coc(coc_tx, sample_uv, lod);
       center_data.dist = 0.0f;
+      if (has_stylized) {
+        float signed_coc_px = center_data.coc * 2.0f;
+        dof_gather_stylized_kernel_weight(float2(0.0f),
+                                          screen_ndc,
+                                          consts.is_foreground,
+                                          signed_coc_px,
+                                          center_data.kernel_rgb,
+                                          center_data.kernel_alpha,
+                                          center_data.shape_mask);
+      }
+      else {
+        center_data.kernel_rgb = float3(1.0f);
+        center_data.kernel_alpha = 1.0f;
+        center_data.shape_mask = 1.0f;
+      }
 
       /* Slide 38. */
       float bordering_radius = (0.5f + coc_radius_error) * base_radius * unit_sample_radius;
@@ -638,26 +961,48 @@ struct Accumulator {
 
     bool first_ring = true;
 
+    const float2 screen_ndc = (frag_coord / float2(textureSize(depth_tx, 0))) * 2.0f - 1.0f;
+    const bool has_stylized = dof_has_stylized_bokeh(dof_buf);
+
     for (float s = 0.0f; s < sample_count; s++) {
       float2 rand2 = fract(random::hammersley_2d(s, sample_count) + noise);
       float2 offset = sample_disk(rand2) * radius;
       float ring_dist = length(offset);
 
       DofGatherData pair_data[2];
+      float2 pair_k_uv[2];
       for (int i = 0; i < 2; i++) {
-        float2 sample_offset = ((i == 0) ? offset : -offset);
+        float2 base_offset = ((i == 0) ? offset : -offset);
+        float2 sample_offset = (dof_buf.bokeh_swirl > 0.0f) ?
+                                   dof_swirl_warp(base_offset, screen_ndc, dof_buf.bokeh_swirl, true) :
+                                   base_offset;
         /* OPTI: could precompute the factor. */
         float2 sample_uv = (frag_coord + sample_offset) / float2(textureSize(depth_tx, 0));
         float depth = reverse_z::read(textureLod(depth_tx, sample_uv, 0.0f).r);
         pair_data[i].coc = dof_coc_from_depth(views, dof_buf, sample_uv, depth);
         pair_data[i].color = colorspace::safe_color(textureLod(color_tx, sample_uv, 0.0f));
-        pair_data[i].dist = ring_dist;
+        pair_data[i].dist = (dof_buf.bokeh_swirl > 0.0f) ? length(sample_offset) : ring_dist;
         if (consts.use_lut) {
           /* Contains sub-pixel distance to bokeh shape. */
           int2 lut_texel = int2(round(sample_offset)) + dof_max_slight_focus_radius;
           pair_data[i].dist = texelFetch(bkh_lut_tx, lut_texel, 0).r;
         }
         pair_data[i].coc = clamp(pair_data[i].coc, -dof_buf.coc_abs_max, dof_buf.coc_abs_max);
+        pair_k_uv[i] = -base_offset / max(abs(pair_data[i].coc), 1e-4f);
+        if (has_stylized) {
+          dof_gather_stylized_kernel_weight(pair_k_uv[i],
+                                            screen_ndc,
+                                            false,
+                                            pair_data[i].coc,
+                                            pair_data[i].kernel_rgb,
+                                            pair_data[i].kernel_alpha,
+                                            pair_data[i].shape_mask);
+        }
+        else {
+          pair_data[i].kernel_rgb = float3(1.0f);
+          pair_data[i].kernel_alpha = 1.0f;
+          pair_data[i].shape_mask = 1.0f;
+        }
       }
 
       float bordering_radius = ring_dist + 0.5f;
@@ -673,6 +1018,17 @@ struct Accumulator {
         float tmp = pair_data[0].dist;
         pair_data[0].dist = pair_data[1].dist;
         pair_data[1].dist = tmp;
+      }
+      if (has_stylized) {
+        for (int i = 0; i < 2; i++) {
+          dof_gather_stylized_kernel_weight(pair_k_uv[i],
+                                            screen_ndc,
+                                            true,
+                                            pair_data[i].coc,
+                                            pair_data[i].kernel_rgb,
+                                            pair_data[i].kernel_alpha,
+                                            pair_data[i].shape_mask);
+        }
       }
       DofGatherData fg_ring = {};
       dof_gather_accumulate_sample_pair(
@@ -697,8 +1053,31 @@ struct Accumulator {
     /* Slide 38. */
     float bordering_radius = 0.5f;
 
+    if (has_stylized) {
+      dof_gather_stylized_kernel_weight(float2(0.0f),
+                                        screen_ndc,
+                                        true,
+                                        center_data.coc,
+                                        center_data.kernel_rgb,
+                                        center_data.kernel_alpha,
+                                        center_data.shape_mask);
+    }
+    else {
+      center_data.kernel_rgb = float3(1.0f);
+      center_data.kernel_alpha = 1.0f;
+      center_data.shape_mask = 1.0f;
+    }
     dof_gather_accumulate_center_sample(
         center_data, bordering_radius, i_radius, false, true, true, fg_accum);
+    if (has_stylized) {
+      dof_gather_stylized_kernel_weight(float2(0.0f),
+                                        screen_ndc,
+                                        false,
+                                        center_data.coc,
+                                        center_data.kernel_rgb,
+                                        center_data.kernel_alpha,
+                                        center_data.shape_mask);
+    }
     dof_gather_accumulate_center_sample(
         center_data, bordering_radius, i_radius, false, false, true, bg_accum);
 

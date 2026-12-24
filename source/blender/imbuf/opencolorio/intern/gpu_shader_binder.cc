@@ -132,9 +132,11 @@ GPUDisplayShader::~GPUDisplayShader()
 bool GPUDisplayShader::matches(const GPUDisplayParameters &display_parameters) const
 {
   const bool use_curve_mapping = (display_parameters.curve_mapping != nullptr);
+  const bool use_custom_lut = (display_parameters.custom_lut_texture != nullptr);
   return (this->from_colorspace == display_parameters.from_colorspace &&
           this->view == display_parameters.view && this->display == display_parameters.display &&
           this->look == display_parameters.look && this->use_curve_mapping == use_curve_mapping &&
+          this->use_custom_lut == use_custom_lut &&
           this->use_hdr_buffer == display_parameters.use_hdr_buffer &&
           this->use_hdr_display == display_parameters.use_hdr_display &&
           this->use_display_emulation == display_parameters.use_display_emulation &&
@@ -332,6 +334,18 @@ static void gpu_display_shader_parameters_update(internal::GPUDisplayShader &dis
     data.use_hdr_display = display_parameters.use_hdr_display;
     do_update = true;
   }
+  if (data.custom_lut_size != display_parameters.custom_lut_size) {
+    data.custom_lut_size = display_parameters.custom_lut_size;
+    do_update = true;
+  }
+  if (data.custom_lut_input_mode != display_parameters.custom_lut_input_mode) {
+    data.custom_lut_input_mode = display_parameters.custom_lut_input_mode;
+    do_update = true;
+  }
+  if (data.custom_lut_intensity != display_parameters.custom_lut_intensity) {
+    data.custom_lut_intensity = display_parameters.custom_lut_intensity;
+    do_update = true;
+  }
 
   if (do_update) {
     GPU_uniformbuf_update(display_shader.parameters_buffer, &data);
@@ -365,6 +379,9 @@ static bool gpu_shader_bind(const Config &config,
   if (!display_parameters.do_overlay_merge) {
     /* Avoid missing binds. */
     GPU_texture_bind(display_shader.textures.dummy, TextureSlot::OVERLAY);
+  }
+  if (display_parameters.custom_lut_texture != nullptr) {
+    GPU_texture_bind(display_parameters.custom_lut_texture, TextureSlot::CUSTOM_LUT);
   }
   for (int i = 0; i < display_shader.textures.luts.size(); i++) {
     GPU_texture_bind(display_shader.textures.luts[i].texture, TextureSlot::LUTS_OFFSET + i);
@@ -418,6 +435,7 @@ bool GPUShaderBinder::display_bind(const GPUDisplayParameters &display_parameter
     display_shader->display = display_parameters.display;
     display_shader->look = display_parameters.look;
     display_shader->use_curve_mapping = (display_parameters.curve_mapping != nullptr);
+    display_shader->use_custom_lut = (display_parameters.custom_lut_texture != nullptr);
     display_shader->use_hdr_buffer = display_parameters.use_hdr_buffer;
     display_shader->use_hdr_display = display_parameters.use_hdr_display;
     display_shader->use_display_emulation = display_parameters.use_display_emulation;
@@ -532,6 +550,11 @@ bool GPUShaderBinder::create_gpu_shader(
                      "curve_mapping");
     info.sampler(
         internal::TextureSlot::CURVE_MAPPING, ImageType::Float1D, "curve_mapping_texture");
+  }
+
+  if (display_shader.use_custom_lut) {
+    info.define("USE_CUSTOM_LUT");
+    info.sampler(internal::TextureSlot::CUSTOM_LUT, ImageType::Float3D, "custom_lut_texture");
   }
 
   /* Set LUT textures. */

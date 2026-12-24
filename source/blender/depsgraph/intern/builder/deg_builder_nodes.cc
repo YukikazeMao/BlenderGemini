@@ -801,6 +801,10 @@ void DepsgraphNodeBuilder::build_object(int base_index,
   if (object->parent != nullptr) {
     build_object(-1, object->parent, DEG_ID_LINKED_INDIRECTLY, is_visible);
   }
+  /* EEVEE Picture-in-Picture / Ray Portal target. */
+  if (object->portal_target != nullptr && object->portal_target != object) {
+    build_object(-1, object->portal_target, DEG_ID_LINKED_INDIRECTLY, is_visible);
+  }
   /* Modifiers. */
   build_object_modifiers(object);
   /* Grease Pencil Modifiers. */
@@ -1995,6 +1999,9 @@ void DepsgraphNodeBuilder::build_light(Light *lamp)
   build_parameters(&lamp->id);
   /* light's nodetree */
   build_nodetree(lamp->nodetree);
+  if (lamp->style_image != nullptr) {
+    build_id(id_cast<ID *>(lamp->style_image));
+  }
 
   Light *lamp_cow = get_cow_datablock(lamp);
   add_operation_node(

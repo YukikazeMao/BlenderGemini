@@ -50,6 +50,8 @@ set(SRC
   nodes/node_shader_fresnel.cc
   nodes/node_shader_gamma.cc
   nodes/node_shader_geometry.cc
+  nodes/node_shader_glsl_function.cc
+  nodes/node_shader_glsl_npr.cc
   nodes/node_shader_hair_info.cc
   nodes/node_shader_holdout.cc
   nodes/node_shader_hueSatVal.cc
@@ -62,6 +64,7 @@ set(SRC
   nodes/node_shader_light_info.cc
   nodes/node_shader_light_iter_internal.cc
   nodes/node_shader_light_path.cc
+  nodes/node_shader_light_projection.cc
   nodes/node_shader_map_range.cc
   nodes/node_shader_mapping.cc
   nodes/node_shader_math.cc
@@ -75,6 +78,7 @@ set(SRC
   nodes/node_shader_output_light.cc
   nodes/node_shader_output_linestyle.cc
   nodes/node_shader_output_material.cc
+  nodes/node_shader_outline_control.cc
   nodes/node_shader_output_world.cc
   nodes/node_shader_particle_info.cc
   nodes/node_shader_point_info.cc

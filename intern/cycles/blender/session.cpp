@@ -4,9 +4,15 @@
 
 #include <cstdlib>
 
+#include "BKE_lightprobe.h"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
 #include "DEG_depsgraph_query.hh"
+#include "DNA_lightprobe_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
+#include "MEM_guardedalloc.h"
+#include "RE_engine.h"
 #include "RNA_prototypes.hh"
 
 #include "device/device.h"
@@ -19,6 +25,7 @@
 #include "scene/light.h"
 #include "scene/mesh.h"
 #include "scene/object.h"
+#include "scene/pass.h"
 #include "scene/scene.h"
 #include "scene/shader.h"
 #include "scene/stats.h"
@@ -972,6 +979,18 @@ void BlenderSession::view_draw(const int w, const int h)
     tag_update();
   }
 
+  /* Pass active original Scene & Camera to BlenderDisplayDriver for native EEVEE 11-pass DOF. */
+  if (display_driver_ && b_scene && b_v3d && b_rv3d) {
+    blender::Scene *orig_scene = b_scene->id.orig_id ?
+                                     reinterpret_cast<blender::Scene *>(b_scene->id.orig_id) :
+                                     b_scene;
+    blender::Object *cam_ob = nullptr;
+    if (b_rv3d->persp == blender::RV3D_CAMOB) {
+      cam_ob = (b_v3d->scenelock) ? orig_scene->camera : b_v3d->camera;
+    }
+    display_driver_->set_eevee_dof_scene_context(orig_scene, cam_ob, b_depsgraph);
+  }
+
   /* update status and progress for 3d view draw */
   update_status_progress();
 
@@ -1135,6 +1154,648 @@ void BlenderSession::ensure_display_driver_if_needed()
       b_engine, *b_scene, b_rv3d, background);
   display_driver_ = display_driver.get();
   session->set_display_driver(std::move(display_driver));
+}
+
+namespace {
+
+class ProbeOutputDriver : public OutputDriver {
+ public:
+  ProbeOutputDriver(int width, int height)
+      : width_(width),
+        height_(height),
+        combined_(size_t(width) * height * 4, 0.0f),
+        depth_(size_t(width) * height, 0.0f),
+        normal_(size_t(width) * height * 3, 0.0f)
+  {
+  }
+
+  void write_render_tile(const Tile &tile) override
+  {
+    const int w = tile.size.x;
+    const int h = tile.size.y;
+    std::vector<float> buf_rgba(size_t(w) * h * 4, 0.0f);
+    if (tile.get_pass_pixels("Combined", 4, buf_rgba.data())) {
+      for (int y = 0; y < h; y++) {
+        const int dy = tile.offset.y + y;
+        if (dy < 0 || dy >= height_) {
+          continue;
+        }
+        for (int x = 0; x < w; x++) {
+          const int dx = tile.offset.x + x;
+          if (dx < 0 || dx >= width_) {
+            continue;
+          }
+          const size_t si = (size_t(y) * w + x) * 4;
+          const size_t di = (size_t(dy) * width_ + dx) * 4;
+          for (int c = 0; c < 4; c++) {
+            combined_[di + c] = buf_rgba[si + c];
+          }
+        }
+      }
+    }
+    std::vector<float> buf_depth(size_t(w) * h, 0.0f);
+    if (tile.get_pass_pixels("Depth", 1, buf_depth.data())) {
+      for (int y = 0; y < h; y++) {
+        const int dy = tile.offset.y + y;
+        if (dy < 0 || dy >= height_) {
+          continue;
+        }
+        for (int x = 0; x < w; x++) {
+          const int dx = tile.offset.x + x;
+          if (dx < 0 || dx >= width_) {
+            continue;
+          }
+          depth_[size_t(dy) * width_ + dx] = buf_depth[size_t(y) * w + x];
+        }
+      }
+    }
+    std::vector<float> buf_normal(size_t(w) * h * 3, 0.0f);
+    if (tile.get_pass_pixels("Normal", 3, buf_normal.data())) {
+      for (int y = 0; y < h; y++) {
+        const int dy = tile.offset.y + y;
+        if (dy < 0 || dy >= height_) {
+          continue;
+        }
+        for (int x = 0; x < w; x++) {
+          const int dx = tile.offset.x + x;
+          if (dx < 0 || dx >= width_) {
+            continue;
+          }
+          const size_t si = (size_t(y) * w + x) * 3;
+          const size_t di = (size_t(dy) * width_ + dx) * 3;
+          for (int c = 0; c < 3; c++) {
+            normal_[di + c] = buf_normal[si + c];
+          }
+        }
+      }
+    }
+  }
+
+  void clear()
+  {
+    std::fill(combined_.begin(), combined_.end(), 0.0f);
+    std::fill(depth_.begin(), depth_.end(), 0.0f);
+    std::fill(normal_.begin(), normal_.end(), 0.0f);
+  }
+
+  const std::vector<float> &combined() const
+  {
+    return combined_;
+  }
+  const std::vector<float> &depth() const
+  {
+    return depth_;
+  }
+  const std::vector<float> &normal() const
+  {
+    return normal_;
+  }
+
+ private:
+  int width_;
+  int height_;
+  std::vector<float> combined_;
+  std::vector<float> depth_;
+  std::vector<float> normal_;
+};
+
+}  // namespace
+
+bool bake_lightprobe_volume_cycles(blender::Depsgraph &b_depsgraph,
+                                   blender::Main &b_data,
+                                   blender::Scene &b_scene,
+                                   blender::UserDef &b_userpref,
+                                   blender::Object &b_probe_ob,
+                                   int samples,
+                                   int pano_width,
+                                   int pano_height,
+                                   int max_bounces,
+                                   float indirect_clamp,
+                                   float inside_threshold,
+                                   int smooth_passes,
+                                   float l1_deringing,
+                                   std::string &r_error)
+{
+  if (b_probe_ob.type != blender::OB_LIGHTPROBE || b_probe_ob.data == nullptr) {
+    r_error = "Object is not a LightProbe";
+    return false;
+  }
+  const blender::LightProbe &probe = *blender::id_cast<const blender::LightProbe *>(
+      b_probe_ob.data);
+  if (probe.type != blender::LIGHTPROBE_TYPE_VOLUME) {
+    r_error = "LightProbe is not a Volume probe";
+    return false;
+  }
+
+  blender::RenderEngineType *re_type = blender::RE_engines_find("CYCLES");
+  if (re_type == nullptr) {
+    r_error = "CYCLES render engine type not found";
+    return false;
+  }
+  blender::RenderEngine *b_engine = blender::RE_engine_create(re_type);
+  if (b_engine == nullptr) {
+    r_error = "Failed to create temporary Cycles RenderEngine";
+    return false;
+  }
+
+  const int rx = std::max(probe.grid_resolution_x, 1);
+  const int ry = std::max(probe.grid_resolution_y, 1);
+  const int rz = std::max(probe.grid_resolution_z, 1);
+  const int64_t sample_count = int64_t(rx) * ry * rz;
+  const int eff_samples = std::max(samples, 1);
+  const int pw = std::max(pano_width, 8);
+  const int ph = std::max(pano_height, 4);
+
+  SessionParams session_params = BlenderSync::get_session_params(
+      *b_engine, b_userpref, b_scene, true, 1.0f);
+  session_params.background = true;
+  session_params.headless = false;
+  session_params.samples = eff_samples;
+  session_params.tile_size = std::max(pw, ph);
+
+  SceneParams scene_params = BlenderSync::get_scene_params(
+      b_userpref, b_data, b_scene, true, false);
+  scene_params.bvh_type = BVH_TYPE_STATIC;
+
+  unique_ptr<Session> session = make_unique<Session>(session_params, scene_params);
+  auto output_driver_ptr = make_unique<ProbeOutputDriver>(pw, ph);
+  ProbeOutputDriver *output_driver = output_driver_ptr.get();
+  session->set_output_driver(std::move(output_driver_ptr));
+
+  Scene *scene = session->scene.get();
+  scene->name = "CyclesProbeBake";
+
+  BlenderSync sync(*b_engine, b_data, b_scene, scene, false, false, session->progress);
+  blender::ViewLayer *b_vlay = DEG_get_evaluated_view_layer(&b_depsgraph);
+  if (b_vlay == nullptr) {
+    blender::RE_engine_free(b_engine);
+    r_error = "No evaluated view layer";
+    return false;
+  }
+
+  sync.sync_recalc(b_depsgraph, nullptr, nullptr, nullptr);
+  sync.sync_data(b_scene.r, b_depsgraph, nullptr, nullptr, nullptr, pw, ph, session_params.denoise_device);
+  sync.sync_view_layer(*b_vlay);
+  sync.sync_integrator(*b_vlay, true, session_params.denoise_device);
+  const int eff_bounces = std::clamp(max_bounces, 1, 16);
+  scene->integrator->set_max_bounce(eff_bounces);
+  scene->integrator->set_max_diffuse_bounce(eff_bounces);
+  scene->integrator->set_max_glossy_bounce(std::min(eff_bounces, 2));
+  scene->integrator->set_transparent_max_bounce(std::min(eff_bounces + 2, 6));
+  scene->integrator->set_use_adaptive_sampling(false);
+  scene->integrator->set_use_denoise(false);
+  scene->integrator->set_ao_bounces(0);
+  scene->film->set_exposure(1.0f);
+
+  /* Ensure Combined, Depth and Normal passes exist. */
+  bool has_combined = false;
+  bool has_depth = false;
+  bool has_normal = false;
+  for (Pass *p : scene->passes) {
+    if (p->get_type() == PASS_COMBINED && p->get_name() == "Combined") {
+      has_combined = true;
+    }
+    else if (p->get_type() == PASS_DEPTH && p->get_name() == "Depth") {
+      has_depth = true;
+    }
+    else if (p->get_type() == PASS_NORMAL && p->get_name() == "Normal") {
+      has_normal = true;
+    }
+  }
+  if (!has_combined) {
+    Pass *p = scene->create_node<Pass>();
+    p->set_name(ustring("Combined"));
+    p->set_type(PASS_COMBINED);
+    p->set_mode(PassMode::NOISY);
+  }
+  if (!has_depth) {
+    Pass *p = scene->create_node<Pass>();
+    p->set_name(ustring("Depth"));
+    p->set_type(PASS_DEPTH);
+    p->set_mode(PassMode::NOISY);
+  }
+  if (!has_normal) {
+    Pass *p = scene->create_node<Pass>();
+    p->set_name(ustring("Normal"));
+    p->set_type(PASS_NORMAL);
+    p->set_mode(PassMode::NOISY);
+  }
+
+  Camera *cam = scene->camera;
+  cam->set_camera_type(CAMERA_PANORAMA);
+  cam->set_panorama_type(PANORAMA_EQUIRECTANGULAR);
+  cam->set_latitude_min(-M_PI_2_F);
+  cam->set_latitude_max(M_PI_2_F);
+  cam->set_longitude_min(-M_PI_F);
+  cam->set_longitude_max(M_PI_F);
+  cam->set_full_width(pw);
+  cam->set_full_height(ph);
+  cam->set_sensorwidth(1.0f);
+  cam->set_sensorheight(1.0f);
+  cam->set_use_spherical_stereo(false);
+  cam->set_border_left(0.0f);
+  cam->set_border_right(1.0f);
+  cam->set_border_bottom(0.0f);
+  cam->set_border_top(1.0f);
+  cam->compute_auto_viewplane();
+  cam->set_aperturesize(0.0f);
+  cam->set_nearclip(0.01f);
+  cam->set_farclip(10000.0f);
+
+  const blender::float4x4 ob_mat = b_probe_ob.object_to_world();
+  const blender::float3 ax = blender::math::normalize(blender::float3(ob_mat.x_axis()));
+  const blender::float3 ay = blender::math::normalize(blender::float3(ob_mat.y_axis()));
+  const blender::float3 az = blender::math::normalize(blender::float3(ob_mat.z_axis()));
+
+  /* Precompute per-pixel equirectangular directions & solid angle weights. */
+  std::vector<float3> dirs(size_t(pw) * ph);
+  std::vector<float> omegas(size_t(pw) * ph);
+  double omega_sum = 0.0;
+  const float dphi = M_2PI_F / float(pw);
+  const float dtheta = M_PI_F / float(ph);
+  for (int y = 0; y < ph; y++) {
+    const float v = (float(y) + 0.5f) / float(ph);
+    const float theta = -M_PI_F * v + M_PI_F;
+    const float sin_t = sinf(theta);
+    const float cos_t = cosf(theta);
+    const float w_row = std::max(sin_t, 1e-6f) * dphi * dtheta;
+    for (int x = 0; x < pw; x++) {
+      const float u = (float(x) + 0.5f) / float(pw);
+      const float phi = -M_2PI_F * u + M_PI_F;
+      const size_t idx = size_t(y) * pw + x;
+      dirs[idx] = make_float3(sin_t * cosf(phi), sin_t * sinf(phi), cos_t);
+      omegas[idx] = w_row;
+      omega_sum += double(w_row);
+    }
+  }
+  const float omega_norm = (omega_sum > 0.0) ? float((4.0 * M_PI) / omega_sum) : 1.0f;
+
+  blender::LightProbeGridCacheFrame *cache_frame = blender::BKE_lightprobe_grid_cache_frame_create();
+  cache_frame->size[0] = rx;
+  cache_frame->size[1] = ry;
+  cache_frame->size[2] = rz;
+  cache_frame->data_layout = blender::LIGHTPROBE_CACHE_UNIFORM_GRID;
+  cache_frame->irradiance.L0 = MEM_new_array_uninitialized<float[3]>(sample_count, __func__);
+  cache_frame->irradiance.L1_a = MEM_new_array_uninitialized<float[3]>(sample_count, __func__);
+  cache_frame->irradiance.L1_b = MEM_new_array_uninitialized<float[3]>(sample_count, __func__);
+  cache_frame->irradiance.L1_c = MEM_new_array_uninitialized<float[3]>(sample_count, __func__);
+  cache_frame->visibility.L0 = MEM_new_array_uninitialized<float>(sample_count, __func__);
+  cache_frame->visibility.L1_a = MEM_new_array_uninitialized<float>(sample_count, __func__);
+  cache_frame->visibility.L1_b = MEM_new_array_uninitialized<float>(sample_count, __func__);
+  cache_frame->visibility.L1_c = MEM_new_array_uninitialized<float>(sample_count, __func__);
+  cache_frame->connectivity.validity = MEM_new_array_uninitialized<uint8_t>(sample_count, __func__);
+
+  const float eff_clamp = (indirect_clamp > 0.0f) ? indirect_clamp : probe.grid_clamp_indirect;
+  const float eff_inside_thr = std::clamp(inside_threshold, 0.1f, 0.99f);
+  const float eff_dering = std::clamp(l1_deringing, 0.1f, 1.5f);
+  const BufferParams buffer_params = BlenderSync::get_buffer_params(
+      nullptr, nullptr, cam, pw, ph);
+
+  /* Cell size metrics for bounded anti-wall-clipping probe offset. */
+  const float cell_x = 2.0f * blender::math::length(blender::float3(ob_mat.x_axis())) /
+                       float(rx + 1);
+  const float cell_y = 2.0f * blender::math::length(blender::float3(ob_mat.y_axis())) /
+                       float(ry + 1);
+  const float cell_z = 2.0f * blender::math::length(blender::float3(ob_mat.z_axis())) /
+                       float(rz + 1);
+  const float min_cell = std::min(cell_x, std::min(cell_y, cell_z));
+  const float wall_margin = std::clamp(min_cell * 0.22f, 0.04f, 0.25f);
+  const float max_nudge = std::clamp(min_cell * 0.45f, 0.06f, 0.45f);
+  const int total_px = pw * ph;
+
+  struct ProbeSampleResult {
+    float3 sh_L0 = zero_float3();
+    float3 sh_L1_a = zero_float3();
+    float3 sh_L1_b = zero_float3();
+    float3 sh_L1_c = zero_float3();
+    float close_frac = 0.0f;
+    float tight_frac = 0.0f;
+    float min_hit_dist = 1e9f;
+    blender::float3 min_hit_dir = blender::float3(0.0f);
+    blender::float3 wall_push_dir = blender::float3(0.0f);
+    blender::float3 open_dir = blender::float3(0.0f);
+    bool ok = true;
+  };
+
+  auto sample_probe_at = [&](const blender::float3 &pos) -> ProbeSampleResult {
+    ProbeSampleResult res;
+    Transform cam_tfm;
+    cam_tfm.x = make_float4(ax.x, ay.x, az.x, pos.x);
+    cam_tfm.y = make_float4(ax.y, ay.y, az.y, pos.y);
+    cam_tfm.z = make_float4(ax.z, ay.z, az.z, pos.z);
+    cam->set_matrix(cam_tfm);
+    cam->tag_modified();
+
+    output_driver->clear();
+    session->reset(session_params, buffer_params);
+    session->start();
+    session->wait();
+
+    if (session->progress.get_error()) {
+      res.ok = false;
+      return res;
+    }
+
+    const std::vector<float> &comb = output_driver->combined();
+    const std::vector<float> &depth = output_driver->depth();
+    const std::vector<float> &norm = output_driver->normal();
+
+    double close_omega = 0.0;
+    double tight_omega = 0.0;
+    double total_omega = 0.0;
+
+    for (int p = 0; p < total_px; p++) {
+      float3 rad = make_float3(
+          comb[size_t(p) * 4 + 0], comb[size_t(p) * 4 + 1], comb[size_t(p) * 4 + 2]);
+      if (eff_clamp > 0.0f) {
+        const float luma = std::max(rad.x, std::max(rad.y, rad.z));
+        if (luma > eff_clamp) {
+          rad *= eff_clamp / luma;
+        }
+      }
+      const float w = omegas[p] * omega_norm;
+      total_omega += double(w);
+      const float3 lL = dirs[p];
+      const blender::float3 wdir = ax * lL.x + ay * lL.y + az * lL.z;
+
+      const float d = depth[p];
+      const bool hit_geo = (d > 0.0f && d < 1e8f);
+      if (hit_geo && d < res.min_hit_dist) {
+        res.min_hit_dist = d;
+        res.min_hit_dir = wdir;
+      }
+      if (hit_geo && d < 0.03f) {
+        tight_omega += double(w);
+      }
+      if (hit_geo && d < wall_margin) {
+        close_omega += double(w);
+        const blender::float3 n_w(
+            norm[size_t(p) * 3 + 0], norm[size_t(p) * 3 + 1], norm[size_t(p) * 3 + 2]);
+        const float n_len = blender::math::length(n_w);
+        const float prox_w = (1.0f - d / wall_margin) * w;
+        if (n_len > 1e-4f) {
+          res.wall_push_dir += (n_w / n_len) * prox_w;
+        }
+        else {
+          res.wall_push_dir -= wdir * prox_w;
+        }
+      }
+      else {
+        const float open_d = hit_geo ? std::min(d, min_cell * 2.0f) : (min_cell * 2.0f);
+        res.open_dir += wdir * (w * open_d);
+      }
+
+      res.sh_L0 += rad * (0.282094792f * w);
+      res.sh_L1_a += rad * (-0.488602512f * lL.y * w);
+      res.sh_L1_b += rad * (0.488602512f * lL.z * w);
+      res.sh_L1_c += rad * (-0.488602512f * lL.x * w);
+    }
+
+    res.close_frac = (total_omega > 0.0) ? float(close_omega / total_omega) : 0.0f;
+    res.tight_frac = (total_omega > 0.0) ? float(tight_omega / total_omega) : 0.0f;
+    return res;
+  };
+
+  for (int iz = 0; iz < rz; iz++) {
+    for (int iy = 0; iy < ry; iy++) {
+      for (int ix = 0; ix < rx; ix++) {
+        const float ls_x = (float(ix + 1) / float(rx + 1)) * 2.0f - 1.0f;
+        const float ls_y = (float(iy + 1) / float(ry + 1)) * 2.0f - 1.0f;
+        const float ls_z = (float(iz + 1) / float(rz + 1)) * 2.0f - 1.0f;
+        const blender::float3 P = blender::math::transform_point(
+            ob_mat, blender::float3(ls_x, ls_y, ls_z));
+
+        ProbeSampleResult best = sample_probe_at(P);
+        if (!best.ok) {
+          r_error = session->progress.get_error_message();
+          blender::BKE_lightprobe_grid_cache_frame_free(cache_frame);
+          session->set_output_driver(nullptr);
+          blender::RE_engine_free(b_engine);
+          return false;
+        }
+
+        /* Anti-wall-clipping probe offset: if a voxel is grazing or embedded inside a wall,
+         * nudge it within half a voxel cell toward open space (or out the nearest wall face)
+         * and keep the nudged sample if it strictly improves unoccluded clearance. */
+        if (best.close_frac > 0.12f) {
+          blender::float3 escape_dir(0.0f);
+          float nudge_dist = 0.0f;
+          if (best.close_frac > 0.60f && best.min_hit_dist < max_nudge) {
+            /* Enclosed inside a thin wall: punch out through the nearest face. */
+            escape_dir = best.min_hit_dir;
+            nudge_dist = std::min(best.min_hit_dist + 0.05f, max_nudge);
+          }
+          else {
+            const float push_len = blender::math::length(best.wall_push_dir);
+            const float open_len = blender::math::length(best.open_dir);
+            if (push_len > 1e-4f) {
+              escape_dir = best.wall_push_dir / push_len;
+            }
+            if (open_len > 1e-4f) {
+              escape_dir += (best.open_dir / open_len) * 0.5f;
+            }
+            nudge_dist = std::min(std::max(wall_margin - best.min_hit_dist, 0.05f), max_nudge);
+          }
+
+          const float esc_len = blender::math::length(escape_dir);
+          if (esc_len > 1e-4f && nudge_dist > 1e-3f) {
+            const blender::float3 P_nudged = P + (escape_dir / esc_len) * nudge_dist;
+            ProbeSampleResult nudged = sample_probe_at(P_nudged);
+            if (!nudged.ok) {
+              r_error = session->progress.get_error_message();
+              blender::BKE_lightprobe_grid_cache_frame_free(cache_frame);
+              session->set_output_driver(nullptr);
+              blender::RE_engine_free(b_engine);
+              return false;
+            }
+            const float orig_score = best.tight_frac * 2.0f + best.close_frac;
+            const float nudged_score = nudged.tight_frac * 2.0f + nudged.close_frac;
+            if (nudged_score + 0.02f < orig_score) {
+              best = nudged;
+            }
+          }
+        }
+
+        float3 sh_L0 = best.sh_L0;
+        float3 sh_L1_a = best.sh_L1_a;
+        float3 sh_L1_b = best.sh_L1_b;
+        float3 sh_L1_c = best.sh_L1_c;
+
+        /* SH L1 de-ringing to prevent negative/black ringing around bright lights. */
+        for (int c = 0; c < 3; c++) {
+          const float l0_c = std::max((&sh_L0.x)[c], 0.0f);
+          (&sh_L0.x)[c] = l0_c;
+          const float l1a = (&sh_L1_a.x)[c];
+          const float l1b = (&sh_L1_b.x)[c];
+          const float l1c = (&sh_L1_c.x)[c];
+          const float l1_mag = sqrtf(l1a * l1a + l1b * l1b + l1c * l1c);
+          const float max_l1 = l0_c * eff_dering;
+          if (l1_mag > max_l1 && l1_mag > 1e-8f) {
+            const float s = max_l1 / l1_mag;
+            (&sh_L1_a.x)[c] = l1a * s;
+            (&sh_L1_b.x)[c] = l1b * s;
+            (&sh_L1_c.x)[c] = l1c * s;
+          }
+        }
+
+        const int64_t idx = int64_t(ix) + int64_t(iy) * rx + int64_t(iz) * rx * ry;
+        cache_frame->irradiance.L0[idx][0] = sh_L0.x;
+        cache_frame->irradiance.L0[idx][1] = sh_L0.y;
+        cache_frame->irradiance.L0[idx][2] = sh_L0.z;
+        cache_frame->irradiance.L1_a[idx][0] = sh_L1_a.x;
+        cache_frame->irradiance.L1_a[idx][1] = sh_L1_a.y;
+        cache_frame->irradiance.L1_a[idx][2] = sh_L1_a.z;
+        cache_frame->irradiance.L1_b[idx][0] = sh_L1_b.x;
+        cache_frame->irradiance.L1_b[idx][1] = sh_L1_b.y;
+        cache_frame->irradiance.L1_b[idx][2] = sh_L1_b.z;
+        cache_frame->irradiance.L1_c[idx][0] = sh_L1_c.x;
+        cache_frame->irradiance.L1_c[idx][1] = sh_L1_c.y;
+        cache_frame->irradiance.L1_c[idx][2] = sh_L1_c.z;
+
+        /* Combined pass already captures world lighting + indirect bounces, so mask distant
+         * world light inside the baked volume to override rather than double-count it. */
+        cache_frame->visibility.L0[idx] = 0.0f;
+        cache_frame->visibility.L1_a[idx] = 0.0f;
+        cache_frame->visibility.L1_b[idx] = 0.0f;
+        cache_frame->visibility.L1_c[idx] = 0.0f;
+
+        const float effective_occ = std::max(best.tight_frac, best.close_frac * 0.85f);
+        const float val_f = 1.0f - std::clamp((effective_occ - eff_inside_thr) / 0.25f, 0.0f, 1.0f);
+        cache_frame->connectivity.validity[idx] = uint8_t(
+            std::clamp(val_f * 255.0f + 0.5f, 0.0f, 255.0f));
+      }
+    }
+  }
+
+  /* Inpaint invalid (buried) probes from 6-connected valid neighbors to eliminate black leaks. */
+  {
+    std::vector<uint8_t> has_data(size_t(sample_count), 0);
+    for (int64_t i = 0; i < sample_count; i++) {
+      has_data[i] = (cache_frame->connectivity.validity[i] > 16) ? 1 : 0;
+    }
+    const int dx[6] = {-1, 1, 0, 0, 0, 0};
+    const int dy[6] = {0, 0, -1, 1, 0, 0};
+    const int dz[6] = {0, 0, 0, 0, -1, 1};
+    for (int pass = 0; pass < 3; pass++) {
+      std::vector<uint8_t> next_data = has_data;
+      for (int iz = 0; iz < rz; iz++) {
+        for (int iy = 0; iy < ry; iy++) {
+          for (int ix = 0; ix < rx; ix++) {
+            const int64_t idx = int64_t(ix) + int64_t(iy) * rx + int64_t(iz) * rx * ry;
+            if (has_data[idx]) {
+              continue;
+            }
+            float3 a0 = zero_float3(), a1 = zero_float3(), a2 = zero_float3(), a3 = zero_float3();
+            int count = 0;
+            for (int k = 0; k < 6; k++) {
+              const int nx = ix + dx[k], ny = iy + dy[k], nz = iz + dz[k];
+              if (nx < 0 || nx >= rx || ny < 0 || ny >= ry || nz < 0 || nz >= rz) {
+                continue;
+              }
+              const int64_t nidx = int64_t(nx) + int64_t(ny) * rx + int64_t(nz) * rx * ry;
+              if (has_data[nidx]) {
+                for (int c = 0; c < 3; c++) {
+                  (&a0.x)[c] += cache_frame->irradiance.L0[nidx][c];
+                  (&a1.x)[c] += cache_frame->irradiance.L1_a[nidx][c];
+                  (&a2.x)[c] += cache_frame->irradiance.L1_b[nidx][c];
+                  (&a3.x)[c] += cache_frame->irradiance.L1_c[nidx][c];
+                }
+                count++;
+              }
+            }
+            if (count > 0) {
+              const float inv = 1.0f / float(count);
+              for (int c = 0; c < 3; c++) {
+                cache_frame->irradiance.L0[idx][c] = (&a0.x)[c] * inv;
+                cache_frame->irradiance.L1_a[idx][c] = (&a1.x)[c] * inv;
+                cache_frame->irradiance.L1_b[idx][c] = (&a2.x)[c] * inv;
+                cache_frame->irradiance.L1_c[idx][c] = (&a3.x)[c] * inv;
+              }
+              next_data[idx] = 1;
+            }
+          }
+        }
+      }
+      has_data.swap(next_data);
+    }
+  }
+
+  /* Optional spatial SH smoothing passes to remove voxel stepping and MC noise. */
+  const int eff_smooth = std::clamp(smooth_passes, 0, 8);
+  if (eff_smooth > 0 && sample_count > 1) {
+    std::vector<float> tmp_L0(size_t(sample_count) * 3);
+    std::vector<float> tmp_L1a(size_t(sample_count) * 3);
+    std::vector<float> tmp_L1b(size_t(sample_count) * 3);
+    std::vector<float> tmp_L1c(size_t(sample_count) * 3);
+    const int dx[6] = {-1, 1, 0, 0, 0, 0};
+    const int dy[6] = {0, 0, -1, 1, 0, 0};
+    const int dz[6] = {0, 0, 0, 0, -1, 1};
+    for (int pass = 0; pass < eff_smooth; pass++) {
+      for (int iz = 0; iz < rz; iz++) {
+        for (int iy = 0; iy < ry; iy++) {
+          for (int ix = 0; ix < rx; ix++) {
+            const int64_t idx = int64_t(ix) + int64_t(iy) * rx + int64_t(iz) * rx * ry;
+            float3 s0 = zero_float3(), s1 = zero_float3(), s2 = zero_float3(), s3 = zero_float3();
+            float wsum = 0.0f;
+            for (int c = 0; c < 3; c++) {
+              (&s0.x)[c] = cache_frame->irradiance.L0[idx][c] * 2.0f;
+              (&s1.x)[c] = cache_frame->irradiance.L1_a[idx][c] * 2.0f;
+              (&s2.x)[c] = cache_frame->irradiance.L1_b[idx][c] * 2.0f;
+              (&s3.x)[c] = cache_frame->irradiance.L1_c[idx][c] * 2.0f;
+            }
+            wsum += 2.0f;
+            for (int k = 0; k < 6; k++) {
+              const int nx = ix + dx[k], ny = iy + dy[k], nz = iz + dz[k];
+              if (nx < 0 || nx >= rx || ny < 0 || ny >= ry || nz < 0 || nz >= rz) {
+                continue;
+              }
+              const int64_t nidx = int64_t(nx) + int64_t(ny) * rx + int64_t(nz) * rx * ry;
+              const float nw = 0.25f + 0.75f * (float(cache_frame->connectivity.validity[nidx]) / 255.0f);
+              for (int c = 0; c < 3; c++) {
+                (&s0.x)[c] += cache_frame->irradiance.L0[nidx][c] * nw;
+                (&s1.x)[c] += cache_frame->irradiance.L1_a[nidx][c] * nw;
+                (&s2.x)[c] += cache_frame->irradiance.L1_b[nidx][c] * nw;
+                (&s3.x)[c] += cache_frame->irradiance.L1_c[nidx][c] * nw;
+              }
+              wsum += nw;
+            }
+            const float inv = 1.0f / wsum;
+            for (int c = 0; c < 3; c++) {
+              tmp_L0[size_t(idx) * 3 + c] = (&s0.x)[c] * inv;
+              tmp_L1a[size_t(idx) * 3 + c] = (&s1.x)[c] * inv;
+              tmp_L1b[size_t(idx) * 3 + c] = (&s2.x)[c] * inv;
+              tmp_L1c[size_t(idx) * 3 + c] = (&s3.x)[c] * inv;
+            }
+          }
+        }
+      }
+      for (int64_t i = 0; i < sample_count; i++) {
+        for (int c = 0; c < 3; c++) {
+          cache_frame->irradiance.L0[i][c] = tmp_L0[size_t(i) * 3 + c];
+          cache_frame->irradiance.L1_a[i][c] = tmp_L1a[size_t(i) * 3 + c];
+          cache_frame->irradiance.L1_b[i][c] = tmp_L1b[size_t(i) * 3 + c];
+          cache_frame->irradiance.L1_c[i][c] = tmp_L1c[size_t(i) * 3 + c];
+        }
+      }
+    }
+  }
+
+  session->set_output_driver(nullptr);
+  session->device_free();
+  blender::RE_engine_free(b_engine);
+
+  blender::Object *orig_ob = DEG_get_original(&b_probe_ob);
+  if (orig_ob->lightprobe_cache == nullptr) {
+    blender::BKE_lightprobe_cache_create(orig_ob);
+  }
+  if (orig_ob->lightprobe_cache->grid_static_cache != nullptr) {
+    blender::BKE_lightprobe_grid_cache_frame_free(orig_ob->lightprobe_cache->grid_static_cache);
+  }
+  orig_ob->lightprobe_cache->grid_static_cache = cache_frame;
+  orig_ob->lightprobe_cache->cache_type = blender::LIGHTPROBE_CACHE_TYPE_STATIC;
+  orig_ob->lightprobe_cache->dirty = 0;
+
+  return true;
 }
 
 CCL_NAMESPACE_END

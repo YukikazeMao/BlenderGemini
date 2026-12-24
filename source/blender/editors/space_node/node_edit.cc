@@ -78,9 +78,30 @@
 #include "NOD_shader.h"
 #include "NOD_socket.hh"
 #include "NOD_texture.h"
+#include "BKE_text.h"
 #include "node_intern.hh" /* own include */
 
 namespace blender {
+
+bool node_shader_glsl_function_reset_defaults(bNode &node, std::string &r_error);
+Text *node_shader_glsl_npr_expose_glsl(Main *bmain,
+                                       bNodeTree *ntree,
+                                       bNode &node,
+                                       bool reset_source);
+bool node_shader_glsl_npr_preset_save(Main *bmain,
+                                      bNodeTree &ntree,
+                                      bNode &node,
+                                      bool new_text,
+                                      std::string &r_error);
+bool node_shader_glsl_npr_preset_load(Main *bmain,
+                                      bNodeTree &ntree,
+                                      bNode &node,
+                                      std::string &r_error);
+
+namespace nodes {
+bool node_composite_gemini_is_gemini_node(const bNode &node);
+Text *node_composite_gemini_expose_glsl(Main *bmain, bNode &node);
+}  // namespace nodes
 
 namespace ed::space_node {
 
@@ -1964,6 +1985,462 @@ void NODE_OT_shader_script_update(wmOperatorType *ot)
   ot->poll = node_shader_script_update_poll;
 
   /* flags */
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+static std::string node_glsl_function_socket_signature(const bNode &node)
+{
+  std::string signature;
+  auto append_sockets = [&](const ListBaseT<bNodeSocket> &sockets, const char direction) {
+    for (const bNodeSocket &sock_ref : sockets) {
+      const bNodeSocket *socket = &sock_ref;
+      signature.push_back(direction);
+      signature.push_back(':');
+      signature.append(socket->identifier);
+      signature.push_back(':');
+      signature.append(socket->idname);
+      signature.push_back(':');
+      signature.append(socket->name);
+      signature.push_back(':');
+      signature.append(std::to_string(socket->type));
+      signature.push_back(':');
+      signature.append(std::to_string(socket->flag & SOCK_HIDE_VALUE));
+      signature.push_back(';');
+    }
+  };
+
+  append_sockets(node.inputs, 'I');
+  append_sockets(node.outputs, 'O');
+  return signature;
+}
+
+static bool node_glsl_function_context_get(bContext *C,
+                                           bNodeTree **r_ntree,
+                                           PointerRNA *r_nodeptr,
+                                           bNode **r_node)
+{
+  SpaceNode *snode = CTX_wm_space_node(C);
+  PointerRNA nodeptr = CTX_data_pointer_get_type(C, "node", RNA_ShaderNodeGLSLFunction);
+
+  bNodeTree *ntree = nullptr;
+  bNode *node = nullptr;
+  if (nodeptr.data) {
+    ntree = id_cast<bNodeTree *>(nodeptr.owner_id);
+    node = static_cast<bNode *>(nodeptr.data);
+    if (snode && snode->edittree && snode->edittree->all_nodes().contains(node)) {
+      ntree = snode->edittree;
+    }
+  }
+  else if (snode && snode->edittree) {
+    ntree = snode->edittree;
+    node = bke::node_get_active(*snode->edittree);
+    if (node != nullptr && node->type_legacy == SH_NODE_GLSL_FUNCTION) {
+      nodeptr = RNA_pointer_create_discrete(&ntree->id, RNA_ShaderNodeGLSLFunction, node);
+    }
+  }
+
+  if (node == nullptr || ntree == nullptr || node->type_legacy != SH_NODE_GLSL_FUNCTION) {
+    return false;
+  }
+
+  *r_ntree = ntree;
+  *r_nodeptr = nodeptr;
+  *r_node = node;
+  return true;
+}
+
+static bool node_glsl_function_refresh_poll(bContext *C)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  return node_glsl_function_context_get(C, &ntree, &nodeptr, &node) && ED_operator_node_editable(C);
+}
+
+static wmOperatorStatus node_glsl_function_refresh_exec(bContext *C, wmOperator * /*op*/)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  const std::string old_socket_signature = node_glsl_function_socket_signature(*node);
+
+  if (NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage)) {
+    data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+    data->signature_hash = 0;
+  }
+
+  BKE_ntree_update_tag_node_property(ntree, node);
+  nodes::update_node_declaration_and_sockets(*ntree, *node);
+  if (old_socket_signature != node_glsl_function_socket_signature(*node) &&
+      GS(ntree->id.name) == ID_NT)
+  {
+    ntree->tree_interface.tag_items_changed_generic();
+  }
+  BKE_main_ensure_invariants(*CTX_data_main(C), ntree->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_function_new_text_exec(bContext *C, wmOperator * /*op*/)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  PropertyRNA *script_prop = RNA_struct_find_property(&nodeptr, "script");
+  if (script_prop == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+
+  Text *text = BKE_text_add(CTX_data_main(C), DATA_("Text"));
+  PointerRNA text_ptr = RNA_id_pointer_create(&text->id);
+  RNA_property_pointer_set(&nodeptr, script_prop, text_ptr, nullptr);
+  RNA_property_update(C, &nodeptr, script_prop);
+
+  WM_event_add_notifier(C, NC_TEXT | NA_ADDED, text);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_function_reset_defaults_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_function_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  std::string error;
+  if (!node_shader_glsl_function_reset_defaults(*node, error)) {
+    if (!error.empty()) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+    }
+    return OPERATOR_CANCELLED;
+  }
+
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*CTX_data_main(C), ntree->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+
+  return OPERATOR_FINISHED;
+}
+
+void NODE_OT_glsl_function_new_text(wmOperatorType *ot)
+{
+  ot->name = "新建 GLSL 函数文本";
+  ot->description = "创建一个新的文本数据块并关联到当前 GLSL Function 节点";
+  ot->idname = "NODE_OT_glsl_function_new_text";
+
+  ot->poll = node_glsl_function_refresh_poll;
+  ot->exec = node_glsl_function_new_text_exec;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+void NODE_OT_glsl_function_refresh(wmOperatorType *ot)
+{
+  ot->name = "刷新 GLSL 函数节点";
+  ot->description = "重新读取 GLSL 源码并刷新节点接口与解析状态";
+  ot->idname = "NODE_OT_glsl_function_refresh";
+
+  ot->exec = node_glsl_function_refresh_exec;
+  ot->poll = node_glsl_function_refresh_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+void NODE_OT_glsl_function_reset_defaults(wmOperatorType *ot)
+{
+  ot->name = "重置 GLSL 函数参数";
+  ot->description = "将 GLSL Function 节点参数与宏定义重置为声明的默认值";
+  ot->idname = "NODE_OT_glsl_function_reset_defaults";
+
+  ot->exec = node_glsl_function_reset_defaults_exec;
+  ot->poll = node_glsl_function_refresh_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+static bool node_glsl_npr_find_in_tree(bNodeTree *tree, bNode **r_node)
+{
+  if (tree == nullptr) {
+    return false;
+  }
+  bNode *active = bke::node_get_active(*tree);
+  if (active != nullptr && active->type_legacy == SH_NODE_GLSL_NPR) {
+    *r_node = active;
+    return true;
+  }
+  for (bNode *n : tree->all_nodes()) {
+    if (n->type_legacy == SH_NODE_GLSL_NPR) {
+      *r_node = n;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool node_glsl_npr_context_get(bContext *C,
+                                      bNodeTree **r_ntree,
+                                      PointerRNA *r_nodeptr,
+                                      bNode **r_node)
+{
+  SpaceNode *snode = CTX_wm_space_node(C);
+  PointerRNA nodeptr = CTX_data_pointer_get_type(C, "node", RNA_ShaderNodeGLSLNPR);
+
+  bNodeTree *ntree = nullptr;
+  bNode *node = nullptr;
+  if (nodeptr.data) {
+    ntree = id_cast<bNodeTree *>(nodeptr.owner_id);
+    node = static_cast<bNode *>(nodeptr.data);
+    if (snode && snode->edittree && snode->edittree->all_nodes().contains(node)) {
+      ntree = snode->edittree;
+    }
+  }
+  else if (snode && snode->edittree) {
+    if (node_glsl_npr_find_in_tree(snode->edittree, &node)) {
+      ntree = snode->edittree;
+      nodeptr = RNA_pointer_create_discrete(&ntree->id, RNA_ShaderNodeGLSLNPR, node);
+    }
+  }
+
+  if (node == nullptr) {
+    if (Object *ob = CTX_data_active_object(C)) {
+      if (Material *ma = BKE_object_material_get(ob, ob->actcol)) {
+        if (node_glsl_npr_find_in_tree(ma->nodetree, &node)) {
+          ntree = ma->nodetree;
+          nodeptr = RNA_pointer_create_discrete(&ntree->id, RNA_ShaderNodeGLSLNPR, node);
+        }
+      }
+    }
+  }
+
+  if (node == nullptr) {
+    if (Main *bmain = CTX_data_main(C)) {
+      for (Material &ma : bmain->materials) {
+        if (node_glsl_npr_find_in_tree(ma.nodetree, &node)) {
+          ntree = ma.nodetree;
+          nodeptr = RNA_pointer_create_discrete(&ntree->id, RNA_ShaderNodeGLSLNPR, node);
+          break;
+        }
+      }
+    }
+  }
+
+  if (node == nullptr || ntree == nullptr || node->type_legacy != SH_NODE_GLSL_NPR) {
+    return false;
+  }
+
+  *r_ntree = ntree;
+  *r_nodeptr = nodeptr;
+  *r_node = node;
+  return true;
+}
+
+static bool node_glsl_npr_poll(bContext *C)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  return node_glsl_npr_context_get(C, &ntree, &nodeptr, &node);
+}
+
+static wmOperatorStatus node_glsl_npr_preset_save_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_npr_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  const bool new_text = RNA_boolean_get(op->ptr, "new_text");
+  Main *bmain = CTX_data_main(C);
+  std::string error;
+  if (!node_shader_glsl_npr_preset_save(bmain, *ntree, *node, new_text, error)) {
+    if (!error.empty()) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+    }
+    return OPERATOR_CANCELLED;
+  }
+
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*bmain, ntree->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+  WM_event_add_notifier(C, NC_TEXT | NA_EDITED, nullptr);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_npr_preset_load_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_npr_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  Main *bmain = CTX_data_main(C);
+  std::string error;
+  if (!node_shader_glsl_npr_preset_load(bmain, *ntree, *node, error)) {
+    if (!error.empty()) {
+      BKE_report(op->reports, RPT_ERROR, error.c_str());
+    }
+    return OPERATOR_CANCELLED;
+  }
+
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*bmain, ntree->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_npr_expose_glsl_exec(bContext *C, wmOperator *op)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_npr_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  const bool reset_source = RNA_boolean_get(op->ptr, "reset_source");
+  Main *bmain = CTX_data_main(C);
+  Text *text = node_shader_glsl_npr_expose_glsl(bmain, ntree, *node, reset_source);
+  if (text == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*bmain, ntree->id);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+  WM_event_add_notifier(C, NC_TEXT | NA_ADDED, text);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus node_glsl_npr_refresh_glsl_exec(bContext *C, wmOperator * /*op*/)
+{
+  bNodeTree *ntree = nullptr;
+  PointerRNA nodeptr = {};
+  bNode *node = nullptr;
+  if (!node_glsl_npr_context_get(C, &ntree, &nodeptr, &node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  Main *bmain = CTX_data_main(C);
+  node->custom2 |= SHD_GLSL_NPR_FLAG_USE_CUSTOM_GLSL;
+  BKE_ntree_update_tag_node_property(ntree, node);
+  BKE_main_ensure_invariants(*bmain, ntree->id);
+  for (Material &ma : bmain->materials) {
+    if (ma.nodetree == ntree) {
+      GPU_material_free(&ma.gpumaterial);
+      DEG_id_tag_update(&ma.id, ID_RECALC_SHADING);
+    }
+  }
+  DEG_id_tag_update(&ntree->id, ID_RECALC_NTREE_OUTPUT);
+  WM_event_add_notifier(C, NC_NODE | NA_EDITED, &ntree->id);
+  WM_event_add_notifier(C, NC_MATERIAL | ND_SHADING, nullptr);
+  return OPERATOR_FINISHED;
+}
+
+void NODE_OT_glsl_npr_preset_save(wmOperatorType *ot)
+{
+  ot->name = "保存 GLSL_NPR 文本预设";
+  ot->description = "将当前 GLSL_NPR 节点的预设类型、开关与所有参数保存到文本数据块中";
+  ot->idname = "NODE_OT_glsl_npr_preset_save";
+
+  ot->exec = node_glsl_npr_preset_save_exec;
+  ot->poll = node_glsl_npr_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  RNA_def_boolean(
+      ot->srna, "new_text", false, "New Text", "新建一个独立的文本数据块保存该预设");
+}
+
+void NODE_OT_glsl_npr_preset_load(wmOperatorType *ot)
+{
+  ot->name = "使用 GLSL_NPR 文本预设";
+  ot->description = "从所选文本数据块读取并应用 GLSL_NPR 节点参数预设";
+  ot->idname = "NODE_OT_glsl_npr_preset_load";
+
+  ot->exec = node_glsl_npr_preset_load_exec;
+  ot->poll = node_glsl_npr_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+void NODE_OT_glsl_npr_expose_glsl(wmOperatorType *ot)
+{
+  ot->name = "在脚本工作区暴露 GLSL_NPR 代码";
+  ot->description = "将 GLSL_NPR 的完整 GLSL 着色器代码生成/重置到脚本工作区文本编辑器中";
+  ot->idname = "NODE_OT_glsl_npr_expose_glsl";
+
+  ot->exec = node_glsl_npr_expose_glsl_exec;
+  ot->poll = node_glsl_npr_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  RNA_def_boolean(
+      ot->srna, "reset_source", true, "Reset Source", "将关联脚本内容重置为内置默认 GLSL 源码");
+}
+
+void NODE_OT_glsl_npr_refresh_glsl(wmOperatorType *ot)
+{
+  ot->name = "刷新 GLSL_NPR 脚本代码";
+  ot->description = "从脚本工作区关联的文本数据块重新读取并编译 GLSL_NPR 着色器代码";
+  ot->idname = "NODE_OT_glsl_npr_refresh_glsl";
+
+  ot->exec = node_glsl_npr_refresh_glsl_exec;
+  ot->poll = node_glsl_npr_poll;
+
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+static wmOperatorStatus node_gemini_expose_glsl_exec(bContext *C, wmOperator * /*op*/)
+{
+  bNode *node = nullptr;
+  PointerRNA nodeptr = CTX_data_pointer_get_type(C, "node", RNA_Node);
+  if (nodeptr.data != nullptr) {
+    node = static_cast<bNode *>(nodeptr.data);
+  }
+  else {
+    SpaceNode *snode = CTX_wm_space_node(C);
+    if (snode != nullptr && snode->edittree != nullptr) {
+      node = bke::node_get_active(*snode->edittree);
+    }
+  }
+  if (node == nullptr || !nodes::node_composite_gemini_is_gemini_node(*node)) {
+    return OPERATOR_CANCELLED;
+  }
+
+  Main *bmain = CTX_data_main(C);
+  Text *text = nodes::node_composite_gemini_expose_glsl(bmain, *node);
+  if (text == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+
+  WM_event_add_notifier(C, NC_TEXT | NA_ADDED, text);
+  return OPERATOR_FINISHED;
+}
+
+void NODE_OT_gemini_expose_glsl(wmOperatorType *ot)
+{
+  ot->name = "在脚本工作区暴露 Gemini GLSL 代码";
+  ot->description = "将该 Gemini 合成器节点的完整 GPU 着色器代码导出到脚本工作区文本编辑器";
+  ot->idname = "NODE_OT_gemini_expose_glsl";
+
+  ot->exec = node_gemini_expose_glsl_exec;
+  ot->poll = ED_operator_node_active;
+
   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 }
 

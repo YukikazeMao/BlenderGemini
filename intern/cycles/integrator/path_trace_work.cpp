@@ -131,6 +131,45 @@ void PathTraceWork::copy_from_denoised_render_buffers(const RenderBuffers *rende
   copy_render_buffers_to_device();
 }
 
+bool PathTraceWork::copy_depth_pass_to_host(float *dst_depth,
+                                            const int dst_width,
+                                            const int dst_height)
+{
+  if (dst_depth == nullptr || dst_width <= 0 || dst_height <= 0) {
+    return false;
+  }
+  const int depth_offset = effective_buffer_params_.get_pass_offset(PASS_DEPTH, PassMode::NOISY);
+  if (depth_offset == PASS_UNUSED) {
+    return false;
+  }
+  if (!copy_render_buffers_from_device()) {
+    return false;
+  }
+
+  const int w = effective_buffer_params_.window_width;
+  const int h = effective_buffer_params_.window_height;
+  const int offset_y = (effective_buffer_params_.full_y + effective_buffer_params_.window_y) -
+                       (effective_big_tile_params_.full_y + effective_big_tile_params_.window_y);
+  if (w != dst_width || offset_y < 0 || offset_y + h > dst_height) {
+    return false;
+  }
+
+  const int64_t pass_stride = effective_buffer_params_.pass_stride;
+  const int64_t row_stride = int64_t(effective_buffer_params_.stride) * pass_stride;
+  const float *base = buffers_->buffer.data() +
+                      int64_t(effective_buffer_params_.window_y) * row_stride +
+                      int64_t(effective_buffer_params_.window_x) * pass_stride;
+
+  for (int y = 0; y < h; ++y) {
+    const float *row = base + int64_t(y) * row_stride;
+    float *dst = dst_depth + int64_t(offset_y + y) * dst_width;
+    for (int x = 0; x < w; ++x) {
+      dst[x] = row[int64_t(x) * pass_stride + depth_offset];
+    }
+  }
+  return true;
+}
+
 bool PathTraceWork::get_render_tile_pixels(const PassAccessor &pass_accessor,
                                            const PassAccessor::Destination &destination)
 {

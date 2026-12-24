@@ -25,6 +25,7 @@
 #include "eevee_surf_depth.bsl.hh"
 #include "eevee_surf_forward.bsl.hh"
 #include "eevee_surf_hybrid.bsl.hh"
+#include "eevee_surf_light_bake.bsl.hh"
 #include "eevee_surf_occupancy.bsl.hh"
 #include "eevee_surf_shadow.bsl.hh"
 #include "eevee_surf_volume.bsl.hh"
@@ -35,6 +36,7 @@ namespace eevee {
 /* clang-format off */
 
 PipelineGraphic surface_world_world(         geom_world,      surf_world,       gbuffer::PackParameters{.gbuffer_layer_max = 1}, LightEvalConstants{.light_closure_count_reflect = 1, .light_closure_count_transmit = 1}, PipelineConstants{.is_mesh = false, .is_curves = false, .is_pointcloud = false, .is_gsplat = false, .is_world = true,  .use_velocity = false, .use_transparency = false, .use_clip_plane = false, .use_sss = true, .use_raycast = false, .is_shadow_pipe = false, .is_occupancy_pipe = false, .closure_bin_count = 3, .closure_bin_len = 3});
+PipelineGraphic surface_light_bake_world(    geom_world,      surf_light_bake,  gbuffer::PackParameters{.gbuffer_layer_max = 1}, LightEvalConstants{.light_closure_count_reflect = 1, .light_closure_count_transmit = 1}, PipelineConstants{.is_mesh = false, .is_curves = false, .is_pointcloud = false, .is_gsplat = false, .is_world = true,  .use_velocity = false, .use_transparency = false, .use_clip_plane = false, .use_sss = true, .use_raycast = false, .is_shadow_pipe = false, .is_occupancy_pipe = false, .closure_bin_count = 3, .closure_bin_len = 3});
 PipelineGraphic surface_world_curves(        geom_curves,     surf_world,       gbuffer::PackParameters{.gbuffer_layer_max = 1}, LightEvalConstants{.light_closure_count_reflect = 1, .light_closure_count_transmit = 1}, PipelineConstants{.is_mesh = false, .is_curves = true,  .is_pointcloud = false, .is_gsplat = false, .is_world = false, .use_velocity = false, .use_transparency = false, .use_clip_plane = false, .use_sss = true, .use_raycast = false, .is_shadow_pipe = false, .is_occupancy_pipe = false, .closure_bin_count = 3, .closure_bin_len = 3});
 PipelineGraphic surface_world_gsplat(        geom_gsplat,     surf_world,       gbuffer::PackParameters{.gbuffer_layer_max = 1}, LightEvalConstants{.light_closure_count_reflect = 1, .light_closure_count_transmit = 1}, PipelineConstants{.is_mesh = false, .is_curves = false, .is_pointcloud = false, .is_gsplat = true,  .is_world = false, .use_velocity = false, .use_transparency = false, .use_clip_plane = false, .use_sss = true, .use_raycast = false, .is_shadow_pipe = false, .is_occupancy_pipe = false, .closure_bin_count = 3, .closure_bin_len = 3});
 PipelineGraphic surface_world_mesh(          geom_mesh,       surf_world,       gbuffer::PackParameters{.gbuffer_layer_max = 1}, LightEvalConstants{.light_closure_count_reflect = 1, .light_closure_count_transmit = 1}, PipelineConstants{.is_mesh = true,  .is_curves = false, .is_pointcloud = false, .is_gsplat = false, .is_world = false, .use_velocity = false, .use_transparency = false, .use_clip_plane = false, .use_sss = true, .use_raycast = false, .is_shadow_pipe = false, .is_occupancy_pipe = false, .closure_bin_count = 3, .closure_bin_len = 3});

@@ -544,7 +544,7 @@ void Film::update_passes(Scene *scene)
   Integrator *integrator = scene->integrator;
 
   if (!is_modified() && !object_manager->need_update() && !integrator->is_modified() &&
-      !background->is_modified() && !scene->has_volume_modified())
+      !background->is_modified() && !scene->has_volume_modified() && !scene->camera->is_modified())
   {
     return;
   }
@@ -555,6 +555,11 @@ void Film::update_passes(Scene *scene)
   /* Display pass for viewport. */
   const PassType display_pass = get_display_pass();
   add_auto_pass(scene, display_pass);
+
+  /* Ensure linear Z depth pass is always available when EEVEE post-DOF takeover is enabled. */
+  if (scene->camera != nullptr && scene->camera->get_use_ignore_dof()) {
+    add_auto_pass(scene, PASS_DEPTH);
+  }
 
   /* Assumption is that a combined pass always exists for now, for example
    * adaptive sampling is always based on a combined pass. But we should

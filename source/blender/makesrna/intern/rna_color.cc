@@ -1591,6 +1591,80 @@ static void rna_def_colormanage(BlenderRNA *brna)
   RNA_def_property_boolean_funcs(
       prop, "rna_ColorManagedViewSettings_support_emulation_get", nullptr);
 
+  static const EnumPropertyItem custom_lut_input_space_items[] = {
+      {CUSTOM_LUT_INPUT_DISPLAY_SRGB,
+       "DISPLAY_SRGB",
+       0,
+       "显示空间 (sRGB)",
+       "在视图变换之后于显示 sRGB 空间应用 LUT（适用于 .cube / PNG LUT 的标准模式）"},
+      {CUSTOM_LUT_INPUT_SCENE_LINEAR,
+       "SCENE_LINEAR",
+       0,
+       "场景线性空间",
+       "在视图变换之前于场景线性工作空间应用 LUT"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem custom_lut_layout_items[] = {
+      {CUSTOM_LUT_LAYOUT_AUTO,
+       "AUTO",
+       0,
+       "自动",
+       "自动检测图像 LUT 布局（HaldCLUT、水平条带、垂直条带）"},
+      {CUSTOM_LUT_LAYOUT_HALD, "HALD", 0, "HaldCLUT", "方形 HaldCLUT 像素布局"},
+      {CUSTOM_LUT_LAYOUT_STRIP_H,
+       "STRIP_H",
+       0,
+       "水平条带",
+       "水平切片条带（N^2 x N，例如 1024x32）"},
+      {CUSTOM_LUT_LAYOUT_STRIP_V,
+       "STRIP_V",
+       0,
+       "垂直条带",
+       "垂直切片条带（N x N^2，例如 32x1024）"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "use_custom_lut", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", COLORMANAGE_VIEW_USE_CUSTOM_LUT);
+  RNA_def_property_ui_text(
+      prop, "使用自定义 LUT", "应用外部 3D LUT（.cube、.3dl、.csp、PNG）色彩滤镜");
+  RNA_def_property_update(prop, NC_WINDOW, "rna_ColorManagement_update");
+  RNA_def_property_editable_func(prop, "rna_ViewSettings_only_view_look_editable");
+
+  prop = RNA_def_property(srna, "custom_lut_path", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "custom_lut_path");
+  RNA_def_property_ui_text(
+      prop,
+      "LUT 文件",
+      ".cube、.3dl、.csp、.spi3d 或 .png/.exr 色彩查找表文件路径");
+  RNA_def_property_update(prop, NC_WINDOW, "rna_ColorManagement_update");
+  RNA_def_property_editable_func(prop, "rna_ViewSettings_only_view_look_editable");
+
+  prop = RNA_def_property(srna, "custom_lut_intensity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "custom_lut_intensity");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "强度", "自定义 LUT 滤镜的混合强度");
+  RNA_def_property_update(prop, NC_WINDOW, "rna_ColorManagement_update");
+  RNA_def_property_editable_func(prop, "rna_ViewSettings_only_view_look_editable");
+
+  prop = RNA_def_property(srna, "custom_lut_input_space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom_lut_input_space");
+  RNA_def_property_enum_items(prop, custom_lut_input_space_items);
+  RNA_def_property_ui_text(
+      prop, "输入空间", "评估自定义 LUT 所处的色彩空间阶段");
+  RNA_def_property_update(prop, NC_WINDOW, "rna_ColorManagement_update");
+  RNA_def_property_editable_func(prop, "rna_ViewSettings_only_view_look_editable");
+
+  prop = RNA_def_property(srna, "custom_lut_layout", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom_lut_layout");
+  RNA_def_property_enum_items(prop, custom_lut_layout_items);
+  RNA_def_property_ui_text(
+      prop, "图像布局", "加载 PNG/EXR/TIFF 色彩查找表图像时的 2D 排列布局");
+  RNA_def_property_update(prop, NC_WINDOW, "rna_ColorManagement_update");
+  RNA_def_property_editable_func(prop, "rna_ViewSettings_only_view_look_editable");
+
   /* ** Color-space ** */
   srna = RNA_def_struct(brna, "ColorManagedInputColorspaceSettings", nullptr);
   RNA_def_struct_path_func(srna, "rna_ColorManagedInputColorspaceSettings_path");

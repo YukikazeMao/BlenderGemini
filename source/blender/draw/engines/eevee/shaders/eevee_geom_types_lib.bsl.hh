@@ -36,6 +36,7 @@ struct CurvesPoint {
 
 struct WorldPoint {
   float3 lP;
+  float3 uv;
 };
 
 struct VolumePoint {

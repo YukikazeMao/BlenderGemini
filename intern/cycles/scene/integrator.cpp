@@ -184,6 +184,7 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(use_denoise, "Use Denoiser", false);
   SOCKET_ENUM(denoiser_type, "Denoiser Type", denoiser_type_enum, DENOISER_OPENIMAGEDENOISE);
   SOCKET_INT(denoise_start_sample, "Start Sample to Denoise", 0);
+  SOCKET_BOOLEAN(denoise_after_sampling, "Denoise After Sampling", false);
   SOCKET_INT(denoiser_passes, "Denoiser Passes", DENOISER_PASS_ALBEDO | DENOISER_PASS_NORMAL);
   SOCKET_ENUM(denoiser_prefilter,
               "Denoiser Prefilter",
@@ -213,7 +214,8 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
   });
 
   if (use_denoise && denoiser_type == DENOISER_DLSS) {
-    use_pixel_jitter = true;
+    const bool has_dof = (scene->camera != nullptr && scene->camera->get_aperturesize() > 0.0f);
+    use_pixel_jitter = !denoise_after_sampling && denoise_start_sample <= 1 && !has_dof;
   }
 
   KernelIntegrator *kintegrator = &dscene->data.integrator;
@@ -543,6 +545,7 @@ DenoiseParams Integrator::get_denoise_params() const
   denoise_params.use_gpu = denoise_use_gpu;
 
   denoise_params.start_sample = denoise_start_sample;
+  denoise_params.after_sampling = denoise_after_sampling;
 
   denoise_params.passes = denoiser_passes;
 

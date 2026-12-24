@@ -476,9 +476,37 @@ class NODE_MT_compositor_node_creative_base(node_add_menu.NodeMenu):
 
     def draw(self, _context):
         layout = self.layout
+        self.node_operator(layout, "CompositorNodeFilmGrain")
         self.node_operator(layout, "CompositorNodeKuwahara")
         self.node_operator(layout, "CompositorNodePixelate")
         self.node_operator(layout, "CompositorNodePosterize")
+
+        self.draw_assets_for_catalog(layout, self.bl_label)
+
+
+class NODE_MT_compositor_node_gemini_base(node_add_menu.NodeMenu):
+    bl_label = "gemini_node"
+
+    def draw(self, _context):
+        layout = self.layout
+        self.node_operator(layout, "CompositorNodeGeminiSharpen")
+        self.node_operator(layout, "CompositorNodeGeminiSoften")
+        self.node_operator(layout, "CompositorNodeGeminiDLSSFilter")
+        layout.separator()
+        self.node_operator(layout, "CompositorNodeGeminiGlow")
+        self.node_operator(layout, "CompositorNodeGeminiSpectralDispersion")
+        self.node_operator(layout, "CompositorNodeGeminiChromaticAberration")
+        layout.separator()
+        self.node_operator(layout, "CompositorNodeGeminiColorGrade")
+        self.node_operator(layout, "CompositorNodeCustomLUT")
+        layout.separator()
+        self.node_operator(layout, "CompositorNodeGeminiLensDirt")
+        self.node_operator(layout, "CompositorNodeGeminiVignette")
+        self.node_operator(layout, "CompositorNodeGeminiLensDistortion")
+        layout.separator()
+        self.node_operator(layout, "CompositorNodeGeminiFilmHalation")
+        self.node_operator(layout, "CompositorNodeFilmGrain")
+        self.node_operator(layout, "CompositorNodeGeminiLensFlare")
 
         self.draw_assets_for_catalog(layout, self.bl_label)
 
@@ -496,6 +524,8 @@ class NODE_MT_compositor_node_all_base(node_add_menu.NodeMenu):
         layout = self.layout
         self.draw_menu(layout, "Input")
         self.draw_menu(layout, "Output")
+        layout.separator()
+        self.draw_menu(layout, "gemini_node")
         layout.separator()
         self.draw_menu(layout, "Color")
         self.draw_menu(layout, "Creative")
@@ -527,6 +557,7 @@ add_menus = {
     "NODE_MT_category_compositor_filter": NODE_MT_compositor_node_filter_base,
     "NODE_MT_category_compositor_filter_blur": NODE_MT_compositor_node_filter_blur_base,
     "NODE_MT_category_compositor_creative": NODE_MT_compositor_node_creative_base,
+    "NODE_MT_category_compositor_gemini_node": NODE_MT_compositor_node_gemini_base,
     "NODE_MT_category_compositor_texture": NODE_MT_compositor_node_texture_base,
     "NODE_MT_category_compositor_keying": NODE_MT_compositor_node_keying_base,
     "NODE_MT_category_compositor_mask": NODE_MT_compositor_node_mask_base,
@@ -559,6 +590,7 @@ swap_menus = {
     "NODE_MT_compositor_node_filter_swap": NODE_MT_compositor_node_filter_base,
     "NODE_MT_compositor_node_filter_blur_swap": NODE_MT_compositor_node_filter_blur_base,
     "NODE_MT_category_compositor_creative_swap": NODE_MT_compositor_node_creative_base,
+    "NODE_MT_category_compositor_gemini_node_swap": NODE_MT_compositor_node_gemini_base,
     "NODE_MT_compositor_node_texture_swap": NODE_MT_compositor_node_texture_base,
     "NODE_MT_compositor_node_keying_swap": NODE_MT_compositor_node_keying_base,
     "NODE_MT_compositor_node_mask_swap": NODE_MT_compositor_node_mask_base,

@@ -63,6 +63,8 @@ float3 principled_eval_gloss(KernelGlobals &kg,
 
   reflection_data.N = N;
   reflection_data.roughness = specular.roughness;
+  reflection_data.anisotropy = specular.anisotropy;
+  reflection_data.tangent_angle = specular.tangent_angle;
   reflection_data.color += weight * reflectance;
   closure_eval(kg, sd, reflection_data);
 
@@ -87,9 +89,9 @@ void node_bsdf_principled(float4 base_color,
                           const float subsurface_anisotropy,
                           const float specular_ior_level,
                           const float4 specular_tint,
-                          const float /*anisotropic*/,
-                          const float /*anisotropic_rotation*/,
-                          const float3 /*T*/,
+                          const float anisotropic,
+                          const float anisotropic_rotation,
+                          const float3 T,
                           const float transmission_weight,
                           const float /*transmission_dispersion_scale*/,
                           const float /*transmission_dispersion_abbe_number*/,
@@ -131,8 +133,9 @@ void node_bsdf_principled(float4 base_color,
   specular.roughness = saturate(roughness);
   specular.ior = max(ior, 1e-5f);
   specular.weight = max(specular_ior_level * 2.0f, 0.0f);
-  /* Not used by EEVEE */
-  /* anisotropic = saturate(anisotropic); */
+  const float clamped_aniso = clamp(anisotropic, -0.99f, 0.99f);
+  specular.anisotropy = abs(clamped_aniso);
+  specular.tangent_angle = 0.0f;
 
   Transmission transmission;
   transmission.tint = clamped_base_color;
@@ -155,6 +158,10 @@ void node_bsdf_principled(float4 base_color,
 
   /* Geometry. */
   N = normalize_fallback(N, sd.N);
+  if (specular.anisotropy > 1e-4f) {
+    const float effective_rot = anisotropic_rotation + ((clamped_aniso < 0.0f) ? 0.25f : 0.0f);
+    specular.tangent_angle = openpbr_encode_tangent_angle(N, T, effective_rot);
+  }
   const float3 V = coordinate_impl(kg, sd, sd.P, sd.N).incoming;
   const float NV = dot(N, V);
   const bool multiggx = thin_wall || (do_multiscatter != 0.0f);

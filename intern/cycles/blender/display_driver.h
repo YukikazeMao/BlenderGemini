@@ -12,12 +12,16 @@
 #include "util/unique_ptr.h"
 
 namespace blender {
+struct CyclesEEVEEDOFHandle;
+struct Depsgraph;
 struct GPUContext;
 struct GPUFence;
+struct Object;
 struct RenderEngine;
 struct Scene;
 namespace gpu {
 class Shader;
+class Texture;
 }  // namespace gpu
 }  // namespace blender
 
@@ -87,6 +91,13 @@ class BlenderDisplayDriver : public DisplayDriver {
 
   void set_zoom(const float zoom_x, const float zoom_y);
 
+  bool supports_eevee_dof() const override;
+  void set_eevee_dof_enabled(bool enabled) override;
+  void update_eevee_dof_depth(const float *depth_pixels, int width, int height) override;
+  void set_eevee_dof_scene_context(blender::Scene *scene,
+                                   blender::Object *camera_ob,
+                                   blender::Depsgraph *depsgraph);
+
  protected:
   void reset() override;
   void next_tile_begin() override;
@@ -141,6 +152,32 @@ class BlenderDisplayDriver : public DisplayDriver {
   thread_condition_variable has_update_cond_;
   thread_mutex has_update_mutex_;
   bool update_pending_ = true;
+
+  /* Pure native EEVEE DepthOfField resources (used on the viewport draw thread). */
+  thread_mutex eevee_dof_mutex_;
+  bool eevee_dof_enabled_ = false;
+  vector<float> eevee_dof_depth_staging_;
+  int eevee_dof_depth_width_ = 0;
+  int eevee_dof_depth_height_ = 0;
+  bool eevee_dof_depth_dirty_ = false;
+  bool eevee_dof_dirty_ = true;
+
+  blender::Scene *eevee_dof_scene_ = nullptr;
+  blender::Object *eevee_dof_camera_obj_ = nullptr;
+  blender::Depsgraph *eevee_dof_depsgraph_ = nullptr;
+
+  blender::CyclesEEVEEDOFHandle *eevee_dof_handle_ = nullptr;
+  blender::gpu::Texture *eevee_dof_depth_tex_ = nullptr;
+  int eevee_dof_depth_tex_w_ = 0;
+  int eevee_dof_depth_tex_h_ = 0;
+  blender::gpu::Texture *eevee_dof_output_tx_ = nullptr;
+  int eevee_dof_output_w_ = 0;
+  int eevee_dof_output_h_ = 0;
+  bool eevee_dof_output_valid_ = false;
+  int2 eevee_dof_last_viewport_size_ = make_int2(0, 0);
+  int2 eevee_dof_last_tile_offset_ = make_int2(0, 0);
+  int2 eevee_dof_last_tile_size_ = make_int2(0, 0);
+  uint64_t eevee_dof_last_settings_hash_ = 0;
 };
 
 CCL_NAMESPACE_END

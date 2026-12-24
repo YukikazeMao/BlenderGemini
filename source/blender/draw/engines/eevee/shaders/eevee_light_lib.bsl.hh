@@ -152,6 +152,20 @@ float light_attenuation_volume(LightData light, const bool is_directional, Light
   return result;
 }
 
+float light_falloff_compensation(LightData light, float dist)
+{
+  if (is_sun_light(light.type) || light.falloff_strength >= 0.9999f) {
+    return 1.0f;
+  }
+  float r_sqr = square(light_shape_radius(light));
+  float d_sqr = square(dist);
+  float d_ref = max(light.falloff_ref_distance, 0.01f);
+  float d_ref_sqr = square(d_ref);
+  float denom_dist = d_sqr + r_sqr + dist * sqrt(d_sqr + r_sqr);
+  float denom_ref = max(d_ref_sqr + r_sqr + d_ref * sqrt(d_ref_sqr + r_sqr), 1e-6f);
+  return pow(max(denom_dist / denom_ref, 1e-6f), 1.0f - saturate(light.falloff_strength));
+}
+
 /* Cheaper alternative than evaluating the LTC.
  * The result needs to be multiplied by BSDF or Phase Function. */
 float light_point_light(LightData light, const bool is_directional, LightVector lv)

@@ -364,6 +364,16 @@ struct Header {
     set_flag_from_test(this->header_, value, 1u << 31u);
   }
 
+  /* If this flag is set, the material requested hardware ray-traced geometric thickness. */
+  bool use_rt_thickness() const
+  {
+    return flag_test(this->header_, 1u << 30u);
+  }
+  void use_rt_thickness_set(bool value)
+  {
+    set_flag_from_test(this->header_, value, 1u << 30u);
+  }
+
   /**
    * Set the dedicated normal bit for the specified layer.
    * Expects `layer_id` to be in [0..2].
@@ -479,6 +489,12 @@ struct Header {
     return (this->header_ & header_mask) != 0;
   }
 
+  bool has_subsurface() const
+  {
+    uint3 types = this->bin_types();
+    return any(equal(types, uint3(GBUF_SUBSURFACE)));
+  }
+
   bool has_additional_data() const
   {
     /* For now, this is true. Only the transmission closures use the thickness data. */
@@ -577,12 +593,14 @@ struct Subsurface {
 struct Reflection {
   static void pack_additional(ClosurePacking &cl_packed, ClosureUndetermined cl)
   {
-    cl_packed.data1 = float4(cl.data.x, 0.0f, 0.0f, 0.0f);
+    cl_packed.data1 = float4(cl.data.x, cl.data.y, cl.data.z, 0.0f);
   }
 
   static void unpack_additional(ClosureUndetermined &cl, float4 data1)
   {
     cl.data.x = data1.x; /* Roughness. */
+    cl.data.y = data1.y; /* Anisotropy. */
+    cl.data.z = data1.z; /* Tangent angle. */
   }
 };
 
@@ -622,6 +640,8 @@ struct ReflectionColorless {
   {
     cl.color = cl.color.zzz;
     cl.data.x = data0.x; /* Roughness. */
+    cl.data.y = 0.0f;
+    cl.data.z = 0.0f;
   }
 };
 
@@ -651,6 +671,8 @@ struct ThinRefractionColorless {
   {
     cl.color = cl.color.zzz;
     cl.data.x = data0.x; /* Roughness. */
+    cl.data.y = 0.0f;
+    cl.data.z = 0.0f;
   }
 };
 

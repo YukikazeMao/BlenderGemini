@@ -186,6 +186,37 @@ struct CameraDOFSettings {
   int aperture_blades = 0;
   eCamera_DOF_Flag flag = {};
   char _pad[2] = {};
+  struct Image *bokeh_image = nullptr;
+  float bokeh_bubble = 0.0f;
+  float bokeh_cats_eye = 0.0f;
+  float bokeh_swirl = 0.0f;
+  float bokeh_field_curvature = 0.0f;
+  float bokeh_bloom = 0.0f;
+  float bokeh_bloom_radius = 1.0f;
+  float bokeh_gamma = 1.0f;
+  float bokeh_dirt_strength = 0.0f;
+  int bokeh_dirt_shape = 0;
+  int bokeh_dirt_seed = 0;
+  float bokeh_outline_strength = 0.0f;
+  int bokeh_cats_eye_rim_mode = 0;
+  int bokeh_dispersion_mode = 0;
+  float bokeh_dispersion_strength = 0.0f;
+  float bokeh_dirt_rotation = 0.0f;
+  float bokeh_dirt_diffraction = 0.25f;
+  int bokeh_dispersion_invert_fg = 1;
+  int bokeh_preserve_energy = 1;
+  float bokeh_cats_eye_asymmetry = 0.0f;
+  float bokeh_hood_cut = 0.0f;
+  float bokeh_blade_curvature = 0.0f;
+  float bokeh_donut_radius = 0.0f;
+  float bokeh_donut_eccentricity = 0.4f;
+  float bokeh_donut_spider = 0.0f;
+  float bokeh_astigmatism = 0.0f;
+  float bokeh_coma = 0.0f;
+  int bokeh_cats_eye_invert_fg = 0;
+  int bokeh_bubble_invert_fg = 0;
+  int bokeh_anamorphic_flip_fg = 0;
+  int bokeh_preset = 0;
 };
 
 struct Camera_Runtime {
@@ -266,6 +297,18 @@ struct Camera {
 
   /* Compositional guide overlay color */
   float composition_guide_color[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+
+  /* Brown-Conrady 5-parameter real-time lens distortion (10 x 4 bytes = 40 bytes, 8-byte aligned). */
+  int brown_conrady_enable = 0;
+  int brown_conrady_preset = 0;
+  float brown_conrady_strength = 1.0f;
+  float brown_conrady_k1 = 0.0f;
+  float brown_conrady_k2 = 0.0f;
+  float brown_conrady_k3 = 0.0f;
+  float brown_conrady_p1 = 0.0f;
+  float brown_conrady_p2 = 0.0f;
+  float brown_conrady_squeeze = 1.0f;
+  int brown_conrady_autofit = 0;
 
   /** Runtime data (keep last). */
   Camera_Runtime runtime;

@@ -75,6 +75,16 @@ class DenoiseParams : public Node {
   /* Viewport start sample. */
   int start_sample = 0;
 
+  /* Only denoise once all samples have been accumulated. */
+  bool after_sampling = false;
+
+  /* Whether camera depth of field is active (aperture > 0). */
+  bool use_dof = false;
+
+  /* Camera focal distance and unit-resolution CoC scale for DOF-aware denoising. */
+  float dof_focal_distance = 0.0f;
+  float dof_coc_scale = 0.0f;
+
   /* Auxiliary passes. */
   DenoiserPassMask passes = DENOISER_PASS_ALBEDO | DENOISER_PASS_NORMAL;
 

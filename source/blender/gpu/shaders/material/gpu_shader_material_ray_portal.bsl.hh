@@ -8,16 +8,16 @@
 
 [[node]]
 void node_bsdf_ray_portal(float4 color,
-                          float3 /*position*/,
-                          float3 /*direction*/,
+                          float3 position,
+                          float3 direction,
                           float weight,
-                          KernelGlobals &kg,
+                          [[resource_table]] KernelGlobals &kg,
                           ShadingData &sd,
                           Closure &result)
 {
-  ClosureTransparency transparency_data;
-  transparency_data.transmittance = color.rgb * weight;
-  transparency_data.holdout = 0.0f;
+  ClosureEmission emission_data;
+  emission_data.emission = node_ray_portal_sample_impl(kg, sd, position, direction) *
+                           color.rgb * weight;
 
-  result = closure_eval(kg, sd, transparency_data);
+  result = closure_eval(kg, sd, emission_data);
 }

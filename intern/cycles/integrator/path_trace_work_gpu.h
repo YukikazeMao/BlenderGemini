@@ -44,6 +44,7 @@ class PathTraceWorkGPU : public PathTraceWork {
 
   bool copy_render_buffers_from_device() override;
   bool copy_render_buffers_to_device() override;
+  bool copy_depth_pass_to_host(float *dst_depth, int dst_width, int dst_height) override;
   bool zero_render_buffers() override;
 
   int adaptive_sampling_converge_filter_count_active(const float threshold, bool reset) override;
@@ -153,6 +154,9 @@ class PathTraceWorkGPU : public PathTraceWork {
   /* Temporary buffer used by the copy_to_display() whenever graphics interoperability is not
    * available. Is allocated on-demand. */
   device_vector<half4> display_rgba_half_;
+
+  /* Single-channel depth readback buffer for fast GPU post-DOF viewport updates. */
+  device_vector<float> depth_readback_buf_;
 
   unique_ptr<DeviceGraphicsInterop> device_graphics_interop_;
 

@@ -201,6 +201,11 @@ static EnumPropertyItem lightprobe_type_items[] = {
      ICON_LIGHTPROBE_VOLUME,
      "Volume",
      "Light probe that captures low frequency lighting inside a volume"},
+    {LIGHTPROBE_TYPE_DDGI,
+     "DDGI",
+     ICON_LIGHTPROBE_VOLUME,
+     "DDGI Volume",
+     "Dynamic Diffuse Global Illumination probe volume for real-time light bounce"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -1019,6 +1024,8 @@ static const char *get_lightprobe_defname(int type)
   switch (type) {
     case LIGHTPROBE_TYPE_VOLUME:
       return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "Volume");
+    case LIGHTPROBE_TYPE_DDGI:
+      return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "DDGI Volume");
     case LIGHTPROBE_TYPE_PLANE:
       return CTX_DATA_(BLT_I18NCONTEXT_ID_LIGHT, "Plane");
     case LIGHTPROBE_TYPE_SPHERE:

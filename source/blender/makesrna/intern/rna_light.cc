@@ -33,7 +33,7 @@
 #  include "BKE_texture.h"
 
 #  include "DEG_depsgraph.hh"
-
+#  include "DEG_depsgraph_build.hh"
 #  include "NOD_defaults.hh"
 
 #  include "WM_api.hh"
@@ -75,6 +75,12 @@ static void rna_Light_draw_update(Main * /*bmain*/, Scene * /*scene*/, PointerRN
 
   DEG_id_tag_update(&la->id, 0);
   WM_main_add_notifier(NC_LAMP | ND_LIGHTING_DRAW, la);
+}
+
+static void rna_Light_style_image_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  rna_Light_draw_update(bmain, scene, ptr);
+  DEG_relations_tag_update(bmain);
 }
 
 static bool rna_Light_use_nodes_get(PointerRNA * /*ptr*/)
@@ -122,6 +128,77 @@ namespace blender {
 
 /* NOTE(@dingto): Don't define icons here,
  * so they don't show up in the Light UI (properties editor). */
+
+extern const EnumPropertyItem rna_enum_light_style_mode_items[];
+const EnumPropertyItem rna_enum_light_style_mode_items[] = {
+    {LA_STYLE_NONE, "NONE", 0, "None", "Standard unstyled light emission"},
+    {LA_STYLE_IMAGE,
+     "IMAGE",
+     0,
+     "Image Texture",
+     "Project a custom 2D/equirectangular/IES image texture"},
+    {LA_STYLE_LEAVES,
+     "LEAVES",
+     0,
+     "Dappled Foliage",
+     "Procedural layered leaf shadow gobo using built-in Fractal & Voronoi noise"},
+    {LA_STYLE_CLOUDS,
+     "CLOUDS",
+     0,
+     "Drifting Clouds",
+     "Procedural drifting cloud shadows using built-in FBM noise"},
+    {LA_STYLE_CAUSTICS,
+     "CAUSTICS",
+     0,
+     "Water Caustics",
+     "Procedural underwater caustics with RGB chromatic dispersion using Voronoi interference"},
+    {LA_STYLE_IES,
+     "IES",
+     0,
+     "IES Profile",
+     "Procedural architectural IES multi-lobe spotlight beam profile"},
+    {LA_STYLE_DISCO,
+     "DISCO",
+     0,
+     "Disco Ball",
+     "Procedural faceted spherical mirror cells projecting rotating rainbow spots"},
+    {LA_STYLE_BLINDS,
+     "BLINDS",
+     0,
+     "Venetian Blinds",
+     "Procedural parallel louver slats casting noir window blind shadows"},
+    {LA_STYLE_WINDOW,
+     "WINDOW",
+     0,
+     "Window Frame",
+     "Procedural mullioned window pane gobo pattern"},
+    {LA_STYLE_STARBURST,
+     "STARBURST",
+     0,
+     "Starburst Rays",
+     "Procedural radial star rays and optical core diffraction glow"},
+    {LA_STYLE_AURORA,
+     "AURORA",
+     0,
+     "Aurora Curtains",
+     "Procedural flowing FBM polar aurora spectral ribbons"},
+    {LA_STYLE_FIRE,
+     "FIRE",
+     0,
+     "Flickering Fire",
+     "Procedural turbulent rising ember flame light modulation"},
+    {LA_STYLE_PRISM,
+     "PRISM",
+     0,
+     "Chromatic Prism",
+     "Procedural Voronoi crystal dispersion spectrum facets"},
+    {LA_STYLE_RAIN,
+     "RAIN",
+     0,
+     "Rain Streaks",
+     "Procedural slanted streaking rain and droplet glints"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
 
 const EnumPropertyItem rna_enum_light_type_items[] = {
     {LA_LOCAL, "POINT", 0, "Point", "Omnidirectional point light source"},
@@ -227,6 +304,17 @@ static void rna_def_light(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Volume Factor", "Volume light multiplier");
   RNA_def_property_update(prop, 0, "rna_Light_update");
 
+  prop = RNA_def_property(srna, "indirect_factor", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "indirect_fac");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 0.01, 2);
+  RNA_def_property_ui_text(
+      prop,
+      "间接光倍率",
+      "间接光弹射 / 烘焙探头 / Surfel GI 的间接光强度倍增系数");
+  RNA_def_property_update(prop, 0, "rna_Light_update");
+
   prop = RNA_def_property(srna, "use_custom_distance", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "mode", LA_CUSTOM_ATTENUATION);
   RNA_def_property_ui_text(prop,
@@ -241,6 +329,104 @@ static void rna_def_light(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop, "Cutoff Distance", "Distance at which the light influence will be set to 0");
   RNA_def_property_update(prop, 0, "rna_Light_update");
+
+  prop = RNA_def_property(srna, "use_custom_falloff", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "mode", LA_USE_CUSTOM_FALLOFF);
+  RNA_def_property_ui_text(
+      prop,
+      "自定义衰减",
+      "使用自定义衰减强度覆盖物理平方反比距离衰减");
+  RNA_def_property_update(prop, 0, "rna_Light_update");
+
+  prop = RNA_def_property(srna, "falloff_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "falloff_strength");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(
+      prop,
+      "衰减强度",
+      "距离衰减强度（1.0 = 物理平方反比衰减，0.0 = 恒定亮度不随距离衰减）");
+  RNA_def_property_update(prop, 0, "rna_Light_update");
+
+  prop = RNA_def_property(srna, "falloff_reference_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "falloff_ref_distance");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.01f, 10000.0f);
+  RNA_def_property_ui_range(prop, 0.1f, 50.0f, 1.0, 2);
+  RNA_def_property_ui_text(
+      prop,
+      "Reference Distance",
+      "Distance at which the light matches its physical intensity when falloff is reduced");
+  RNA_def_property_update(prop, 0, "rna_Light_update");
+
+  prop = RNA_def_property(srna, "style_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "style_mode");
+  RNA_def_property_enum_items(prop, rna_enum_light_style_mode_items);
+  RNA_def_property_ui_text(
+      prop, "Light Projection Style", "Stylized cookie texture or procedural preset for EEVEE");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "style_image");
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_ui_text(prop, "Cookie Image", "Image projected by the light");
+  RNA_def_property_update(prop, 0, "rna_Light_style_image_update");
+
+  prop = RNA_def_property(srna, "style_scale", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "style_scale");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.01f, 100.0f);
+  RNA_def_property_ui_range(prop, 0.1f, 20.0f, 1.0, 2);
+  RNA_def_property_ui_text(prop, "Scale", "Pattern frequency / projection zoom");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_intensity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "style_intensity");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.0f, 2.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1.0, 2);
+  RNA_def_property_ui_text(prop, "Blend", "Mix strength of the stylized pattern");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_softness", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "style_softness");
+  RNA_def_property_float_default(prop, 0.35f);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Softness", "Edge softness / beam transition");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_coverage", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "style_coverage");
+  RNA_def_property_float_default(prop, 0.5f);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Coverage", "Pattern density / threshold / IES lobe count");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_phase", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "style_phase");
+  RNA_def_property_float_default(prop, 0.0f);
+  RNA_def_property_ui_range(prop, -100.0f, 100.0f, 1.0, 2);
+  RNA_def_property_ui_text(prop, "Phase", "Animation phase / rotation offset for wind, clouds, water or disco");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_dispersion", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "style_dispersion");
+  RNA_def_property_float_default(prop, 0.25f);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Chromaticity", "RGB dispersion / rainbow coloration strength");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "style_flag", LA_STYLE_INVERT);
+  RNA_def_property_ui_text(prop, "Invert", "Invert pattern luminance");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "style_world_space", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "style_flag", LA_STYLE_WORLD_SPACE);
+  RNA_def_property_ui_text(
+      prop, "World Space", "Project pattern in world coordinates instead of light local coordinates");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
 
   prop = RNA_def_property(srna, "use_shadow", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "mode", LA_SHADOW);

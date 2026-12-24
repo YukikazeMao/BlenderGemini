@@ -27,6 +27,7 @@ struct PipelineConstants {
   [[compilation_constant]] bool use_clearcoat;
   [[compilation_constant]] bool use_sss;
   [[compilation_constant]] bool use_aov_output;
+  [[compilation_constant]] bool use_outline_output;
   [[compilation_constant]] bool use_raycast;
   [[compilation_constant]] bool use_additional_data;
   [[compilation_constant]] bool is_volume_pipe;

@@ -94,6 +94,9 @@ class PathTrace {
    * Use this to configure the denoiser before rendering any samples. */
   void set_denoiser_params(const DenoiseParams &params);
 
+  /* Enable/disable native EEVEE DepthOfField viewport takeover. */
+  void set_eevee_dof_enabled(bool enabled);
+
   /* Set parameters used for adaptive sampling.
    * Use this to configure the adaptive sampler before rendering any samples. */
   void set_adaptive_sampling(const AdaptiveSampling &adaptive_sampling);
@@ -160,6 +163,9 @@ class PathTrace {
   /* Check whether denoiser was run and denoised passes are available. */
   bool has_denoised_result() const;
 
+  /* Check whether denoised passes were upscaled relative to path traced render resolution. */
+  bool has_denoised_upscaling() const;
+
   /* Get size and offset (relative to the buffer's full x/y) of the currently rendering tile.
    * In the case of tiled rendering this will return full-frame after all tiles has been rendered.
    *
@@ -216,6 +222,7 @@ class PathTrace {
   void adaptive_sample(RenderWork &render_work);
   void denoise(const RenderWork &render_work);
   void denoise_volume_guiding_buffers(const RenderWork &render_work, const bool has_volume);
+  void update_eevee_dof_depth(const RenderWork &render_work);
   void cryptomatte_postprocess(const RenderWork &render_work);
   void update_display(const RenderWork &render_work);
   void rebalance(const RenderWork &render_work);
@@ -295,6 +302,9 @@ class PathTrace {
   /* Denoiser device descriptor which holds the denoised big tile for multi-device workloads. */
   unique_ptr<PathTraceWork> big_tile_denoise_work_;
 
+  /* Whether Cycles physical DOF is ignored in favor of EEVEE's DepthOfField pipeline. */
+  bool eevee_dof_enabled_ = false;
+
 #if defined(WITH_PATH_GUIDING)
   /* Guiding related attributes */
   GuidingParams guiding_params_;
@@ -332,6 +342,11 @@ class PathTrace {
 
     /* Denoiser was run and there are denoised versions of the passes in the render buffers. */
     bool has_denoised_result = false;
+
+    /* Tracking for single-channel linear depth upload to EEVEE DOF display driver. */
+    bool eevee_dof_depth_uploaded = false;
+    int eevee_dof_depth_width = 0;
+    int eevee_dof_depth_height = 0;
 
     /* Current tile has been written (to either disk or callback.
      * Indicates that no more work will be done on this tile. */

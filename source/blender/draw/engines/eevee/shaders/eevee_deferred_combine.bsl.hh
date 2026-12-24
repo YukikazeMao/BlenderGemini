@@ -7,9 +7,11 @@
 #include "draw_view.bsl.hh"
 #include "eevee_closure.bsl.hh"
 #include "eevee_colorspace_lib.bsl.hh"
+#include "eevee_ddgi_lib.bsl.hh"
 #include "eevee_gbuffer_read.bsl.hh"
 #include "eevee_hiz.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
+#include "eevee_vbao.bsl.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 #include "gpu_shader_shared_exponent.bsl.hh"
 
@@ -30,12 +32,15 @@ struct Combine {
   [[specialization_constant(false)]] bool use_albedo_roughness_weighting;
   [[specialization_constant(false)]] bool use_radiance_feedback;
   [[specialization_constant(true)]] bool use_split_radiance;
+  [[specialization_constant(false)]] bool use_fast_gi;
+  [[specialization_constant(false)]] bool use_raytracing;
 
   /* Inputs. */
   [[sampler(2)]] usampler2DArray direct_radiance_txs;
   [[sampler(4)]] sampler2D indirect_radiance_1_tx;
   [[sampler(5)]] sampler2D indirect_radiance_2_tx;
   [[sampler(6)]] sampler2D indirect_radiance_3_tx;
+  [[sampler(FAST_GI_VISIBILITY_TEX_SLOT)]] sampler2D fast_gi_visibility_tx;
 
   [[image(5, read_write, SFLOAT_16_16_16_16)]] image2D radiance_feedback_img;
 
@@ -89,6 +94,8 @@ void combine_frag([[resource_table]] Combine &srt,
                   [[resource_table]] const Uniform &uni,
                   [[resource_table]] const HiZ &hiz,
                   [[resource_table]] const ::gbuffer::Reader &reader,
+                  [[resource_table]] const eevee::vbao::VBAOResources &vbao,
+                  [[resource_table]] const eevee::ddgi::DDGIResources &ddgi,
                   [[frag_coord]] const float4 frag_co,
                   [[in]] const CombineVertOut &v_out,
                   [[out]] CombineFragOut &frag_out)
@@ -112,7 +119,25 @@ void combine_frag([[resource_table]] Combine &srt,
   float3 specular_indirect = float3(0.0f);
   float3 out_direct = diffuse_direct + specular_direct;
   float3 out_indirect = float3(0.0f);
+  float3 ddgi_diffuse = float3(0.0f);
+  float3 ddgi_glossy = float3(0.0f);
   float3 average_normal = float3(0.0f);
+
+  const bool vbao_enabled = vbao.is_enabled();
+  const bool ddgi_enabled = ddgi.is_enabled();
+  const float ddgi_scale = ddgi.ddgi_data.intensity_and_bounce.x;
+  const float vbao_factor = vbao_enabled ? vbao.sample_resolved(texel) : 1.0f;
+  const float fast_gi_unoccluded = srt.use_fast_gi ?
+                                       texelFetch(srt.fast_gi_visibility_tx, texel, 0).r :
+                                       1.0f;
+  float3 P_world = float3(0.0f);
+  float3 V_world = float3(0.0f, 0.0f, 1.0f);
+  if (ddgi_enabled && ddgi_scale > 0.0f) {
+    const ViewMatrices view = views.get(0);
+    float depth = texelFetch(hiz.hiz_tx, texel, 0).r;
+    P_world = view.point_screen_to_world(float3(v_out.screen_uv, depth));
+    V_world = view.world_incident_vector(P_world);
+  }
   /* Denoising render pass data. */
   float average_roughness = 0.0f;
   float3 diffuse_albedo = diffuse_color;
@@ -157,7 +182,21 @@ void combine_frag([[resource_table]] Combine &srt,
         switch (cl.type) {
           case CLOSURE_BSDF_TRANSLUCENT_ID:
           case CLOSURE_BSSRDF_BURLEY_ID:
-          case CLOSURE_BSDF_DIFFUSE_ID:
+          case CLOSURE_BSDF_DIFFUSE_ID: {
+            /* When Fast GI is off and VBAO is on, modulate world/probe indirect by VBAO
+             * (never direct light). When Fast GI is on, VBAO was already applied once in
+             * fast_gi::resolve to prevent AO^2 double darkening. */
+            if (!srt.use_fast_gi && vbao_enabled) {
+              closure_indirect_light *= vbao_factor;
+            }
+            if (ddgi_enabled && ddgi_scale > 0.0f) {
+              float3 probe_radiance =
+                  ddgi.sample_radiance(P_world, cl.N, V_world, cl.N, true, false).diffuse;
+              float ddgi_vbao_mod = mix(1.0f, vbao_factor, vbao.ddgi_weight());
+              float ddgi_blend = srt.use_fast_gi ? fast_gi_unoccluded : 1.0f;
+              ddgi_diffuse += (probe_radiance * ddgi_scale * ddgi_vbao_mod * ddgi_blend) *
+                              cl.color;
+            }
             diffuse_color += cl.color;
             diffuse_direct += closure_direct_light * cl.color;
             diffuse_indirect += closure_indirect_light * cl.color;
@@ -167,7 +206,30 @@ void combine_frag([[resource_table]] Combine &srt,
               diffuse_albedo += cl.color;
             }
             break;
+          }
           case CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID:
+            if (ddgi_enabled && ddgi_scale > 0.0f) {
+              ClosureReflection reflection = to_closure_reflection(cl);
+              /* The probe atlas supports broad glossy lobes. Leave sharper paths to
+               * screen tracing and reflection probes. */
+              float blend = smoothstep(0.2f, 0.5f, reflection.roughness);
+              if (srt.use_raytracing) {
+                float fast_gi_mix = srt.use_fast_gi ?
+                                        saturate(closure_apparent_roughness_get(cl) *
+                                                     uni.raytrace_buf.roughness_mask_scale -
+                                                 uni.raytrace_buf.roughness_mask_bias) :
+                                        0.0f;
+                blend *= fast_gi_mix * fast_gi_unoccluded;
+              }
+              if (blend > 0.0f) {
+                LightProbeRay ray = bxdf_ggx_lightprobe_reflection(reflection, V_world);
+                float3 probe_radiance = ddgi.sample_radiance(
+                    P_world, cl.N, V_world, ray.dominant_direction, false, true).glossy;
+                /* The evaluated closure color already contains the material's GGX reflectance. */
+                ddgi_glossy += (probe_radiance * ddgi_scale * blend) * cl.color;
+              }
+            }
+            [[fallthrough]];
           case CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID:
           case CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID:
             specular_color += cl.color;
@@ -199,13 +261,18 @@ void combine_frag([[resource_table]] Combine &srt,
   }
 
   if (srt.use_radiance_feedback) {
-    /* Output unmodified radiance for indirect lighting. */
+    /* Output unmodified radiance WITHOUT DDGI to prevent Fast GI + DDGI feedback loop. */
     float3 out_radiance = imageLoad(srt.radiance_feedback_img, texel).rgb;
     out_radiance += out_direct + out_indirect;
     /* Prevent NaNs from propagating. */
     out_radiance = any(isnan(out_radiance)) ? float3(0.0f) : out_radiance;
     imageStore(srt.radiance_feedback_img, texel, float4(out_radiance, 0.0f));
   }
+
+  /* Add DDGI indirect contribution after radiance_feedback_img has been written. */
+  out_indirect += ddgi_diffuse + ddgi_glossy;
+  diffuse_indirect += ddgi_diffuse;
+  specular_indirect += ddgi_glossy;
 
   /* Light clamping. */
   float clamp_direct = uni.uniform_buf.clamp.surface_direct;

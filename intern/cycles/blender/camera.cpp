@@ -693,15 +693,32 @@ static void blender_camera_sync(Camera *cam,
   cam->set_pole_merge_angle_from(bcam->pole_merge_angle_from);
   cam->set_pole_merge_angle_to(bcam->pole_merge_angle_to);
 
-  /* anamorphic lens bokeh */
-  cam->set_aperture_ratio(bcam->aperture_ratio);
-
   /* perspective */
   cam->set_fov(2.0f * atanf((0.5f * sensor_size) / bcam->lens / aspectratio));
-  cam->set_focaldistance(bcam->focaldistance);
-  cam->set_aperturesize(bcam->aperturesize);
-  cam->set_blades(bcam->apertureblades);
-  cam->set_bladesrotation(bcam->aperturerotation);
+  const bool use_ignore_dof = (cscene != nullptr) ? RNA_boolean_get(cscene, "use_ignore_dof") :
+                                                    false;
+  const bool eevee_dof_takeover = use_ignore_dof &&
+                                  (bcam->type == CAMERA_PERSPECTIVE ||
+                                   bcam->type == CAMERA_ORTHOGRAPHIC);
+  if (eevee_dof_takeover) {
+    /* Strictly zero out Cycles physical thin-lens DOF so Cycles renders a pure pinhole image
+     * and hands off DOF completely to EEVEE's DepthOfField pipeline. Keep all camera DOF sockets
+     * constant so tweaking camera DOF/bokeh sliders never resets Cycles sampling. */
+    cam->set_aperturesize(0.0f);
+    cam->set_focaldistance(10.0f);
+    cam->set_blades(0);
+    cam->set_bladesrotation(0.0f);
+    cam->set_aperture_ratio(1.0f);
+    cam->set_use_ignore_dof(true);
+  }
+  else {
+    cam->set_focaldistance(bcam->focaldistance);
+    cam->set_aperturesize(bcam->aperturesize);
+    cam->set_blades(bcam->apertureblades);
+    cam->set_bladesrotation(bcam->aperturerotation);
+    cam->set_aperture_ratio(bcam->aperture_ratio);
+    cam->set_use_ignore_dof(false);
+  }
 
   /* transform */
   cam->set_matrix(blender_camera_matrix(bcam->matrix, bcam->type, bcam->panorama_type));

@@ -29,7 +29,14 @@ enum eLightProbeType : char {
   LIGHTPROBE_TYPE_SPHERE = 0,
   LIGHTPROBE_TYPE_PLANE = 1,
   LIGHTPROBE_TYPE_VOLUME = 2,
+  LIGHTPROBE_TYPE_DDGI = 3,
 };
+
+enum eLightProbe_DDGIFlag : int {
+  LIGHTPROBE_DDGI_USE_RELOCATION = (1 << 0),
+  LIGHTPROBE_DDGI_USE_CLASSIFICATION = (1 << 1),
+};
+ENUM_OPERATORS(eLightProbe_DDGIFlag)
 
 /* Probe->flag */
 enum eLightProbe_Flag : char {
@@ -182,6 +189,13 @@ struct LightProbe {
   /** LIGHTPROBE_FLAG_SHOW_DATA display size. */
   float data_display_size = 0.1f;
   char _pad1[4] = {};
+
+  /** DDGI volume probe settings (Blender Z-up: X, Y horizontal, Z vertical). */
+  int ddgi_resolution[3] = {12, 12, 8};
+  float ddgi_intensity_scale = 1.0f;
+  eLightProbe_DDGIFlag ddgi_flag = LIGHTPROBE_DDGI_USE_RELOCATION |
+                                   LIGHTPROBE_DDGI_USE_CLASSIFICATION;
+  int _pad2 = 0;
 };
 
 /* ------- Eevee LightProbes ------- */

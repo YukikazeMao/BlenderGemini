@@ -449,6 +449,41 @@ class SCENE_PT_eevee_light_probes(SceneButtonsPanel, Panel):
         row.operator("object.lightprobe_cache_free", text="", icon='TRASH').subset = 'ALL'
 
 
+class SCENE_PT_lightprobe_rt(SceneButtonsPanel, Panel):
+    bl_label = "Light Probe RT [开发中待测试]"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE', 'CYCLES'}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            hasattr(context.scene, "cycles_probe_rt")
+            and getattr(context.preferences.system, "use_gemini_probe_rt", True)
+            and (context.engine in cls.COMPAT_ENGINES)
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        rt = context.scene.cycles_probe_rt
+        col = layout.column()
+        col.label(text="[开发中待测试] 只针对静态场景，烘焙速度较慢", icon='INFO')
+        row = col.row(align=True)
+        row.operator("cycles.lightprobe_cache_bake", text="烘焙全部 Light Probe RT", icon='RENDER_STILL').subset = 'ALL'
+        row.operator("object.lightprobe_cache_free", text="", icon='TRASH').subset = 'ALL'
+
+        col.separator()
+        col.prop(rt, "samples")
+        col.prop(rt, "pano_resolution")
+        col.prop(rt, "max_bounces")
+        col.prop(rt, "indirect_clamp")
+        col.prop(rt, "inside_threshold")
+        col.prop(rt, "smooth_passes")
+        col.prop(rt, "l1_deringing")
+
+
 class SCENE_PT_animation(SceneButtonsPanel, PropertiesAnimationMixin, PropertyPanel, Panel):
     _animated_id_context_property = "scene"
 
@@ -485,6 +520,7 @@ classes = (
     SCENE_PT_rigid_body_cache,
     SCENE_PT_rigid_body_field_weights,
     SCENE_PT_eevee_light_probes,
+    SCENE_PT_lightprobe_rt,
     SCENE_PT_animation,
     SCENE_PT_custom_props,
 )

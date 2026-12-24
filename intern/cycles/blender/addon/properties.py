@@ -284,8 +284,8 @@ def enum_dlss_denoiser(self, context):
     import _cycles
     if _cycles.with_dlss and (not context or bool(
             context.preferences.addons[__package__].preferences.get_devices_for_type('CUDA'))):
-        return [('DLSS', "DLSS",
-                 n_("Use NVIDIA DLSS Ray Reconstruction"), 8)]
+        return [('DLSS', "DLSS [实验性]",
+                 n_("Use NVIDIA DLSS Ray Reconstruction (实验性：体积雾不受支持，档位暂不可用)"), 8)]
     return []
 
 
@@ -321,6 +321,7 @@ def enum_denoiser(self, context):
     items = []
     items += enum_optix_denoiser(self, context)
     items += enum_openimagedenoise_denoiser(self, context)
+    items += enum_dlss_denoiser(self, context)
     return items
 
 
@@ -482,6 +483,23 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         description="Perform denoising on GPU devices configured in the system tab in the user preferences. This is significantly faster than on CPU, but requires additional GPU memory. When large scenes need more GPU memory, this option can be disabled",
         default=False,
     )
+    denoising_upscale_quality: EnumProperty(
+        name="DLSS 超分质量",
+        description="使用 DLSS 时的整体超分辨率倍率与降噪质量",
+        items=enum_denoising_upscale_quality,
+        default='QUALITY',
+    )
+    denoising_after_sampling: BoolProperty(
+        name="采样完成后降噪",
+        description="仅在全部采样累积完成后执行一次 DLSS 降噪与超分，保留更多高光与景深散景细节并提升渲染效率",
+        default=True,
+    )
+    denoising_start_sample: IntProperty(
+        name="起始采样",
+        description="开始执行 DLSS 降噪的起始采样数（设为 0 从第 1 个采样开始；设更大值会先累积采样再降噪）",
+        min=0, max=(1 << 24),
+        default=0,
+    )
 
     use_preview_denoising: BoolProperty(
         name="Use Viewport Denoising",
@@ -524,10 +542,21 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
         default=True,
     )
     preview_denoising_upscale_quality: EnumProperty(
-        name="Viewport Denoising Upscale Quality",
-        description="Overall upscale factor and denoising quality when using DLSS",
+        name="视口 DLSS 超分质量",
+        description="视口使用 DLSS 时的整体超分辨率倍率与降噪质量",
         items=enum_denoising_upscale_quality,
         default='BALANCED',
+    )
+    preview_denoising_after_sampling: BoolProperty(
+        name="采样完成后降噪",
+        description="仅在视口全部采样累积完成后执行一次 DLSS 降噪与超分",
+        default=False,
+    )
+
+    use_ignore_dof: BoolProperty(
+        name="不参考景深",
+        description="忽略 Cycles 物理光追景深采样，直接改由原版 EEVEE 后处理景深管线（含风格化散景）接管",
+        default=False,
     )
 
     samples: IntProperty(
@@ -2187,6 +2216,75 @@ class CyclesView3DShadingSettings(bpy.types.PropertyGroup):
     )
 
 
+class CyclesProbeRTSettings(bpy.types.PropertyGroup):
+    samples: IntProperty(
+        name="采样数",
+        description="每个球面探头像素的 Cycles 路径追踪采样数",
+        default=8,
+        min=1,
+        max=256,
+    )
+    pano_resolution: EnumProperty(
+        name="球面分辨率",
+        description="每个探头采样的等距柱状投影捕捉分辨率",
+        items=(
+            ('16', "16 x 8 (快速)", "适合高密度体积网格的快速球面捕捉"),
+            ('32', "32 x 16 (均衡)", "兼顾速度与角分辨率的捕捉设置"),
+            ('64', "64 x 32 (高清)", "适合小型高亮光源的高角分辨率捕捉"),
+        ),
+        default='16',
+    )
+    max_bounces: IntProperty(
+        name="最大反弹次数",
+        description="Light Probe RT 烘焙期间的最大光线反弹深度",
+        default=3,
+        min=1,
+        max=12,
+    )
+    indirect_clamp: FloatProperty(
+        name="间接光钳制",
+        description="单次探头采样的最大辐射度上限，用于抑制萤火虫噪点（0 表示禁用）",
+        default=10.0,
+        min=0.0,
+        max=100.0,
+    )
+    inside_threshold: FloatProperty(
+        name="几何体内部判定阈值",
+        description="判定探头被埋在几何体内部所需的近距离命中射线比例",
+        default=0.55,
+        min=0.1,
+        max=0.99,
+        subtype='FACTOR',
+    )
+    smooth_passes: IntProperty(
+        name="空间平滑次数",
+        description="用于消除体素阶梯感与噪点的 3D 邻域 SH 平滑迭代次数",
+        default=1,
+        min=0,
+        max=8,
+    )
+    l1_deringing: FloatProperty(
+        name="SH 消振铃",
+        description="L1 球谐函数钳制比例，用于防止暗部振铃伪影",
+        default=0.85,
+        min=0.1,
+        max=1.5,
+        subtype='FACTOR',
+    )
+
+    @classmethod
+    def register(cls):
+        bpy.types.Scene.cycles_probe_rt = PointerProperty(
+            name="Light Probe RT 设置",
+            description="Cycles 离线 Light Probe RT 烘焙设置",
+            type=cls,
+        )
+
+    @classmethod
+    def unregister(cls):
+        del bpy.types.Scene.cycles_probe_rt
+
+
 def register():
     bpy.utils.register_class(CyclesRenderSettings)
     bpy.utils.register_class(CyclesCustomCameraSettings)
@@ -2201,6 +2299,7 @@ def register():
     bpy.utils.register_class(CyclesPreferences)
     bpy.utils.register_class(CyclesRenderLayerSettings)
     bpy.utils.register_class(CyclesView3DShadingSettings)
+    bpy.utils.register_class(CyclesProbeRTSettings)
 
     bpy.types.View3DShading.cycles = bpy.props.PointerProperty(
         name="Cycles Settings",
@@ -2209,6 +2308,7 @@ def register():
 
 
 def unregister():
+    bpy.utils.unregister_class(CyclesProbeRTSettings)
     bpy.utils.unregister_class(CyclesRenderSettings)
     bpy.utils.unregister_class(CyclesCustomCameraSettings)
     bpy.utils.unregister_class(CyclesMaterialSettings)

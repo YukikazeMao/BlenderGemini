@@ -22,6 +22,7 @@ namespace blender {
 
 struct AnimData;
 struct bNodeTree;
+struct Image;
 
 /** #Light::flag */
 enum eLight_Flag : short {
@@ -76,8 +77,34 @@ enum eLight_Mode : int {
   LA_SHADOW_JITTER = 1 << 23,
   LA_USE_TEMPERATURE = 1 << 24,
   LA_UNNORMALIZED = 1 << 25,
+  LA_USE_CUSTOM_FALLOFF = 1 << 26,
 };
 ENUM_OPERATORS(eLight_Mode)
+
+/** #Light::style_mode */
+enum eLightStyleMode : short {
+  LA_STYLE_NONE = 0,
+  LA_STYLE_IMAGE = 1,
+  LA_STYLE_LEAVES = 2,
+  LA_STYLE_CLOUDS = 3,
+  LA_STYLE_CAUSTICS = 4,
+  LA_STYLE_IES = 5,
+  LA_STYLE_DISCO = 6,
+  LA_STYLE_BLINDS = 7,
+  LA_STYLE_WINDOW = 8,
+  LA_STYLE_STARBURST = 9,
+  LA_STYLE_AURORA = 10,
+  LA_STYLE_FIRE = 11,
+  LA_STYLE_PRISM = 12,
+  LA_STYLE_RAIN = 13,
+};
+
+/** #Light::style_flag */
+enum eLightStyleFlag : short {
+  LA_STYLE_INVERT = 1 << 0,
+  LA_STYLE_WORLD_SPACE = 1 << 1,
+};
+ENUM_OPERATORS(eLightStyleFlag)
 
 /** #Light::falloff_type */
 enum eLightFalloffType : short {
@@ -171,6 +198,20 @@ struct Light {
   /* Deprecated. */
   DNA_DEPRECATED float energy_deprecated = 10.0f;
   float _pad2 = 0.0f;
+
+  /* EEVEE distance falloff and stylized light projection. */
+  struct Image *style_image = nullptr;
+  float falloff_strength = 1.0f;
+  float falloff_ref_distance = 1.0f;
+  float style_scale = 1.0f;
+  float style_intensity = 1.0f;
+  float style_softness = 0.35f;
+  float style_coverage = 0.5f;
+  float style_phase = 0.0f;
+  float style_dispersion = 0.25f;
+  short style_mode = LA_STYLE_NONE;
+  short style_flag = 0;
+  float indirect_fac = 1.0f;
 };
 
 }  // namespace blender

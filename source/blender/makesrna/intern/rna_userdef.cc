@@ -6595,6 +6595,33 @@ static void rna_def_userdef_system(BlenderRNA *brna)
                            "compilation time. A value of 0 will use automatic configuration. "
                            "(OpenGL only)");
 
+  prop = RNA_def_property(srna, "use_gemini_probe_rt", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "gemini_compat_flags", USER_GEMINI_DISABLE_PROBE_RT);
+  RNA_def_property_ui_text(
+      prop,
+      "Light Probe RT (Cycles 离线烘焙)",
+      "启用 Cycles 离线 Light Probe RT 烘焙面板与操作");
+  RNA_def_property_update(prop, NC_WINDOW, "rna_userdef_update");
+
+  prop = RNA_def_property(srna, "use_gemini_light_projection", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "gemini_compat_flags", USER_GEMINI_DISABLE_LIGHT_PROJ);
+  RNA_def_property_ui_text(
+      prop,
+      "灯光投影与自定义衰减",
+      "在 EEVEE 中启用灯光投影节点 (Light Projection) 与自定义衰减控制");
+  RNA_def_property_update(prop, NC_LAMP | ND_LIGHTING_DRAW, "rna_userdef_update");
+
+  prop = RNA_def_property(srna, "use_gemini_bokeh_fx", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "gemini_compat_flags", USER_GEMINI_DISABLE_BOKEH_FX);
+  RNA_def_property_ui_text(
+      prop,
+      "风格化散景与镜头划痕 (Bokeh)",
+      "在 EEVEE 中启用相机风格化散景（镜头污渍、划痕、色散、猫眼效应等）");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_userdef_update");
+
   static const EnumPropertyItem shader_compilation_method_items[] = {
       {USER_SHADER_COMPILE_THREAD, "THREAD", 0, "Thread", "Use threads for compiling shaders"},
       {USER_SHADER_COMPILE_SUBPROCESS,

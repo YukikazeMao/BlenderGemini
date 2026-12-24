@@ -90,6 +90,11 @@ class ShadingView {
 
   void render();
 
+  View &main_view_get()
+  {
+    return main_view_;
+  }
+
  private:
   void render_transparent_pass(RenderBuffers &rbufs);
 
@@ -151,6 +156,11 @@ class MainView {
     for (auto i : IndexRange(6)) {
       shading_views_[i].render();
     }
+  }
+
+  View &active_view()
+  {
+    return shading_views_[PANORAMIC_FACE_NEG_Z].main_view_get();
   }
 
 #undef shading_views_

@@ -61,7 +61,34 @@ struct Specular {
   float roughness;
   float ior;
   float weight;
+  float anisotropy;
+  float tangent_angle;
 };
+
+void openpbr_ortho_basis(const float3 N, float3 &out_T, float3 &out_B)
+{
+  const float3 up = (abs(N.z) < 0.9999f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+  out_T = safe_normalize(cross(up, N));
+  out_B = cross(N, out_T);
+}
+
+float openpbr_encode_tangent_angle(const float3 N, const float3 T_in, const float rotation)
+{
+  float3 T_ref, B_ref;
+  openpbr_ortho_basis(N, T_ref, B_ref);
+
+  float3 T = T_in - N * dot(N, T_in);
+  const float len_sq = dot(T, T);
+  T = (!isnan(len_sq) && len_sq > 1e-8f) ? (T * inversesqrt(len_sq)) : T_ref;
+
+  const float angle = fract(rotation) * (2.0f * M_PI);
+  const float3 B = cross(N, T);
+  const float3 T_rot = cos(angle) * T + sin(angle) * B;
+
+  const float cos_phi = dot(T_rot, T_ref);
+  const float sin_phi = dot(T_rot, B_ref);
+  return fract(atan(sin_phi, cos_phi) * (0.5f * M_1_PI));
+}
 
 struct Transmission {
   packed_float3 tint;
@@ -130,6 +157,8 @@ float3 openpbr_eval_coat(
   ClosureReflection coat_data;
   coat_data.N = coat.N;
   coat_data.roughness = coat.roughness;
+  coat_data.anisotropy = 0.0f;
+  coat_data.tangent_angle = 0.0f;
   coat_data.color = weight * coat.weight * reflectance;
   closure_eval(kg, sd, coat_data);
 

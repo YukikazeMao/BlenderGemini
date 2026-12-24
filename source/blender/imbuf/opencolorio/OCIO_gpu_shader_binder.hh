@@ -26,6 +26,7 @@ namespace blender {
 struct CurveMapping;
 namespace gpu {
 class Shader;
+class Texture;
 }  // namespace gpu
 
 namespace ocio {
@@ -66,6 +67,11 @@ struct GPUDisplayParameters {
   /* Rather than outputting native display colors, output in a color space
    * suitable for plotting SDR or HDR scopes. */
   bool use_scope_space = false;
+  /* Custom external 3D LUT filter. */
+  gpu::Texture *custom_lut_texture = nullptr;
+  int custom_lut_size = 0;
+  float custom_lut_intensity = 0.0f;
+  int custom_lut_input_mode = 0;
 };
 
 class GPUShaderBinder {

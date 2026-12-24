@@ -8,6 +8,7 @@
 #include "eevee_utility_tx.bsl.hh"
 #include "gpu_shader_compat.hh"
 #include "gpu_shader_math_matrix_construct.bsl.hh"
+#include "gpu_shader_math_vector_safe.bsl.hh"
 
 namespace eevee {
 
@@ -112,6 +113,49 @@ struct LTCData {
   }
 
   /**
+   * Sample matrix data from the isotropic LTC LUT and apply anisotropic cosine-space warp.
+   */
+  static LTCData sample_ltc_lut_aniso(const UtilityTexture &util_tx,
+                                      float3 N,
+                                      float3 V,
+                                      float cos_theta,
+                                      float roughness,
+                                      float anisotropy,
+                                      float tangent_angle)
+  {
+    LTCData ltc_data = sample_ltc_lut(util_tx, N, V, cos_theta, roughness);
+    if (anisotropy <= 1e-4f) {
+      return ltc_data;
+    }
+
+    /* Reconstruct the canonical tangent basis from N matching openpbr_encode_tangent_angle. */
+    const float3 up = (abs(N.z) < 0.9999f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+    const float3 T_ref = safe_normalize(cross(up, N));
+    const float3 B_ref = cross(N, T_ref);
+
+    const float phi = tangent_angle * (2.0f * M_PI);
+    const float3 T_surf = cos(phi) * T_ref + sin(phi) * B_ref;
+
+    /* Project surface tangent onto the view-aligned tangent frame T_view[0..1]. */
+    const float3x3 T_view = from_incident_vector(N, V);
+    const float2 dir = safe_normalize(float2(dot(T_surf, T_view[0]), dot(T_surf, T_view[1])));
+    const float c = dir.x;
+    const float s = dir.y;
+
+    /* Anisotropic stretch in cosine transverse plane: elongate along T_surf, narrow along B_surf. */
+    const float scale_T = clamp(1.0f - saturate(anisotropy) * 0.8f, 0.2f, 1.0f);
+    const float scale_B = 1.0f / scale_T;
+
+    const float3x3 S_cos = float3x3(
+        float3(c * c * scale_T + s * s * scale_B, c * s * (scale_T - scale_B), 0.0f),
+        float3(c * s * (scale_T - scale_B), s * s * scale_T + c * c * scale_B, 0.0f),
+        float3(0.0f, 0.0f, 1.0f));
+
+    ltc_data.Minv = S_cos * ltc_data.Minv;
+    return ltc_data;
+  }
+
+  /**
    * Return matrix data producing a cosine distribution.
    */
   static LTCData identity(float3 N, float3 V)
@@ -138,6 +182,20 @@ struct LTCData {
                            float roughness)
   {
     LTCData ltc_data = LTCData::sample_ltc_lut(util_tx, N, V, cos_theta, roughness);
+    ltc_data.pack_to(cl);
+  }
+
+  static void pack_ltc_lut_aniso(ClosureLight &cl,
+                                 const UtilityTexture &util_tx,
+                                 float3 N,
+                                 float3 V,
+                                 float cos_theta,
+                                 float roughness,
+                                 float anisotropy,
+                                 float tangent_angle)
+  {
+    LTCData ltc_data = LTCData::sample_ltc_lut_aniso(
+        util_tx, N, V, cos_theta, roughness, anisotropy, tangent_angle);
     ltc_data.pack_to(cl);
   }
 

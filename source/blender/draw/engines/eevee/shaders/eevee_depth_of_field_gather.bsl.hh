@@ -67,6 +67,9 @@ void comp_main([[resource_table]] Resources &srt,
 
   bool do_fast_gather = dof_do_fast_gather(
       base_radius, min_radius, accum.consts.is_foreground, false);
+  if (dof_has_stylized_bokeh(accum.dof_buf)) {
+    do_fast_gather = false;
+  }
 
   /* Gather at half resolution. Divide CoC by 2. */
   base_radius *= 0.5f;
@@ -160,6 +163,9 @@ void comp_main([[resource_table]] Gather &gather,
 
   bool do_fast_gather = dof_do_fast_gather(
       base_radius, min_radius, accum.consts.is_foreground, false);
+  if (dof_has_stylized_bokeh(accum.dof_buf)) {
+    do_fast_gather = false;
+  }
 
   /* Gather at half resolution. Divide CoC by 2. */
   base_radius *= 0.5f;

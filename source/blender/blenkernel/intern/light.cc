@@ -117,6 +117,8 @@ static void light_foreach_id(ID *id, LibraryForeachIDData *data)
 {
   Light *lamp = reinterpret_cast<Light *>(id);
 
+  BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, lamp->style_image, IDWALK_CB_USER);
+
   if (lamp->nodetree) {
     /* nodetree **are owned by IDs**, treat them as mere sub-data and not real ID! */
     BKE_LIB_FOREACHID_PROCESS_FUNCTION_CALL(
@@ -170,7 +172,7 @@ static void light_blend_read_data(BlendDataReader *reader, ID *id)
 IDTypeInfo IDType_ID_LA = {
     .id_code = Light::id_type,
     .id_filter = FILTER_ID_LA,
-    .dependencies_id_types = FILTER_ID_TE,
+    .dependencies_id_types = FILTER_ID_TE | FILTER_ID_IM,
     .main_listbase_index = INDEX_ID_LA,
     .struct_size = sizeof(Light),
     .name = "Light",

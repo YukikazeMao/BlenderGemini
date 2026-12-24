@@ -21,7 +21,9 @@
 #include "eevee_lightprobe_plane.bsl.hh"
 #include "eevee_nodetree.bsl.hh"
 #include "eevee_nodetree_closures_lib.bsl.hh"
+#include "eevee_outline_lib.bsl.hh"
 #include "eevee_pipeline.bsl.hh"
+#include "eevee_portal.bsl.hh"
 #include "eevee_ray_trace_screen_lib.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
@@ -158,6 +160,7 @@ struct KernelGlobals {
   [[resource_table]] [[condition(use_ambient_occlusion)]] eevee::HiZ hiz;
 
   [[resource_table]] [[condition(use_aov_output)]] eevee::RenderPassOutput renderpass_out;
+  [[resource_table]] [[condition(use_outline_output)]] eevee::outline::OutlineOutput outline_out;
 
   [[resource_table]] [[condition(use_raycast)]] eevee::Raycast raycast;
   [[resource_table]] [[condition(use_raycast)]] draw::ViewCulling view_culling;
@@ -174,6 +177,11 @@ struct KernelGlobals {
 
   [[resource_table]] [[condition(use_lighting_nodes)]] eevee::LightRenderData lrd;
   [[resource_table]] [[condition(use_lighting_nodes)]] eevee::ShadowRenderData srd;
+
+  [[resource_table]]
+  [[condition(!is_shadow_pipe && !is_occupancy_pipe && !is_world && !is_volume_pipe &&
+              !is_capture_pipe)]]
+  eevee::PortalRenderData portals;
 
   uint resource_id_get(const ShadingData &sd)
   {
@@ -315,6 +323,8 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureReflection refle
     ClosureUndetermined cl;
     closure_base_copy(cl, reflection);
     cl.data.r = reflection.roughness;
+    cl.data.g = reflection.anisotropy;
+    cl.data.b = reflection.tangent_angle;
     if (kg.pipe.use_clearcoat) [[static_branch]] {
       /* Alternate between two bins on a per closure basis.
        * Allow clearcoat layer without noise.
@@ -1387,6 +1397,344 @@ void output_aov(KernelGlobals &kg,
         rp_out.store_color(texel, int(render_pass.color_len + aov_index), out_aov);
       }
     }
+  }
+#endif
+}
+
+void output_outline([[resource_table]] KernelGlobals &kg,
+                    const ShadingData &sd,
+                    float4 line_color,
+                    float line_width,
+                    float depth_threshold,
+                    float depth_threshold_range,
+                    float depth_edge_width,
+                    float normal_threshold,
+                    float normal_threshold_range,
+                    float normal_edge_width,
+                    float outline_id,
+                    bool id_edge,
+                    float id_edge_width,
+                    bool freestyle_edge)
+{
+#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+  if (kg.pipe.use_outline_output) [[static_branch]] {
+    if (flag_test(kg.object_infos_get(sd).flag, OBJECT_HOLDOUT)) {
+      return;
+    }
+    if (line_width <= 0.0f || line_color.a <= 0.0f) {
+      return;
+    }
+
+    int2 texel = int2(sd.frag_co.xy);
+    uint custom_outline_id = uint(max(outline_id, 0.0f) + 0.5f);
+    uint resolved_outline_id = (custom_outline_id > 0u) ?
+                                   custom_outline_id :
+                                   min(uint(kg.resource_id_get(sd)) + 1u, OUTLINE_ID_VALUE_MASK);
+
+    float4 stored_color = float4(line_color.rgb, saturate(line_color.a));
+    uint4 stored_info = uint4(
+        eevee::outline::outline_info_r_pack(line_width, depth_threshold_range, depth_edge_width),
+        eevee::outline::outline_info_g_pack(
+            depth_threshold, normal_threshold_range, normal_edge_width),
+        eevee::outline::outline_info_b_pack(normal_threshold, id_edge_width, freestyle_edge),
+        eevee::outline::outline_id_pack(resolved_outline_id, id_edge));
+
+    imageStoreFast(kg.outline_out.outline_color_img, texel, stored_color);
+    imageStoreFast(kg.outline_out.outline_info_img, texel, stored_info);
+  }
+#endif
+}
+
+float3 node_ray_portal_sample_impl([[resource_table]] KernelGlobals &kg,
+                                   const ShadingData &sd,
+                                   float3 position,
+                                   float3 direction)
+{
+  float3 result = float3(0.0f);
+#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+  if (!kg.pipe.is_shadow_pipe && !kg.pipe.is_occupancy_pipe && !kg.pipe.is_world &&
+      !kg.pipe.is_volume_pipe && !kg.pipe.is_capture_pipe) [[static_branch]]
+  {
+    int portal_idx = kg.portals.select_portal(kg.resource_id_get(sd), position);
+    if (portal_idx >= 0) {
+      PortalData pd = kg.portals.portal_buf[portal_idx];
+      float2 uv = float2(0.5f);
+      bool valid_uv = false;
+
+      if (length_squared(direction) > 1e-6f) {
+        float3 sample_pt = position + normalize(direction) * 25.0f;
+        float4 clip = pd.world_to_clip * float4(sample_pt, 1.0f);
+        if (clip.w > 1e-4f) {
+          uv = (clip.xy / clip.w) * 0.5f + 0.5f;
+          valid_uv = all(greaterThanEqual(uv, float2(0.0f))) && all(lessThanEqual(uv, float2(1.0f)));
+        }
+      }
+      else {
+        /* Automatic Picture-in-Picture mapping on screen plane when Direction is unlinked. */
+        float3 lP = transform_point(kg.object_matrices_get(sd).model_inverse, sd.P);
+        float2 screen_co = (abs(lP.z) > abs(lP.y) && abs(lP.y) < 1e-2f) ? lP.xz : lP.xy;
+        uv = saturate(screen_co * 0.5f + 0.5f);
+        valid_uv = true;
+      }
+
+      if (valid_uv) {
+        result = textureLod(kg.portals.portal_tx, float3(uv, float(pd.layer_id)), 0.0f).rgb;
+      }
+    }
+  }
+#endif
+  return result;
+}
+
+float eevee_npr_spec_lobe(float3 N,
+                          float3 V,
+                          float3 L,
+                          float3 T,
+                          float3 B,
+                          float roughness,
+                          float anisotropy,
+                          int spec_style)
+{
+  float3 H = safe_normalize(L + V);
+  float NdotL = saturate(dot(N, L));
+  float NdotV = max(saturate(dot(N, V)), 1e-4f);
+  float NdotH = saturate(dot(N, H));
+  if (NdotL <= 0.0f) {
+    return 0.0f;
+  }
+
+  float r = clamp(roughness, 0.03f, 1.0f);
+  float aniso = clamp(anisotropy, -0.95f, 0.95f);
+
+  if (spec_style == 1) {
+    /* Anisotropic GGX microfacet specular (Endfield industrial metal / PBR-NPR hybrid). */
+    float a2 = square(r);
+    float aspect = sqrt(1.0f - abs(aniso) * 0.9f);
+    float ax = max((aniso >= 0.0f) ? (a2 / aspect) : (a2 * aspect), 1e-4f);
+    float ay = max((aniso >= 0.0f) ? (a2 * aspect) : (a2 / aspect), 1e-4f);
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float d = square(TdotH) / square(ax) + square(BdotH) / square(ay) + square(NdotH);
+    float D = 1.0f / (M_PI * ax * ay * max(square(d), 1e-6f));
+    float Gv = NdotL * (NdotV * (1.0f - a2) + a2);
+    float Gl = NdotV * (NdotL * (1.0f - a2) + a2);
+    float Vis = 0.5f / max(Gv + Gl, 1e-4f);
+    return min(D * Vis * NdotL, 32.0f);
+  }
+
+  if (spec_style == 2) {
+    /* Blinn Step: crisp 2-band anime highlight. */
+    float shininess = mix(180.0f, 12.0f, r);
+    float spec = pow(max(NdotH, 1e-5f), shininess);
+    return smoothstep(0.35f, 0.42f, spec) * NdotL;
+  }
+
+  if (spec_style == 3) {
+    /* Silk / Stocking: view-dependent grazing sheen + soft anisotropic band. */
+    float fresnel = pow(max(1.0f - NdotV, 1e-5f), mix(3.0f, 1.2f, r));
+    float HdotB = dot(H, B);
+    float aniso_band = pow(max(1.0f - abs(HdotB) * abs(aniso), 1e-5f), 8.0f);
+    return (0.45f * fresnel + 0.55f * pow(max(NdotH, 1e-5f), mix(40.0f, 6.0f, r)) * aniso_band) *
+           NdotL;
+  }
+
+  /* Stylized (default): controllable cel-stepped anisotropic half-vector highlight. */
+  float HdotT = dot(H, T);
+  float HdotB = dot(H, B);
+  float stretch_t = (aniso > 0.0f) ? (1.0f - aniso * 0.75f) : (1.0f + abs(aniso) * 1.5f);
+  float stretch_b = (aniso > 0.0f) ? (1.0f + aniso * 1.5f) : (1.0f - abs(aniso) * 0.75f);
+  float warped = saturate(NdotH - (square(HdotT) * stretch_t + square(HdotB) * stretch_b) * 0.18f);
+  float thr = mix(0.985f, 0.65f, square(r));
+  float fw = mix(0.015f, 0.16f, r);
+  return smoothstep(thr - fw, thr + fw, warped) * smoothstep(0.0f, 0.15f, NdotL);
+}
+
+void eevee_glsl_npr_scene_eval([[resource_table]] KernelGlobals &kg,
+                               const ShadingData &sd,
+                               float3 N,
+                               float3 T,
+                               float3 B,
+                               float roughness,
+                               float anisotropy,
+                               float shadow_threshold,
+                               float shadow_feather,
+                               float multi_flatten_thr,
+                               float multi_flatten_max,
+                               int spec_style,
+                               bool receive_shadows,
+                               bool multi_flatten,
+                               float3 &out_view_V,
+                               float3 &out_view_N,
+                               float3 &out_key_L,
+                               float3 &out_key_color,
+                               float &out_key_shadow,
+                               float &out_has_key,
+                               float3 &out_multi_diff,
+                               float3 &out_multi_spec,
+                               float3 &out_ambient_gi,
+                               float3 &out_env_refl)
+{
+  out_view_V = float3(0.0f, 0.0f, 1.0f);
+  out_view_N = N;
+  out_key_L = float3(0.0f, 0.0f, 1.0f);
+  out_key_color = float3(0.0f);
+  out_key_shadow = 1.0f;
+  out_has_key = 0.0f;
+  out_multi_diff = float3(0.0f);
+  out_multi_spec = float3(0.0f);
+  out_ambient_gi = float3(0.0f);
+  out_env_refl = float3(0.0f);
+
+#if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
+  if (kg.pipe.use_lighting_nodes || kg.pipe.use_forward_lighting) [[static_branch]] {
+    const ViewMatrices view = kg.view_matrices_get(sd);
+    out_view_V = view.world_incident_vector(sd.P);
+    out_view_N = safe_normalize(view.normal_world_to_view(N));
+  }
+
+  if (kg.pipe.use_lighting_nodes) [[static_branch]] {
+    ObjectInfos object_infos = kg.object_infos_get(sd);
+    uchar recv_set = receiver_light_set_get(object_infos);
+    int ray_count = kg.uniforms.uniform_buf.shadow.ray_count;
+    int ray_step_count = kg.uniforms.uniform_buf.shadow.step_count;
+
+    bool has_best = false;
+    float best_score = -1.0f;
+    float3 best_L = float3(0.0f, 0.0f, 1.0f);
+    float3 best_diff_col = float3(0.0f);
+    float3 best_spec_col = float3(0.0f);
+    float best_sh = 1.0f;
+
+    float3 flat_max_diff = float3(0.0f);
+    float3 flat_sum_diff = float3(0.0f);
+    float3 flat_spec_sum = float3(0.0f);
+
+    eevee::light::VisibleLightIterator iter;
+    light_iter_init(kg, sd, iter);
+    while (light_iter_next(kg, iter)) {
+      if (light_iter_should_skip(kg, iter, sd.P)) {
+        continue;
+      }
+
+      LightData light = kg.lrd.light_buf[iter.index_get()];
+      if (!eevee::light::light_linking_affects_receiver(light.light_set_membership, recv_set)) {
+        continue;
+      }
+
+      bool is_sun = is_sun_light(light.type);
+      LightVector lv = LightVector::get(light, is_sun, sd.P);
+      float atten = light_attenuation_surface(light, is_sun, lv);
+      if (atten < LIGHT_ATTENUATION_THRESHOLD) {
+        continue;
+      }
+
+      float geom_falloff = light_point_light(light, is_sun, lv);
+      float custom_falloff = light_falloff_compensation(light, lv.dist);
+      float power = light.point_power * M_1_PI * geom_falloff * custom_falloff * atten;
+      float3 cur_diff_col = max(light.color * power * light.power_factor[LIGHT_DIFFUSE], float3(0.0f));
+      float3 cur_spec_col = max(light.color * power * light.power_factor[LIGHT_SPECULAR], float3(0.0f));
+
+      float cur_sh = 1.0f;
+      if (receive_shadows && light.tilemap_index != LIGHT_NO_SHADOW) {
+        cur_sh = eevee::shadow_eval(kg.srd,
+                                    light,
+                                    is_sun,
+                                    false,
+                                    false,
+                                    sd.frag_co.xy,
+                                    sd.thickness,
+                                    sd.P,
+                                    sd.Ng,
+                                    N,
+                                    object_infos.shadow_terminator_normal_offset,
+                                    object_infos.shadow_terminator_geometry_offset,
+                                    1.0f,
+                                    ray_count,
+                                    ray_step_count);
+      }
+
+      float luma = dot(cur_diff_col, float3(0.2126f, 0.7152f, 0.0722f));
+      float score = luma + (is_sun ? 1000.0f : 0.0f);
+
+      float3 sec_L = float3(0.0f);
+      float3 sec_diff_col = float3(0.0f);
+      float3 sec_spec_col = float3(0.0f);
+      float sec_sh = 1.0f;
+      bool fold_sec = false;
+
+      if (!has_best || score > best_score) {
+        if (has_best) {
+          sec_L = best_L;
+          sec_diff_col = best_diff_col;
+          sec_spec_col = best_spec_col;
+          sec_sh = best_sh;
+          fold_sec = true;
+        }
+        has_best = true;
+        best_score = score;
+        best_L = lv.L;
+        best_diff_col = cur_diff_col;
+        best_spec_col = cur_spec_col;
+        best_sh = cur_sh;
+      }
+      else {
+        sec_L = lv.L;
+        sec_diff_col = cur_diff_col;
+        sec_spec_col = cur_spec_col;
+        sec_sh = cur_sh;
+        fold_sec = true;
+      }
+
+      if (fold_sec) {
+        float safe_feather = max(shadow_feather, 1e-4f);
+        float ndl = dot(N, sec_L) * 0.5f + 0.5f;
+        float cel = smoothstep(shadow_threshold - safe_feather,
+                               shadow_threshold + safe_feather,
+                               ndl) *
+                    sec_sh;
+        float sp = eevee_npr_spec_lobe(N, out_view_V, sec_L, T, B, roughness, anisotropy, spec_style) *
+                   sec_sh;
+        if (multi_flatten) {
+          float q = smoothstep(multi_flatten_thr - 0.08f, multi_flatten_thr + 0.08f, cel);
+          float3 contrib = sec_diff_col * q;
+          flat_max_diff = max(flat_max_diff, contrib);
+          flat_sum_diff += contrib * 0.35f;
+          flat_spec_sum = max(flat_spec_sum, sec_spec_col * smoothstep(0.2f, 0.35f, sp));
+        }
+        else {
+          out_multi_diff += sec_diff_col * cel;
+          out_multi_spec += sec_spec_col * sp;
+        }
+      }
+    }
+
+    if (multi_flatten) {
+      float3 blended = mix(flat_max_diff, flat_sum_diff, 0.25f);
+      float max_c = max(multi_flatten_max, 0.01f);
+      float cur_luma = max(blended.r, max(blended.g, blended.b));
+      if (cur_luma > max_c) {
+        blended *= max_c / cur_luma;
+      }
+      out_multi_diff = blended;
+      out_multi_spec = min(flat_spec_sum, float3(max_c));
+    }
+
+    if (has_best) {
+      out_has_key = 1.0f;
+      out_key_L = best_L;
+      out_key_color = best_diff_col;
+      out_key_shadow = best_sh;
+    }
+  }
+
+  if (kg.pipe.use_forward_lighting) [[static_branch]] {
+    eevee::LightProbeSample samp = kg.lightprobes.load(sd.frag_co.xy, sd.P, sd.Ng, out_view_V);
+    samp.volume_irradiance = spherical_harmonics::clamp_energy(
+        samp.volume_irradiance, kg.uniforms.uniform_buf.clamp.surface_indirect);
+    out_ambient_gi = max(samp.volume_irradiance.evaluate_lambert(N).rgb, float3(0.0f));
+    float3 R = reflect(-out_view_V, N);
+    out_env_refl = max(kg.lightprobes.eval_direction(samp, sd.P, R, clamp(roughness, 0.02f, 1.0f)),
+                       float3(0.0f));
   }
 #endif
 }

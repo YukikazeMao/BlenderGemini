@@ -163,4 +163,19 @@ class BlenderSession {
   int bake_id = 0;
 };
 
+bool bake_lightprobe_volume_cycles(blender::Depsgraph &b_depsgraph,
+                                   blender::Main &b_data,
+                                   blender::Scene &b_scene,
+                                   blender::UserDef &b_userpref,
+                                   blender::Object &b_probe_ob,
+                                   int samples,
+                                   int pano_width,
+                                   int pano_height,
+                                   int max_bounces,
+                                   float indirect_clamp,
+                                   float inside_threshold,
+                                   int smooth_passes,
+                                   float l1_deringing,
+                                   std::string &r_error);
+
 CCL_NAMESPACE_END

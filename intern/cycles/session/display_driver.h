@@ -190,6 +190,18 @@ class DisplayDriver {
    * Host application drawing the render buffer should use Session.draw(), which will
    * call this method. */
   virtual void draw(const Params &params) = 0;
+
+  /* Optional native EEVEE DepthOfField takeover in viewport display driver. */
+  virtual bool supports_eevee_dof() const
+  {
+    return false;
+  }
+  virtual void set_eevee_dof_enabled(bool /*enabled*/) {}
+  virtual void update_eevee_dof_depth(const float * /*depth_pixels*/,
+                                      int /*width*/,
+                                      int /*height*/)
+  {
+  }
 };
 
 CCL_NAMESPACE_END

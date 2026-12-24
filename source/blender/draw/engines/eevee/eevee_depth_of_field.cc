@@ -20,7 +20,13 @@
 #include "DRW_render.hh"
 
 #include "BKE_camera.h"
+#include "BKE_image.hh"
+#include "BLI_array.hh"
+#include "BLI_math_color_c.hh"
 #include "DNA_camera_types.h"
+#include "DNA_image_types.h"
+#include "IMB_imbuf.hh"
+#include "IMB_imbuf_types.hh"
 
 #include "GPU_platform.hh"
 #include "GPU_texture.hh"
@@ -66,6 +72,68 @@ void DepthOfField::init()
   data_.scatter_color_threshold = sce_eevee.bokeh_threshold;
   data_.scatter_neighbor_max_color = sce_eevee.bokeh_neighbor_max;
   data_.bokeh_blades = float(camera->dof.aperture_blades);
+  data_.bokeh_bubble = clamp_f(camera->dof.bokeh_bubble, -1.0f, 1.0f);
+  data_.bokeh_cats_eye = clamp_f(camera->dof.bokeh_cats_eye, 0.0f, 1.0f);
+  data_.bokeh_swirl = clamp_f(camera->dof.bokeh_swirl, 0.0f, 1.0f);
+  data_.bokeh_field_curvature = clamp_f(camera->dof.bokeh_field_curvature, -1.0f, 1.0f);
+  data_.bokeh_bloom = clamp_f(camera->dof.bokeh_bloom, 0.0f, 5.0f);
+  data_.bokeh_bloom_radius = clamp_f(camera->dof.bokeh_bloom_radius, 0.1f, 4.0f);
+  data_.bokeh_gamma = clamp_f(camera->dof.bokeh_gamma, 0.1f, 4.0f);
+  data_.bokeh_dirt_strength = clamp_f(camera->dof.bokeh_dirt_strength, 0.0f, 1.0f);
+  data_.bokeh_dirt_shape = clamp_i(camera->dof.bokeh_dirt_shape, 0, 4);
+  data_.bokeh_dirt_seed = clamp_i(camera->dof.bokeh_dirt_seed, 0, 10000);
+  data_.bokeh_outline_strength = clamp_f(camera->dof.bokeh_outline_strength, 0.0f, 3.0f);
+  data_.bokeh_cats_eye_rim_mode = clamp_i(camera->dof.bokeh_cats_eye_rim_mode, 0, 2);
+  data_.bokeh_dispersion_mode = clamp_i(camera->dof.bokeh_dispersion_mode, 0, 6);
+  data_.bokeh_dispersion_strength = clamp_f(camera->dof.bokeh_dispersion_strength, 0.0f, 1.0f);
+  data_.bokeh_dirt_rotation = camera->dof.bokeh_dirt_rotation;
+  data_.bokeh_dirt_diffraction = clamp_f(camera->dof.bokeh_dirt_diffraction, 0.0f, 2.0f);
+  data_.bokeh_dispersion_invert_fg = (camera->dof.bokeh_dispersion_invert_fg != 0) ? 1 : 0;
+  data_.bokeh_preserve_energy = (camera->dof.bokeh_preserve_energy != 0) ? 1 : 0;
+  data_.bokeh_cats_eye_invert_fg = (camera->dof.bokeh_cats_eye_invert_fg != 0) ? 1 : 0;
+  data_.bokeh_bubble_invert_fg = (camera->dof.bokeh_bubble_invert_fg != 0) ? 1 : 0;
+  data_.bokeh_cats_eye_asymmetry = clamp_f(camera->dof.bokeh_cats_eye_asymmetry, -1.0f, 1.0f);
+  data_.bokeh_hood_cut = clamp_f(camera->dof.bokeh_hood_cut, 0.0f, 1.0f);
+  data_.bokeh_blade_curvature = clamp_f(camera->dof.bokeh_blade_curvature, -1.0f, 1.0f);
+  data_.bokeh_donut_radius = clamp_f(camera->dof.bokeh_donut_radius, 0.0f, 0.85f);
+  data_.bokeh_donut_eccentricity = clamp_f(camera->dof.bokeh_donut_eccentricity, 0.0f, 1.0f);
+  data_.bokeh_donut_spider = clamp_f(camera->dof.bokeh_donut_spider, 0.0f, 1.0f);
+  data_.bokeh_astigmatism = clamp_f(camera->dof.bokeh_astigmatism, -1.0f, 1.0f);
+  data_.bokeh_coma = clamp_f(camera->dof.bokeh_coma, -1.0f, 1.0f);
+  data_.bokeh_anamorphic_flip_fg = (camera->dof.bokeh_anamorphic_flip_fg != 0) ? 1 : 0;
+  if ((U.gemini_compat_flags & USER_GEMINI_DISABLE_BOKEH_FX) != 0) {
+    data_.bokeh_bubble = 0.0f;
+    data_.bokeh_cats_eye = 0.0f;
+    data_.bokeh_swirl = 0.0f;
+    data_.bokeh_field_curvature = 0.0f;
+    data_.bokeh_bloom = 0.0f;
+    data_.bokeh_gamma = 1.0f;
+    data_.bokeh_dirt_strength = 0.0f;
+    data_.bokeh_outline_strength = 0.0f;
+    data_.bokeh_dispersion_mode = 0;
+    data_.bokeh_dispersion_strength = 0.0f;
+    data_.bokeh_cats_eye_asymmetry = 0.0f;
+    data_.bokeh_hood_cut = 0.0f;
+    data_.bokeh_blade_curvature = 0.0f;
+    data_.bokeh_donut_radius = 0.0f;
+    data_.bokeh_donut_spider = 0.0f;
+    data_.bokeh_astigmatism = 0.0f;
+    data_.bokeh_coma = 0.0f;
+    data_.bokeh_anamorphic_flip_fg = 0;
+  }
+  if (data_.bokeh_bubble != 0.0f || data_.bokeh_cats_eye > 0.0f || data_.bokeh_swirl > 0.0f ||
+      data_.bokeh_field_curvature != 0.0f || data_.bokeh_bloom > 0.0f ||
+      data_.bokeh_gamma != 1.0f || data_.bokeh_dirt_strength > 0.0f ||
+      data_.bokeh_outline_strength > 0.0f || data_.bokeh_hood_cut > 0.0f ||
+      data_.bokeh_blade_curvature != 0.0f || data_.bokeh_donut_radius > 0.0f ||
+      data_.bokeh_astigmatism != 0.0f || data_.bokeh_coma != 0.0f ||
+      data_.bokeh_anamorphic_flip_fg != 0 ||
+      (data_.bokeh_dispersion_mode != 0 && data_.bokeh_dispersion_strength > 0.0f) ||
+      camera->dof.bokeh_image != nullptr)
+  {
+    /* Stylized and custom RGB bokeh kernels are evaluated in the depth-aware post-FX pass. */
+    do_jitter_ = false;
+  }
 }
 
 void DepthOfField::sync()
@@ -100,6 +168,7 @@ void DepthOfField::sync()
   data_.bokeh_anisotropic_scale = anisotropic_scale;
   data_.bokeh_rotation = camera_data->dof.aperture_rotation;
   focus_distance_ = BKE_camera_object_dof_distance(camera_object_eval);
+  data_.focus_distance = focus_distance_;
   data_.bokeh_anisotropic_scale_inv = 1.0f / data_.bokeh_anisotropic_scale;
 
   float fstop = max_ff(camera_data->dof.aperture_fstop, 1e-5f);
@@ -152,7 +221,7 @@ void DepthOfField::sync()
     return;
   }
 
-  int2 max_render_res = inst_.film.render_extent_get();
+  int2 max_render_res = math::max(inst_.film.render_extent_get(), inst_.film.film_extent_get());
   int2 half_render_res = math::divide_ceil(max_render_res, int2(2));
   int2 reduce_size = math::ceil_to_multiple(half_render_res, int2(DOF_REDUCE_GROUP_SIZE));
 
@@ -165,6 +234,8 @@ void DepthOfField::sync()
   scatter_bg_list_buf_.resize(data_.scatter_max_rect);
 
   bokeh_lut_pass_sync();
+  custom_bokeh_sync(camera_data->dof.bokeh_image);
+  data_.use_custom_bokeh = use_custom_bokeh_ ? 1 : 0;
   setup_pass_sync();
   stabilize_pass_sync();
   downsample_pass_sync();
@@ -176,6 +247,7 @@ void DepthOfField::sync()
   scatter_pass_sync();
   hole_fill_pass_sync();
   resolve_pass_sync();
+  depth_convert_pass_sync();
 }
 
 void DepthOfField::jitter_apply(float4x4 &winmat, float4x4 &viewmat)
@@ -189,7 +261,8 @@ void DepthOfField::jitter_apply(float4x4 &winmat, float4x4 &viewmat)
 
   if (data_.bokeh_blades >= 3.0f) {
     theta = circle_to_polygon_angle(data_.bokeh_blades, theta);
-    radius *= circle_to_polygon_radius(data_.bokeh_blades, theta);
+    radius *= circle_to_curved_polygon_radius(
+        data_.bokeh_blades, theta, data_.bokeh_blade_curvature);
   }
   radius *= jitter_radius_;
   theta += data_.bokeh_rotation;
@@ -239,14 +312,126 @@ void DepthOfField::bokeh_lut_pass_sync()
   bokeh_lut_ps_.dispatch(int3(1, 1, 1));
 }
 
+void DepthOfField::custom_bokeh_sync(const blender::Image *image)
+{
+  const float white_px[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  if (custom_bokeh_fallback_tx_.ensure_2d(
+          gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1, 1), GPU_TEXTURE_USAGE_SHADER_READ))
+  {
+    GPU_texture_update(custom_bokeh_fallback_tx_, GPU_DATA_FLOAT, white_px);
+  }
+
+  use_custom_bokeh_ = false;
+  if (image == nullptr) {
+    custom_bokeh_image_ = nullptr;
+    return;
+  }
+
+  void *lock = nullptr;
+  ImBuf *ibuf = BKE_image_acquire_ibuf(const_cast<blender::Image *>(image), nullptr, &lock);
+  if (ibuf == nullptr || ibuf->x <= 0 || ibuf->y <= 0 ||
+      (ibuf->float_data() == nullptr && ibuf->byte_data() == nullptr))
+  {
+    if (ibuf != nullptr) {
+      BKE_image_release_ibuf(const_cast<blender::Image *>(image), ibuf, lock);
+    }
+    custom_bokeh_image_ = nullptr;
+    return;
+  }
+
+  const int src_w = ibuf->x;
+  const int src_h = ibuf->y;
+  const int dst_w = clamp_i(src_w, 1, 256);
+  const int dst_h = clamp_i(src_h, 1, 256);
+  const int mip_len = 1 + int(floorf(log2f(float(max_ii(dst_w, dst_h)))));
+
+  Array<float4> pixels(int64_t(dst_w) * int64_t(dst_h));
+  const float *src_float = ibuf->float_data();
+  const uchar *src_byte = ibuf->byte_data();
+  const int channels = ibuf->channels > 0 ? ibuf->channels : 4;
+
+  double sum_rgb[3] = {0.0, 0.0, 0.0};
+  int64_t disk_count = 0;
+
+  for (int y = 0; y < dst_h; y++) {
+    const int sy = clamp_i(int(((float(y) + 0.5f) / float(dst_h)) * float(src_h)), 0, src_h - 1);
+    const float ny = ((float(y) + 0.5f) / float(dst_h)) * 2.0f - 1.0f;
+    for (int x = 0; x < dst_w; x++) {
+      const int sx = clamp_i(int(((float(x) + 0.5f) / float(dst_w)) * float(src_w)), 0, src_w - 1);
+      const float nx = ((float(x) + 0.5f) / float(dst_w)) * 2.0f - 1.0f;
+      const int64_t src_idx = (int64_t(sy) * src_w + sx) * channels;
+
+      float4 col(0.0f, 0.0f, 0.0f, 1.0f);
+      if (src_float != nullptr) {
+        col.x = max_ff(0.0f, src_float[src_idx + 0]);
+        col.y = (channels >= 2) ? max_ff(0.0f, src_float[src_idx + 1]) : col.x;
+        col.z = (channels >= 3) ? max_ff(0.0f, src_float[src_idx + 2]) : col.x;
+        col.w = (channels >= 4) ? clamp_f(src_float[src_idx + 3], 0.0f, 1.0f) : 1.0f;
+      }
+      else {
+        float srgb[4] = {
+            float(src_byte[src_idx + 0]) / 255.0f,
+            (channels >= 2) ? (float(src_byte[src_idx + 1]) / 255.0f) :
+                              (float(src_byte[src_idx + 0]) / 255.0f),
+            (channels >= 3) ? (float(src_byte[src_idx + 2]) / 255.0f) :
+                              (float(src_byte[src_idx + 0]) / 255.0f),
+            (channels >= 4) ? (float(src_byte[src_idx + 3]) / 255.0f) : 1.0f,
+        };
+        srgb_to_linearrgb_v4(&col.x, srgb);
+      }
+
+      col.x *= col.w;
+      col.y *= col.w;
+      col.z *= col.w;
+      pixels[int64_t(y) * dst_w + x] = col;
+
+      if (nx * nx + ny * ny <= 1.0f) {
+        sum_rgb[0] += col.x;
+        sum_rgb[1] += col.y;
+        sum_rgb[2] += col.z;
+        disk_count++;
+      }
+    }
+  }
+
+  BKE_image_release_ibuf(const_cast<blender::Image *>(image), ibuf, lock);
+
+  /* Normalize each RGB channel over the unit disk to preserve white balance and total energy. */
+  float3 scale_rgb(1.0f);
+  if (disk_count > 0) {
+    for (int c = 0; c < 3; c++) {
+      const double avg = sum_rgb[c] / double(disk_count);
+      scale_rgb[c] = (avg > 1e-6) ? float(1.0 / avg) : 0.0f;
+    }
+  }
+  for (float4 &px : pixels) {
+    px.x *= scale_rgb.x;
+    px.y *= scale_rgb.y;
+    px.z *= scale_rgb.z;
+    px.w = 1.0f;
+  }
+
+  const eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE |
+                                GPU_TEXTURE_USAGE_ATTACHMENT;
+  custom_bokeh_tx_.ensure_2d(
+      gpu::TextureFormat::SFLOAT_16_16_16_16, int2(dst_w, dst_h), usage, nullptr, mip_len);
+  GPU_texture_update(custom_bokeh_tx_, GPU_DATA_FLOAT, pixels.data());
+  if (mip_len > 1) {
+    GPU_texture_update_mipmap_chain(custom_bokeh_tx_);
+  }
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+
+  custom_bokeh_image_ = image;
+  custom_bokeh_image_size_ = int2(dst_w, dst_h);
+  use_custom_bokeh_ = true;
+}
+
 void DepthOfField::setup_pass_sync()
 {
-  RenderBuffers &render_buffers = inst_.render_buffers;
-
   setup_ps_.init();
   setup_ps_.shader_set(inst_.shaders.static_shader_get(DOF_SETUP));
   setup_ps_.bind_texture("color_tx", &input_color_tx_, no_filter);
-  setup_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
+  setup_ps_.bind_texture("depth_tx", &input_depth_tx_, no_filter);
   setup_ps_.bind_ubo("dof_buf", data_);
   setup_ps_.bind_image("out_color_img", &setup_color_tx_);
   setup_ps_.bind_image("out_coc_img", &setup_coc_tx_);
@@ -256,7 +441,6 @@ void DepthOfField::setup_pass_sync()
 
 void DepthOfField::stabilize_pass_sync()
 {
-  RenderBuffers &render_buffers = inst_.render_buffers;
   VelocityModule &velocity = inst_.velocity;
 
   stabilize_ps_.init();
@@ -267,9 +451,9 @@ void DepthOfField::stabilize_pass_sync()
   stabilize_ps_.bind_ubo("camera_next", &(*velocity.camera_steps[STEP_PREVIOUS]));
   stabilize_ps_.bind_texture("coc_tx", &setup_coc_tx_, no_filter);
   stabilize_ps_.bind_texture("color_tx", &setup_color_tx_, no_filter);
-  stabilize_ps_.bind_texture("velocity_tx", &render_buffers.vector_tx, no_filter);
+  stabilize_ps_.bind_texture("velocity_tx", &input_velocity_tx_, no_filter);
   stabilize_ps_.bind_texture("in_history_tx", &stabilize_input_, with_filter);
-  stabilize_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
+  stabilize_ps_.bind_texture("depth_tx", &input_depth_tx_, no_filter);
   stabilize_ps_.bind_ubo("dof_buf", data_);
   stabilize_ps_.push_constant("u_use_history", &stabilize_valid_history_, 1);
   stabilize_ps_.bind_image("out_coc_img", &reduced_coc_mip_views_[0]);
@@ -351,6 +535,10 @@ void DepthOfField::gather_pass_sync()
                                            GPU_SAMPLER_FILTERING_LINEAR};
   const GPUSamplerState gather_nearest = {GPU_SAMPLER_FILTERING_MIPMAP};
 
+  const GPUSamplerState custom_bokeh_sampler = {GPU_SAMPLER_FILTERING_MIPMAP |
+                                                GPU_SAMPLER_FILTERING_LINEAR};
+  Texture &custom_bokeh_tex = use_custom_bokeh_ ? custom_bokeh_tx_ : custom_bokeh_fallback_tx_;
+
   for (int pass = 0; pass < 2; pass++) {
     PassSimple &drw_pass = (pass == 0) ? gather_fg_ps_ : gather_bg_ps_;
     SwapChain<TextureFromPool, 2> &color_chain = (pass == 0) ? color_fg_tx_ : color_bg_tx_;
@@ -372,6 +560,7 @@ void DepthOfField::gather_pass_sync()
     drw_pass.bind_image("out_weight_img", &weight_chain.current());
     drw_pass.bind_image("out_occlusion_img", &occlusion_tx_);
     drw_pass.bind_texture("bokeh_lut_tx", &bokeh_gather_lut_tx_);
+    drw_pass.bind_texture("custom_bokeh_tx", &custom_bokeh_tex, custom_bokeh_sampler);
     drw_pass.dispatch(&dispatch_gather_size_);
     drw_pass.barrier(GPU_BARRIER_TEXTURE_FETCH);
   }
@@ -396,6 +585,10 @@ void DepthOfField::filter_pass_sync()
 
 void DepthOfField::scatter_pass_sync()
 {
+  const GPUSamplerState custom_bokeh_sampler = {GPU_SAMPLER_FILTERING_MIPMAP |
+                                                GPU_SAMPLER_FILTERING_LINEAR};
+  Texture &custom_bokeh_tex = use_custom_bokeh_ ? custom_bokeh_tx_ : custom_bokeh_fallback_tx_;
+
   for (int pass = 0; pass < 2; pass++) {
     PassSimple &drw_pass = (pass == 0) ? scatter_fg_ps_ : scatter_bg_ps_;
     drw_pass.init();
@@ -405,6 +598,7 @@ void DepthOfField::scatter_pass_sync()
     drw_pass.push_constant("use_bokeh_lut", use_bokeh_lut_);
     drw_pass.bind_texture("bokeh_lut_tx", &bokeh_scatter_lut_tx_);
     drw_pass.bind_texture("occlusion_tx", &occlusion_tx_);
+    drw_pass.bind_texture("custom_bokeh_tx", &custom_bokeh_tex, custom_bokeh_sampler);
     if (pass == 0) {
       drw_pass.bind_ssbo("scatter_list_buf", scatter_fg_list_buf_);
       drw_pass.draw_procedural_indirect(GPU_PRIM_TRI_STRIP, scatter_fg_indirect_buf_);
@@ -435,6 +629,10 @@ void DepthOfField::hole_fill_pass_sync()
   hole_fill_ps_.bind_image("in_tiles_bg_img", &tiles_bg_tx_.current());
   hole_fill_ps_.bind_image("out_color_img", &hole_fill_color_tx_);
   hole_fill_ps_.bind_image("out_weight_img", &hole_fill_weight_tx_);
+  hole_fill_ps_.bind_texture(
+      "custom_bokeh_tx",
+      use_custom_bokeh_ ? &custom_bokeh_tx_ : &custom_bokeh_fallback_tx_,
+      {GPU_SAMPLER_FILTERING_MIPMAP | GPU_SAMPLER_FILTERING_LINEAR});
   hole_fill_ps_.dispatch(&dispatch_gather_size_);
   hole_fill_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
 }
@@ -442,7 +640,6 @@ void DepthOfField::hole_fill_pass_sync()
 void DepthOfField::resolve_pass_sync()
 {
   GPUSamplerState with_filter = {GPU_SAMPLER_FILTERING_LINEAR};
-  RenderBuffers &render_buffers = inst_.render_buffers;
   gpu::Shader *sh = inst_.shaders.static_shader_get(use_bokeh_lut_ ? DOF_RESOLVE_LUT :
                                                                      DOF_RESOLVE);
 
@@ -450,7 +647,7 @@ void DepthOfField::resolve_pass_sync()
   resolve_ps_.specialize_constant(sh, "do_debug_color", inst_.debug_mode == DEBUG_DOF_PLANES);
   resolve_ps_.shader_set(sh);
   resolve_ps_.bind_ubo("dof_buf", data_);
-  resolve_ps_.bind_texture("depth_tx", &render_buffers.depth_tx, no_filter);
+  resolve_ps_.bind_texture("depth_tx", &input_depth_tx_, no_filter);
   resolve_ps_.bind_texture("color_tx", &input_color_tx_, no_filter);
   resolve_ps_.bind_texture("stable_color_tx", &resolve_stable_color_tx_, no_filter);
   resolve_ps_.bind_texture("color_bg_tx", &color_bg_tx_.current(), with_filter);
@@ -462,11 +659,24 @@ void DepthOfField::resolve_pass_sync()
   resolve_ps_.bind_texture("color_hole_fill_tx", &hole_fill_color_tx_);
   resolve_ps_.bind_texture("weight_hole_fill_tx", &hole_fill_weight_tx_);
   resolve_ps_.bind_texture("bokeh_lut_tx", &bokeh_resolve_lut_tx_);
+  resolve_ps_.bind_texture(
+      "custom_bokeh_tx",
+      use_custom_bokeh_ ? &custom_bokeh_tx_ : &custom_bokeh_fallback_tx_,
+      {GPU_SAMPLER_FILTERING_MIPMAP | GPU_SAMPLER_FILTERING_LINEAR});
   resolve_ps_.bind_image("out_color_img", &output_color_tx_);
   resolve_ps_.bind_resources(inst_.sampling);
   resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
   resolve_ps_.dispatch(&dispatch_resolve_size_);
   resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+}
+
+void DepthOfField::depth_convert_pass_sync()
+{
+  depth_convert_ps_.init();
+  depth_convert_ps_.state_set(DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_ALWAYS);
+  depth_convert_ps_.shader_set(inst_.shaders.static_shader_get(DOF_DEPTH_FROM_LINEAR));
+  depth_convert_ps_.bind_texture("linear_depth_tx", &post_denoise_linear_depth_tx_, no_filter);
+  depth_convert_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 }
 
 /** \} */
@@ -497,6 +707,52 @@ void DepthOfField::render(View &view,
                           gpu::Texture **input_tx,
                           gpu::Texture **output_tx,
                           DepthOfFieldBuffer &dof_buffer)
+{
+  input_depth_tx_ = inst_.render_buffers.depth_tx;
+  input_velocity_tx_ = inst_.render_buffers.vector_tx;
+  render_internal(view, input_tx, output_tx, dof_buffer, false);
+}
+
+bool DepthOfField::render_post_denoise(View &view,
+                                       gpu::Texture *input_color_tx,
+                                       gpu::Texture *linear_depth_tx,
+                                       gpu::Texture *output_color_tx)
+{
+  if (fx_radius_ == 0.0f || input_color_tx == nullptr || linear_depth_tx == nullptr ||
+      output_color_tx == nullptr)
+  {
+    return false;
+  }
+
+  const int2 extent = {GPU_texture_width(input_color_tx), GPU_texture_height(input_color_tx)};
+  post_denoise_linear_depth_tx_ = linear_depth_tx;
+  post_denoise_depth_tx_.acquire_2d(extent,
+                                    gpu::TextureFormat::SFLOAT_32_DEPTH,
+                                    GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT);
+  depth_convert_fb_.ensure(GPU_ATTACHMENT_TEXTURE(post_denoise_depth_tx_));
+  GPU_framebuffer_bind(depth_convert_fb_);
+  GPU_framebuffer_viewport_set(depth_convert_fb_, 0, 0, UNPACK2(extent));
+  inst_.manager->submit(depth_convert_ps_, view);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
+
+  input_depth_tx_ = post_denoise_depth_tx_;
+  input_velocity_tx_ = custom_bokeh_fallback_tx_;
+
+  DepthOfFieldBuffer temp_dof_buffer;
+  gpu::Texture *in_tx = input_color_tx;
+  gpu::Texture *out_tx = output_color_tx;
+  render_internal(view, &in_tx, &out_tx, temp_dof_buffer, true);
+
+  temp_dof_buffer.stabilize_history_tx_.release();
+  post_denoise_depth_tx_.release();
+  return true;
+}
+
+void DepthOfField::render_internal(View &view,
+                                   gpu::Texture **input_tx,
+                                   gpu::Texture **output_tx,
+                                   DepthOfFieldBuffer &dof_buffer,
+                                   bool force_no_history)
 {
   if (fx_radius_ == 0.0f) {
     return;
@@ -536,6 +792,10 @@ void DepthOfField::render(View &view,
     /* TODO(fclem): Make this dependent of the quality of the gather pass. */
     data_.scatter_coc_threshold = 4.0f;
 
+    int2 half_res_init = math::divide_ceil(extent_, int2(2));
+    data_.extent = half_res_init;
+    data_.texel_size = 1.0f / float2(half_res_init);
+
     update_sample_table();
 
     data_.push_update();
@@ -543,7 +803,7 @@ void DepthOfField::render(View &view,
 
   /* Acquire reduce texture mip chains, and views for each mip level. */
   {
-    int2 max_render_res = inst_.film.render_extent_get();
+    int2 max_render_res = math::max(inst_.film.render_extent_get(), inst_.film.film_extent_get());
     int2 half_render_res = math::divide_ceil(max_render_res, int2(2));
     int2 reduce_size = math::ceil_to_multiple(half_render_res, int2(DOF_REDUCE_GROUP_SIZE));
 
@@ -617,6 +877,9 @@ void DepthOfField::render(View &view,
       stabilize_output_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16_16_16_16);
       stabilize_valid_history_ = !dof_buffer.stabilize_history_tx_.acquire_2d(
           half_res, gpu::TextureFormat::SFLOAT_16_16_16_16);
+      if (force_no_history) {
+        stabilize_valid_history_ = false;
+      }
 
       if (stabilize_valid_history_ == false) {
         /* Avoid uninitialized memory that can contain NaNs. */

@@ -155,7 +155,8 @@ MTLTopLevelAS::~MTLTopLevelAS()
 
 InstanceID MTLTopLevelAS::add_instance(const BottomLevelAS &blas,
                                        const float4x4 &mat,
-                                       uint8_t mask)
+                                       uint8_t mask,
+                                       uint32_t /*custom_index*/)
 {
   InstanceID id = {int64_t(instances_.size())};
   instances_.append({mat, static_cast<const MTLBottomLevelAS *>(&blas), mask});

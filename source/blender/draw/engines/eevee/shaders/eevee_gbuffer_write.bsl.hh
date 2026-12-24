@@ -29,6 +29,7 @@ struct PackParameters {
   [[compilation_constant]] bool gbuffer_has_reflection;
   [[compilation_constant]] bool gbuffer_has_refraction;
   [[compilation_constant]] bool gbuffer_has_subsurface;
+  [[compilation_constant]] bool gbuffer_use_rt_thickness;
   [[compilation_constant]] bool gbuffer_has_translucent;
   [[compilation_constant]] bool gbuffer_reflection_colorless;
   [[compilation_constant]] bool gbuffer_refraction_colorless;
@@ -46,7 +47,13 @@ using Header = gbuffer::Header;
 ClosurePacking pack_closure(const PackParameters &srt, ClosureUndetermined cl)
 {
   ClosurePacking cl_packed;
-  cl_packed.mode = gbuffer::closure_type_to_mode(cl.type, gbuffer::color_is_grayscale(cl.color));
+  bool is_grayscale = gbuffer::color_is_grayscale(cl.color);
+  if (!srt.gbuffer_reflection_colorless) [[static_branch]] {
+    if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID && cl.data.y > 1e-4f) {
+      is_grayscale = false;
+    }
+  }
+  cl_packed.mode = gbuffer::closure_type_to_mode(cl.type, is_grayscale);
 
   if (cl.weight() <= CLOSURE_WEIGHT_CUTOFF) {
     cl_packed.mode = GBUF_NONE;
@@ -356,6 +363,9 @@ Packed pack(const PackParameters &srt,
   Packer packer;
   packer.header = Header::zero();
   packer.header.use_object_id_set(use_object_id);
+  if (srt.gbuffer_use_rt_thickness) [[static_branch]] {
+    packer.header.use_rt_thickness_set(true);
+  }
 
   for (int i = 0; i < 3 /* GBUFFER_LAYER_MAX */; i++) [[unroll]] {
     if (srt.gbuffer_layer_max > i) [[static_branch]] {

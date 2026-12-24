@@ -65,6 +65,7 @@
  * Limited by the UBO size limit `(16384 bytes / sizeof(PlanarProbeData))`.
  */
 [[maybe_unused]] static constexpr int PLANAR_PROBE_MAX = 16;
+[[maybe_unused]] static constexpr int PORTAL_MAX = 8;
 
 /**
  * IMPORTANT: Some data packing are tweaked for these values.
@@ -247,6 +248,19 @@
 #define GBUF_CLOSURE_TEX_SLOT 17
 #define GBUF_NORMAL_TEX_SLOT 18
 #define GBUF_HEADER_TEX_SLOT 19
+#define LIGHT_COOKIE_TEX_SLOT 20
+#define PORTAL_RADIANCE_TEX_SLOT 21
+#define VBAO_RESOLVED_TEX_SLOT 22
+#define DDGI_IRRADIANCE_TEX_SLOT 23
+#define DDGI_DISTANCE_TEX_SLOT 24
+#define DDGI_PROBE_DATA_TEX_SLOT 25
+#define FAST_GI_VISIBILITY_TEX_SLOT 26
+
+#define VBAO_GROUP_SIZE 8
+
+#define LIGHT_COOKIE_PACK_GROUP_SIZE 16
+#define LIGHT_COOKIE_ATLAS_RES 512
+#define LIGHT_COOKIE_MAX_LAYERS 16
 
 /* Images. */
 #define RBUFS_COLOR_SLOT 0
@@ -255,6 +269,10 @@
 #define GBUF_CLOSURE_SLOT 3
 #define GBUF_NORMAL_SLOT 4
 #define GBUF_HEADER_SLOT 5
+#define OUTLINE_COLOR_SLOT 6
+#define OUTLINE_INFO_SLOT 7
+
+#define OUTLINE_JFA_STEP_GROUP_SIZE 16
 /* Volume properties pass do not write to `rbufs`. Reuse the same bind points. */
 #define VOLUME_PROP_SCATTERING_IMG_SLOT 0
 #define VOLUME_PROP_EXTINCTION_IMG_SLOT 1
@@ -287,6 +305,10 @@
 #define CLIP_PLANE_BUF 7
 /* Only during subsurface scattering */
 #define SUBSURFACE_BUF_SLOT 4
+/* DDGI and VBAO uniform buffer slots (safe in deferred combine & fast GI resolve). */
+#define VBAO_BUF_SLOT 7
+#define DDGI_BUF_SLOT 8
+#define RT_THICKNESS_BUF_SLOT 9
 
 /* Storage Buffers. */
 #define LIGHT_CULL_BUF_SLOT 0
@@ -304,6 +326,8 @@
 #define SHADOW_RENDER_MAP_BUF_SLOT 3
 #define SHADOW_PAGE_INFO_SLOT 4
 #define SHADOW_RENDER_VIEW_BUF_SLOT 5
+/* EEVEE Ray Portal / Picture-in-Picture buffer (avoids draw SSBO slots 8..11). */
+#define PORTAL_BUF_SLOT 12
 
 /* Only during pre-pass. */
 #define VELOCITY_OBJ_PREV_BUF_SLOT 0

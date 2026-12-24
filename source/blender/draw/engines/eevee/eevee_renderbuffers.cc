@@ -87,7 +87,7 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
 
   /* TODO(fclem): Make vector pass allocation optional if no TAA or motion blur is needed. */
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);
-  if (inst_.pipelines.has_raycast) {
+  if (inst_.pipelines.has_raycast || inst_.outline.enabled()) {
     raycast_depth_tx.acquire_2d(extent, raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
     object_id_tx.acquire_2d(extent, object_id_format, usage_attachment_read);
     prepass_normal_tx.acquire_2d(extent, prepass_normal_format, usage_attachment_read);
@@ -97,6 +97,19 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
     raycast_depth_tx.acquire_2d(int2(1), raycast_depth_format, GPU_TEXTURE_USAGE_SHADER_READ);
     object_id_tx.acquire_2d(int2(1), object_id_format, GPU_TEXTURE_USAGE_SHADER_READ);
     prepass_normal_tx.acquire_2d(int2(1), prepass_normal_format, GPU_TEXTURE_USAGE_SHADER_READ);
+  }
+
+  if (inst_.outline.enabled()) {
+    outline_color_tx.acquire_2d(
+        extent, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_attachment_read_write);
+    outline_info_tx.acquire_2d(
+        extent, gpu::TextureFormat::UINT_32_32_32_32, usage_attachment_read_write);
+  }
+  else {
+    outline_color_tx.acquire_2d(
+        int2(1), gpu::TextureFormat::SFLOAT_16_16_16_16, usage_attachment_read_write);
+    outline_info_tx.acquire_2d(
+        int2(1), gpu::TextureFormat::UINT_32_32_32_32, usage_attachment_read_write);
   }
 
   const bool do_motion_vectors_swizzle = vector_tx_format() == gpu::TextureFormat::SFLOAT_16_16;
@@ -139,6 +152,8 @@ void RenderBuffers::release()
   raycast_depth_tx.release();
   object_id_tx.release();
   prepass_normal_tx.release();
+  outline_color_tx.release();
+  outline_info_tx.release();
 
   cryptomatte_tx.release();
 

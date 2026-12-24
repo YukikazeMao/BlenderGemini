@@ -55,6 +55,8 @@ void node_eevee_specular(float4 diffuse,
     reflection_data.color = brdf * weight;
     reflection_data.N = N;
     reflection_data.roughness = roughness;
+    reflection_data.anisotropy = 0.0f;
+    reflection_data.tangent_angle = 0.0f;
   }
 
   ClosureReflection clearcoat_data;
@@ -66,6 +68,8 @@ void node_eevee_specular(float4 diffuse,
     clearcoat_data.color = brdf * weight;
     clearcoat_data.N = CN;
     clearcoat_data.roughness = clearcoat_roughness;
+    clearcoat_data.anisotropy = 0.0f;
+    clearcoat_data.tangent_angle = 0.0f;
   }
 
   if (use_clearcoat != 0.0f) {

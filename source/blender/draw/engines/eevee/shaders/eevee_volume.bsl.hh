@@ -12,6 +12,7 @@
 #include "eevee_light_eval.bsl.hh" /* IWYU pragma: export */
 #include "eevee_light_lib.bsl.hh"
 #include "eevee_light_shared.hh"
+#include "eevee_light_style_lib.bsl.hh"
 #include "eevee_lightprobe_volume.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
 #include "eevee_shadow.bsl.hh"
@@ -42,6 +43,7 @@ float3 volume_light(LightData light, const bool is_directional, LightVector lv)
       /* Modulate by light plane orientation / solid angle. */
       power *= saturate(dot(light.z_axis(), lv.L));
     }
+    power *= light_falloff_compensation(light, lv.dist);
   }
   return light.color * eevee::light::power_get(light, LIGHT_VOLUME) * power;
 }
@@ -120,6 +122,7 @@ struct Scatter {
   [[sampler(1)]] sampler3D extinction_history_tx;
   /* Alias of UnifiedVolumeProperties::in_extinction_img but as a sampler. */
   [[sampler(9), condition(use_volume_light)]] sampler3D extinction_tx;
+  [[sampler(LIGHT_COOKIE_TEX_SLOT)]] sampler2DArray cookie_tx;
 
   [[image(5, write, UFLOAT_11_11_10)]] image3D out_scattering_img;
   [[image(6, write, UFLOAT_11_11_10)]] image3D out_extinction_img;
@@ -175,7 +178,8 @@ struct LightEvalCtx {
       return float3(0);
     }
 
-    float3 Li = volume_light(light, is_directional, lv) * visibility;
+    float3 Li = volume_light(light, is_directional, lv) *
+                eevee::light::light_style_color(light, P, lv, srt.cookie_tx) * visibility;
 
     if (srt.constants.use_volume_light) [[static_branch]] {
       if (light.tilemap_index != LIGHT_NO_SHADOW) {

@@ -15,9 +15,15 @@
 #include "eevee_light.hh"
 
 #include "DNA_light_types.h"
+#include "DNA_node_types.h"
 #include "DNA_sdna_type_ids.hh"
 
+#include "BKE_image_gpu.hh"
 #include "BKE_light.h"
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
+#include "GPU_texture.hh"
 
 namespace blender::eevee {
 
@@ -49,6 +55,215 @@ static eLightType to_light_type(short blender_light_type,
 }
 
 /** \} */
+
+static float eval_light_scalar_socket(const bNodeSocket &sock, float fallback, int depth = 0)
+{
+  if (depth < 8) {
+    const Span<const bNodeSocket *> linked = sock.logically_linked_sockets();
+    if (!linked.is_empty()) {
+      const bNodeSocket *from_sock = linked[0];
+      const bNode &from_node = from_sock->owner_node();
+      if (from_node.type_legacy == SH_NODE_VALUE) {
+        return from_sock->default_value_typed<bNodeSocketValueFloat>()->value;
+      }
+      if (from_node.type_legacy == SH_NODE_LIGHT_FALLOFF && !from_node.input_sockets().is_empty()) {
+        return eval_light_scalar_socket(*from_node.input_sockets()[0], fallback, depth + 1);
+      }
+    }
+  }
+  if (sock.type == SOCK_FLOAT) {
+    return sock.default_value_typed<bNodeSocketValueFloat>()->value;
+  }
+  if (sock.type == SOCK_INT) {
+    return float(sock.default_value_typed<bNodeSocketValueInt>()->value);
+  }
+  return fallback;
+}
+
+static float3 eval_light_color_socket(const bNodeSocket &sock, float3 fallback, int depth = 0)
+{
+  if (depth < 8) {
+    const Span<const bNodeSocket *> linked = sock.logically_linked_sockets();
+    if (!linked.is_empty()) {
+      const bNodeSocket *from_sock = linked[0];
+      const bNode &from_node = from_sock->owner_node();
+      if (from_node.type_legacy == SH_NODE_RGB) {
+        const float *rgba = from_sock->default_value_typed<bNodeSocketValueRGBA>()->value;
+        return float3(rgba[0], rgba[1], rgba[2]);
+      }
+      if (from_node.type_legacy == SH_NODE_VALUE) {
+        return float3(from_sock->default_value_typed<bNodeSocketValueFloat>()->value);
+      }
+    }
+  }
+  if (sock.type == SOCK_RGBA) {
+    const float *rgba = sock.default_value_typed<bNodeSocketValueRGBA>()->value;
+    return float3(rgba[0], rgba[1], rgba[2]);
+  }
+  return fallback;
+}
+
+static float3 eval_light_vec3_socket(const bNodeSocket &sock, float3 fallback)
+{
+  if (sock.type == SOCK_VECTOR) {
+    const float *v = sock.default_value_typed<bNodeSocketValueVector>()->value;
+    return float3(v[0], v[1], v[2]);
+  }
+  return fallback;
+}
+
+static const bNode *find_active_light_output(const bNodeTree &ntree)
+{
+  const bNode *fallback = nullptr;
+  for (const bNode *node : ntree.all_nodes()) {
+    if (node->type_legacy != SH_NODE_OUTPUT_LIGHT || node->is_muted()) {
+      continue;
+    }
+    if (!ELEM(node->custom1, SHD_OUTPUT_ALL, SHD_OUTPUT_EEVEE)) {
+      continue;
+    }
+    if ((node->flag & NODE_DO_OUTPUT) != 0) {
+      if (node->custom1 == SHD_OUTPUT_EEVEE) {
+        return node;
+      }
+      fallback = node;
+    }
+    else if (fallback == nullptr) {
+      fallback = node;
+    }
+  }
+  return fallback;
+}
+
+static const bNode *find_upstream_node(const bNodeSocket &sock,
+                                       int16_t target_type,
+                                       const bNodeSocket **r_from_socket = nullptr,
+                                       int depth = 0)
+{
+  if (depth >= 8) {
+    return nullptr;
+  }
+  for (const bNodeSocket *from_sock : sock.logically_linked_sockets()) {
+    const bNode &from_node = from_sock->owner_node();
+    if (from_node.type_legacy == target_type && !from_node.is_muted()) {
+      if (r_from_socket != nullptr) {
+        *r_from_socket = from_sock;
+      }
+      return &from_node;
+    }
+    for (const bNodeSocket *in_sock : from_node.input_sockets()) {
+      if (!in_sock->is_available()) {
+        continue;
+      }
+      if (const bNode *found = find_upstream_node(*in_sock, target_type, r_from_socket, depth + 1))
+      {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+static void eval_light_nodetree(const blender::Light *la,
+                                float3 &inout_color,
+                                float &inout_falloff,
+                                int &inout_style_mode,
+                                float4 &inout_params0,
+                                float4 &inout_params1,
+                                float4 &inout_tex_offset,
+                                float4 &inout_tex_rot,
+                                float4 &inout_tex_scale,
+                                blender::Image *&inout_style_image)
+{
+  if (la->nodetree == nullptr) {
+    return;
+  }
+  la->nodetree->ensure_topology_cache();
+
+  const bNode *output = find_active_light_output(*la->nodetree);
+  if (output == nullptr || output->input_sockets().is_empty()) {
+    return;
+  }
+
+  const bNode *emission = find_upstream_node(*output->input_sockets()[0], SH_NODE_EMISSION);
+  if (emission == nullptr || emission->input_sockets().size() < 2) {
+    return;
+  }
+
+  const bNodeSocket &emission_color_sock = *emission->input_sockets()[0];
+  const bNodeSocket &emission_strength_sock = *emission->input_sockets()[1];
+
+  /* Connecting ShaderNodeLightFalloff to Emission -> Strength controls EEVEE distance falloff. */
+  const bNodeSocket *falloff_out_sock = nullptr;
+  if (find_upstream_node(emission_strength_sock, SH_NODE_LIGHT_FALLOFF, &falloff_out_sock) !=
+          nullptr &&
+      falloff_out_sock != nullptr)
+  {
+    const int out_index = falloff_out_sock->index();
+    if (out_index == 2) {
+      /* Constant output: disable inverse-square distance attenuation. */
+      inout_falloff = 0.0f;
+    }
+    else if (out_index == 1) {
+      /* Linear output: softer half-attenuation profile. */
+      inout_falloff = math::min(inout_falloff, 0.5f);
+    }
+  }
+
+  /* Connecting ShaderNodeLightProjection to Emission -> Color enables stylized projection. */
+  if (const bNode *proj = find_upstream_node(emission_color_sock, SH_NODE_LIGHT_PROJECTION)) {
+    const Span<const bNodeSocket *> inputs = proj->input_sockets();
+    if (inputs.size() >= 8) {
+      const bool has_linked_color = inputs[0]->is_logically_linked() &&
+                                    (find_upstream_node(*inputs[0], SH_NODE_RGB) == nullptr);
+      if (has_linked_color) {
+        /* Color input is driven by upstream shader/texture nodes: bake full light node tree. */
+        inout_style_mode = LA_STYLE_NONE;
+        inout_style_image = nullptr;
+        return;
+      }
+      inout_color *= eval_light_color_socket(*inputs[0], float3(1.0f));
+      inout_style_mode = std::clamp(int(proj->custom1), int(LA_STYLE_IMAGE), int(LA_STYLE_RAIN));
+      const float scale = math::max(eval_light_scalar_socket(*inputs[2], 1.0f), 0.01f);
+      const float blend = math::clamp(eval_light_scalar_socket(*inputs[3], 1.0f), 0.0f, 1.0f);
+      const float coverage = math::clamp(eval_light_scalar_socket(*inputs[4], 0.5f), 0.0f, 1.0f);
+      const float softness = math::clamp(eval_light_scalar_socket(*inputs[5], 0.35f), 0.0f, 1.0f);
+      const float phase = eval_light_scalar_socket(*inputs[6], 0.0f);
+      const float dispersion = math::clamp(
+          eval_light_scalar_socket(*inputs[7], 0.25f), 0.0f, 1.0f);
+      const uint style_flag = uint(proj->custom2) &
+                              uint(LA_STYLE_INVERT | LA_STYLE_WORLD_SPACE);
+
+      inout_params0 = float4(scale, blend, softness, coverage);
+      inout_params1 = float4(phase, dispersion, uint_as_float(style_flag), inout_params1.w);
+      inout_style_image = (inout_style_mode == LA_STYLE_IMAGE) ?
+                              reinterpret_cast<blender::Image *>(proj->id) :
+                              nullptr;
+
+      /* Parse upstream ShaderNodeMapping and ShaderNodeTexCoord on Vector input. */
+      const bNodeSocket &vec_sock = *inputs[1];
+      if (const bNode *mapping = find_upstream_node(vec_sock, SH_NODE_MAPPING)) {
+        const Span<const bNodeSocket *> m_in = mapping->input_sockets();
+        if (m_in.size() >= 4) {
+          const float3 loc = eval_light_vec3_socket(*m_in[1], float3(0.0f));
+          const float3 rot = eval_light_vec3_socket(*m_in[2], float3(0.0f));
+          const float3 scl = eval_light_vec3_socket(*m_in[3], float3(1.0f));
+          inout_tex_offset = float4(loc.x, loc.y, loc.z, float(mapping->custom1));
+          inout_tex_rot = float4(rot.x, rot.y, rot.z, 0.0f);
+          inout_tex_scale = float4(scl.x, scl.y, scl.z, 1.0f);
+        }
+      }
+      const bNodeSocket *tc_out_sock = nullptr;
+      if (find_upstream_node(vec_sock, SH_NODE_TEX_COORD, &tc_out_sock) != nullptr &&
+          tc_out_sock != nullptr)
+      {
+        /* Store Texture Coordinate output index + 1 in style_tex_scale.w (0=default, 1=Gen,
+         * 2=Normal, 3=UV, 4=Object). */
+        inout_tex_scale.w = float(tc_out_sock->index() + 1);
+      }
+    }
+  }
+}
 
 /* -------------------------------------------------------------------- */
 /** \name Light Object
@@ -86,6 +301,55 @@ void Light::sync(ShadowModule &shadows,
 
   this->object_to_world = object_to_world;
 
+  const bool allow_proj = (U.gemini_compat_flags & USER_GEMINI_DISABLE_LIGHT_PROJ) == 0;
+  this->falloff_strength = (allow_proj && (la->mode & LA_USE_CUSTOM_FALLOFF)) ?
+                               math::clamp(la->falloff_strength, 0.0f, 1.0f) :
+                               1.0f;
+  this->falloff_ref_distance = math::max(la->falloff_ref_distance, 0.01f);
+  /* Light projection / cookie styles are driven exclusively by ShaderNodeLightProjection
+   * in the light's shader node tree to avoid Light-panel vs. Shader-node conflicts. */
+  this->style_mode = LA_STYLE_NONE;
+  this->style_cookie_layer = -1;
+  this->style_params0 = float4(1.0f, 1.0f, 0.35f, 0.5f);
+  this->style_params1 = float4(0.0f, 0.25f, 0.0f, math::max(la->indirect_fac, 0.0f));
+  this->style_tex_offset = float4(0.0f);
+  this->style_tex_rot = float4(0.0f);
+  this->style_tex_scale = float4(1.0f, 1.0f, 1.0f, 0.0f);
+  this->style_image = nullptr;
+  this->style_nodetree = nullptr;
+  this->style_nodetree_name = nullptr;
+  this->style_light_uid = 0;
+
+  if (allow_proj) {
+    eval_light_nodetree(la,
+                        this->color,
+                        this->falloff_strength,
+                        this->style_mode,
+                        this->style_params0,
+                        this->style_params1,
+                        this->style_tex_offset,
+                        this->style_tex_rot,
+                        this->style_tex_scale,
+                        this->style_image);
+    if (this->style_mode == LA_STYLE_NONE && la->nodetree != nullptr) {
+      la->nodetree->ensure_topology_cache();
+      if (const bNode *output = find_active_light_output(*la->nodetree)) {
+        if (!output->input_sockets().is_empty() &&
+            output->input_sockets()[0]->is_logically_linked())
+        {
+          this->style_nodetree = la->nodetree;
+          this->style_nodetree_name = la->id.name;
+          const blender::Light *orig_la = DEG_get_original(la);
+          uint64_t uid = (orig_la != nullptr) ? orig_la->id.session_uid : 0;
+          if (uid == 0) {
+            uid = uint64_t(uintptr_t(la));
+          }
+          this->style_light_uid = uid;
+        }
+      }
+    }
+  }
+
   shape_parameters_set(
       la, scale, object_to_world.z_axis(), threshold, shadows.get_data().use_jitter);
 
@@ -121,6 +385,7 @@ void Light::sync(ShadowModule &shadows,
 
   this->light_set_membership = uint64_to_uint2(light_set_membership);
   this->shadow_set_membership = uint64_to_uint2(shadow_set_membership);
+
   this->initialized = true;
 }
 
@@ -167,7 +432,14 @@ float Light::attenuation_radius_get(const blender::Light *la,
   /* Compute the distance (using the inverse square law)
    * at which the light power reaches the light_threshold. */
   /* TODO take area light scale into account. */
-  return sqrtf(light_power / light_threshold);
+  float radius = sqrtf(light_power / light_threshold);
+  const float eff_falloff = math::clamp(this->falloff_strength, 0.0f, 1.0f);
+  if (eff_falloff < 0.999f && light_power > 0.0f) {
+    /* Expand automatic culling radius smoothly when inverse-square falloff is reduced/disabled. */
+    radius = (eff_falloff < 0.05f) ? math::max(radius, 500.0f) :
+                                     math::min(radius / math::max(eff_falloff, 0.05f), 500.0f);
+  }
+  return radius;
 }
 
 void Light::shape_parameters_set(const blender::Light *la,
@@ -195,7 +467,11 @@ void Light::shape_parameters_set(const blender::Light *la,
     l_local.local.influence_radius_invsqr_volume = safe_rcp(square(influence_radius_volume));
     /* TODO(fclem): This is just duplicating a member for local lights. */
     this->clip_far = float_as_int(l_local.local.influence_radius_max);
-    this->clip_near = float_as_int(l_local.local.influence_radius_max / 4000.0f);
+    float near_dist = l_local.local.influence_radius_max / 4000.0f;
+    if (((la->mode & LA_CUSTOM_ATTENUATION) == 0) && (this->falloff_strength < 0.999f)) {
+      near_dist = min(near_dist, 0.05f);
+    }
+    this->clip_near = float_as_int(near_dist);
   }
 
   float trace_scaling_fac = (use_jitter && (la->mode & LA_SHADOW_JITTER)) ?
@@ -356,6 +632,15 @@ LightModule::~LightModule()
   for (Light &light : light_map_.values()) {
     light.shadow_discard_safe(inst_.shadows);
   }
+  for (gpu::Texture *tex : cookie_src_textures_) {
+    GPU_texture_free(tex);
+  }
+  cookie_src_textures_.clear();
+  cookie_bake_items_.clear();
+  for (LightBakeEntry &entry : node_cookie_gpumats_.values()) {
+    GPU_material_free(&entry.gpumaterials);
+  }
+  node_cookie_gpumats_.clear();
 };
 
 void LightModule::add_world_sun_light(const ObjectKey &key, bool use_diffuse, bool use_glossy)
@@ -394,6 +679,15 @@ void LightModule::add_world_sun_light(const ObjectKey &key, bool use_diffuse, bo
 
 void LightModule::begin_sync()
 {
+  if (!cookie_dummy_tx_.is_valid()) {
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    cookie_dummy_tx_.ensure_2d_array(
+        gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1), 1, GPU_TEXTURE_USAGE_SHADER_READ, white);
+  }
+  if (cookie_atlas_bind_ == nullptr) {
+    cookie_atlas_bind_ = cookie_dummy_tx_.gpu_texture();
+  }
+
   if (assign_if_different(use_scene_lights_, inst_.use_scene_lights())) {
     if (inst_.is_viewport()) {
       /* Catch lookdev viewport properties updates. */
@@ -447,7 +741,13 @@ void LightModule::sync_light(const ObjectRef &ob_ref)
   ResourceHandleRange handle = inst_.manager->unique_handle(ob_ref);
   inst_.manager->extract_all_object_attributes(handle, ob_ref);
   light.resource_id = handle.index();
-  if (inst_.get_recalc_flags(ob_ref) != 0 || !light.initialized) {
+  if (inst_.get_recalc_flags(ob_ref) != 0 || !light.initialized || la.nodetree != nullptr) {
+    if (inst_.get_recalc_flags(ob_ref) != 0) {
+      light.style_nodetree_dirty = true;
+      if (inst_.is_viewport()) {
+        inst_.sampling.reset();
+      }
+    }
     light.initialized = true;
     light.sync(inst_.shadows,
                ob_ref.object_to_world(),
@@ -477,24 +777,157 @@ void LightModule::end_sync()
   int local_lights_idx = sun_lights_len_;
 
   /* Fill GPU data with scene data. */
+  for (gpu::Texture *tex : cookie_src_textures_) {
+    GPU_texture_free(tex);
+  }
+  cookie_src_textures_.clear();
+  cookie_bake_items_.clear();
+  cookie_has_layers_ = false;
+  cookie_pack_pending_ = false;
+  cookie_bake_pending_ = false;
+  Vector<blender::Image *> cookie_images;
+
   auto it_end = light_map_.items().end();
   for (auto it = light_map_.items().begin(); it != it_end; ++it) {
     Light &light = (*it).value;
     /* Do not discard casters in baking mode. See WORKAROUND in `surfels_create`. */
     if (!light.used && !inst_.is_baking()) {
+      if (light.style_light_uid != 0) {
+        if (LightBakeEntry *entry = node_cookie_gpumats_.lookup_ptr(light.style_light_uid)) {
+          GPU_material_free(&entry->gpumaterials);
+          node_cookie_gpumats_.remove(light.style_light_uid);
+        }
+      }
       light_map_.remove(it);
       continue;
+    }
+
+    light.style_cookie_layer = -1;
+    std::unique_ptr<CookieBakeItem> pending_bake;
+    if (light.style_mode == LIGHT_STYLE_IMAGE && light.style_image != nullptr) {
+      int64_t existing_idx = cookie_images.first_index_of_try(light.style_image);
+      if (existing_idx >= 0) {
+        light.style_cookie_layer = int(existing_idx);
+      }
+      else if (cookie_images.size() < LIGHT_COOKIE_MAX_LAYERS) {
+        gpu::Texture *src_tex = BKE_image_acquire_gpu_texture(light.style_image, nullptr);
+        if (src_tex != nullptr) {
+          light.style_cookie_layer = int(cookie_images.size());
+          cookie_images.append(light.style_image);
+          cookie_src_textures_.append(src_tex);
+        }
+      }
+    }
+    else if (light.style_mode == LA_STYLE_NONE && light.style_nodetree != nullptr &&
+             light.style_light_uid != 0)
+    {
+      LightBakeEntry &entry = node_cookie_gpumats_.lookup_or_add_default(light.style_light_uid);
+      if (light.style_nodetree_dirty || entry.last_nodetree != light.style_nodetree) {
+        GPU_material_free(&entry.gpumaterials);
+        entry.last_nodetree = light.style_nodetree;
+      }
+      light.style_nodetree_dirty = false;
+
+      GPUMaterial *gpumat = inst_.shaders.light_shader_get(
+          light.style_nodetree_name, light.style_nodetree, &entry.gpumaterials, false);
+      if (gpumat != nullptr && GPU_material_status(gpumat) == GPU_MAT_SUCCESS) {
+        light.style_mode = LA_STYLE_IMAGE;
+        light.style_params0 = float4(1.0f, 1.0f, 0.0f, 0.5f);
+        light.style_params1 = float4(
+            0.0f, 0.25f, uint_as_float(LIGHT_STYLE_FLAG_NO_BORDER_FADE), light.style_params1.w);
+        light.style_tex_offset = float4(0.0f);
+        light.style_tex_rot = float4(0.0f);
+        light.style_tex_scale = float4(1.0f, 1.0f, 1.0f, 0.0f);
+
+        pending_bake = std::make_unique<CookieBakeItem>();
+        pending_bake->gpumat = gpumat;
+        if (is_spot_light(light.type)) {
+          pending_bake->light_bake_type = 0;
+          pending_bake->spot_tan = light.spot.spot_tan;
+        }
+        else if (is_point_light(light.type)) {
+          pending_bake->light_bake_type = 1;
+        }
+        else {
+          pending_bake->light_bake_type = 2;
+        }
+      }
     }
 
     int dst_idx = is_sun_light(light.type) ? sun_lights_idx++ : local_lights_idx++;
     /* Put all light data into global data SSBO. */
     light_buf_[dst_idx] = light;
 
+    if (pending_bake != nullptr &&
+        (cookie_src_textures_.size() + cookie_bake_items_.size()) < LIGHT_COOKIE_MAX_LAYERS)
+    {
+      pending_bake->layer = dst_idx; /* Temporarily store dst_idx; resolved below. */
+      cookie_bake_items_.append(std::move(pending_bake));
+    }
+
     /* Untag for next sync. */
     light.used = false;
   }
+
+  for (int i : cookie_bake_items_.index_range()) {
+    CookieBakeItem &item = *cookie_bake_items_[i];
+    const int dst_idx = item.layer;
+    item.layer = int(cookie_src_textures_.size()) + i;
+    light_buf_[dst_idx].style_cookie_layer = item.layer;
+  }
+
   /* This scene data buffer is then immutable after this point. */
   light_buf_.push_update();
+
+  const int total_cookie_layers = int(cookie_src_textures_.size() + cookie_bake_items_.size());
+  if (total_cookie_layers > 0) {
+    const int cookie_mip_len = int(std::floor(std::log2(float(LIGHT_COOKIE_ATLAS_RES)))) + 1;
+    cookie_atlas_tx_.ensure_2d_array(gpu::TextureFormat::SFLOAT_16_16_16_16,
+                                     int2(LIGHT_COOKIE_ATLAS_RES),
+                                     total_cookie_layers,
+                                     GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_SHADER_WRITE |
+                                         GPU_TEXTURE_USAGE_ATTACHMENT,
+                                     nullptr,
+                                     cookie_mip_len);
+    if (!cookie_src_textures_.is_empty()) {
+      cookie_pack_ps_.init();
+      const int3 dispatch_size(divide_ceil_u(LIGHT_COOKIE_ATLAS_RES, LIGHT_COOKIE_PACK_GROUP_SIZE),
+                               divide_ceil_u(LIGHT_COOKIE_ATLAS_RES, LIGHT_COOKIE_PACK_GROUP_SIZE),
+                               1);
+      for (int layer : cookie_src_textures_.index_range()) {
+        auto &sub = cookie_pack_ps_.sub("PackLayer");
+        sub.shader_set(inst_.shaders.static_shader_get(LIGHT_COOKIE_PACK));
+        sub.bind_texture(
+            "src_tx", cookie_src_textures_[layer], GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
+        sub.bind_image("dst_tx", &cookie_atlas_tx_);
+        sub.push_constant("dst_layer", layer);
+        sub.dispatch(dispatch_size);
+      }
+      cookie_pack_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+      cookie_pack_pending_ = true;
+    }
+    if (!cookie_bake_items_.is_empty()) {
+      for (auto &item : cookie_bake_items_) {
+        PassSimple &pass = item->pass;
+        pass.init();
+        pass.state_set(DRW_STATE_WRITE_COLOR);
+        pass.material_set(*inst_.manager, item->gpumat, false, inst_.anisotropic_filtering);
+        pass.push_constant("light_bake_type", item->light_bake_type);
+        pass.push_constant("light_bake_spot_tan", item->spot_tan);
+        pass.push_constant("light_bake_res", LIGHT_COOKIE_ATLAS_RES);
+        pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+        pass.bind_resources(inst_.uniform_data);
+        pass.bind_resources(inst_.sampling);
+        pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+      }
+      cookie_bake_pending_ = true;
+    }
+    cookie_has_layers_ = true;
+  }
+  cookie_atlas_bind_ = (cookie_has_layers_ && cookie_atlas_tx_.is_valid()) ?
+                           cookie_atlas_tx_.gpu_texture() :
+                           cookie_dummy_tx_.gpu_texture();
 
   /* If exceeding the limit, just trim off the excess to avoid glitchy rendering. */
   if (sun_lights_len_ + local_lights_len_ > CULLING_MAX_ITEM) {
@@ -669,6 +1102,29 @@ void LightModule::set_view(View &view, const int2 extent)
   culling_data_buf_.visible_count = 0;
   culling_data_buf_.view_is_flipped = view.is_inverted();
   culling_data_buf_.push_update();
+
+  bool cookie_updated = false;
+  if (cookie_pack_pending_) {
+    inst_.manager->submit(cookie_pack_ps_);
+    cookie_pack_pending_ = false;
+    cookie_updated = true;
+  }
+  if (cookie_bake_pending_) {
+    for (auto &item : cookie_bake_items_) {
+      item->fb.ensure(GPU_ATTACHMENT_NONE,
+                      GPU_ATTACHMENT_TEXTURE_LAYER(cookie_atlas_tx_, item->layer));
+      item->fb.bind();
+      GPU_viewport(0, 0, LIGHT_COOKIE_ATLAS_RES, LIGHT_COOKIE_ATLAS_RES);
+      inst_.manager->submit(item->pass, view);
+    }
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
+    cookie_bake_pending_ = false;
+    cookie_updated = true;
+  }
+  if (cookie_updated && cookie_atlas_tx_.is_valid()) {
+    GPU_texture_update_mipmap_chain(cookie_atlas_tx_.gpu_texture());
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
+  }
 
   inst_.manager->submit(culling_ps_, view);
   inst_.manager->submit(update_ps_, view);

@@ -377,14 +377,17 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[SOCK_COAT_NORMAL_ID].link);
   }
 
-#if 0 /* Not used at the moment. */
   /* Tangents */
-  if (!in[SOCK_TANGENT_ID].link) {
-    GPUNodeLink *orco = GPU_attribute(CD_ORCO, "");
+  if (!in[SOCK_TANGENT_ID].link && in[SOCK_ANISOTROPIC_ID].socket_not_zero()) {
+    GPUNodeLink *orco = GPU_attribute(mat, CD_ORCO, "");
     GPU_link(mat, "tangent_orco_z", orco, &in[SOCK_TANGENT_ID].link);
-    GPU_link(mat, "node_tangent", in[SOCK_TANGENT_ID].link, GPU_kernel_globals(), GPU_shading_data(), &in[SOCK_TANGENT_ID].link);
+    GPU_link(mat,
+             "node_tangent",
+             in[SOCK_TANGENT_ID].link,
+             GPU_kernel_globals(),
+             GPU_shading_data(),
+             &in[SOCK_TANGENT_ID].link);
   }
-#endif
 
   bool use_diffuse = in[SOCK_SHEEN_WEIGHT_ID].socket_not_zero() ||
                      (in[SOCK_METALLIC_ID].socket_not_one() &&
@@ -400,7 +403,7 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
    * 1/(4pi) (e.g., SHD_SUBSURFACE_RANDOM_WALK_LEGACY) */
   GPUNodeLink *subsurface_random_walk_radius_scale = nullptr;
   float random_walk_scale = 1.0f;
-  if (node->custom2 == SHD_SUBSURFACE_RANDOM_WALK) {
+  if (ELEM(node->custom2, SHD_SUBSURFACE_RANDOM_WALK, SHD_SUBSURFACE_RT_THICKNESS)) {
     random_walk_scale = 4.0f * M_PI;
   }
   subsurface_random_walk_radius_scale = GPU_constant(&random_walk_scale);
@@ -414,6 +417,9 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
   }
   if (use_subsurf && in[SOCK_THIN_WALL_ID].socket_not_one()) {
     flag |= GPU_MATFLAG_SUBSURFACE;
+    if (node->custom2 == SHD_SUBSURFACE_RT_THICKNESS) {
+      flag |= GPU_MATFLAG_SUBSURFACE_RT_THICKNESS;
+    }
   }
   if (use_transparency) {
     flag |= GPU_MATFLAG_TRANSPARENT;
@@ -438,6 +444,8 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
   /* Multiscatter GGX can tint the reflection lobe. See `bsdf_lut`. */
   specular_might_be_tinted |= (refraction_might_be_tinted &&
                                node->custom1 == SHD_GLOSSY_MULTI_GGX);
+  /* Anisotropic reflection stores anisotropy and tangent angle in GBUF_REFLECTION data1.yz. */
+  specular_might_be_tinted |= in[SOCK_ANISOTROPIC_ID].socket_not_zero();
 
   if (specular_might_be_tinted) {
     /* Specular reflection. */

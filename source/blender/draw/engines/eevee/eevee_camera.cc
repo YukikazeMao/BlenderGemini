@@ -164,6 +164,70 @@ static float panoramic_front_face_extent_get(const CameraData &cam)
   }
 }
 
+static void camera_eval_brown_conrady(const blender::Camera *cam,
+                                      float4 &r_k,
+                                      float4 &r_p,
+                                      float &r_auto_overscan)
+{
+  r_k = float4(0.0f);
+  r_p = float4(0.0f, 0.0f, 1.0f, 1.0f);
+  r_auto_overscan = 0.0f;
+
+  if (cam == nullptr || !cam->brown_conrady_enable || cam->type != CAM_PERSP) {
+    return;
+  }
+
+  const float strength = cam->brown_conrady_strength;
+  const float k1 = cam->brown_conrady_k1;
+  const float k2 = cam->brown_conrady_k2;
+  const float k3 = cam->brown_conrady_k3;
+  const float p1 = cam->brown_conrady_p1;
+  const float p2 = cam->brown_conrady_p2;
+  const float squeeze = math::max(cam->brown_conrady_squeeze, 0.25f);
+
+  /* Film pass maps from distorted sensor UV back to undistorted pinhole render buffer UV,
+   * so negate radial coefficients so k1 < 0 produces outward barrel distortion and k1 > 0
+   * produces inward pincushion distortion. */
+  const float inv_k1 = -k1 * strength;
+  const float inv_k2 = -k2 * strength;
+  const float inv_k3 = -k3 * strength;
+  const float inv_p1 = -p1 * strength;
+  const float inv_p2 = -p2 * strength;
+
+  const bool is_identity = (math::abs(inv_k1) < 1e-6f && math::abs(inv_k2) < 1e-6f &&
+                            math::abs(inv_k3) < 1e-6f && math::abs(inv_p1) < 1e-6f &&
+                            math::abs(inv_p2) < 1e-6f && math::abs(squeeze - 1.0f) < 1e-6f);
+  if (is_identity) {
+    return;
+  }
+
+  float fit_scale = 1.0f;
+  /* Evaluate maximum coordinate expansion at the 16:9 corner (r^2 ~ 2.0 .. 3.8). */
+  const float corner_r2 = 2.8f;
+  const float corner_radial = 1.0f + inv_k1 * corner_r2 + inv_k2 * (corner_r2 * corner_r2) +
+                              inv_k3 * (corner_r2 * corner_r2 * corner_r2);
+  const float eff_p = (math::abs(inv_p1) + math::abs(inv_p2)) * 3.2f;
+  if (cam->brown_conrady_autofit) {
+    if (corner_radial > 1.0f || eff_p > 0.0f) {
+      fit_scale = 1.0f / math::max(1.0f, corner_radial + eff_p);
+    }
+    else if (corner_radial < 1.0f) {
+      fit_scale = math::clamp(1.0f / math::max(0.35f, 1.0f + inv_k1 * 1.15f), 0.4f, 1.0f);
+    }
+  }
+  else {
+    /* When Auto-Fit is off, automatically request EEVEE overscan so barrel/tangential corners are
+     * filled with real rasterized 3D geometry without cropping FOV. */
+    const float needed_extent = math::max(1.0f, corner_radial + eff_p);
+    if (needed_extent > 1.0f) {
+      r_auto_overscan = math::clamp((needed_extent - 1.0f) * 0.55f, 0.0f, 0.45f);
+    }
+  }
+
+  r_k = float4(inv_k1, inv_k2, inv_k3, 1.0f);
+  r_p = float4(inv_p1, inv_p2, squeeze, fit_scale);
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Camera
  * \{ */
@@ -225,6 +289,13 @@ void Camera::init()
   if ((inst_.scene->eevee.flag & SCE_EEVEE_OVERSCAN) && (inst_.drw_view || inst_.render)) {
     overscan = inst_.scene->eevee.overscan / 100.0f;
   }
+  if (camera_eval && camera_eval->type == OB_CAMERA && (inst_.drw_view || inst_.render)) {
+    const blender::Camera *cam = reinterpret_cast<const blender::Camera *>(camera_eval->data);
+    float4 bc_k, bc_p;
+    float auto_overscan = 0.0f;
+    camera_eval_brown_conrady(cam, bc_k, bc_p, auto_overscan);
+    overscan = math::max(overscan, auto_overscan);
+  }
   overscan_changed_ = assign_if_different(overscan_, overscan);
   camera_changed_ = assign_if_different(last_camera_object_, inst_.camera_orig_object);
 }
@@ -277,6 +348,8 @@ void Camera::sync()
     data.fisheye_polynomial_bias = 0.0f;
     data.fisheye_polynomial_coefficients = float4(0.0f);
     data.central_cylindrical_range = float4(0.0f);
+    data.brown_conrady_k = float4(0.0f);
+    data.brown_conrady_p = float4(0.0f, 0.0f, 1.0f, 1.0f);
     data.equirect_bias = float2(0.0f);
     data.equirect_scale = float2(0.0f);
     data.uv_scale = float2(1.0f);
@@ -364,6 +437,8 @@ void Camera::sync()
         -cam->central_cylindrical_range_u_max,
         cam->central_cylindrical_range_v_min / cam->central_cylindrical_radius,
         cam->central_cylindrical_range_v_max / cam->central_cylindrical_radius);
+    float bc_auto_overscan = 0.0f;
+    camera_eval_brown_conrady(cam, data.brown_conrady_k, data.brown_conrady_p, bc_auto_overscan);
     int render_width, render_height;
     BKE_render_resolution(&inst_.scene->r, false, &render_width, &render_height);
     const float fit_xratio = float(render_width) * inst_.scene->r.xasp;
@@ -390,6 +465,8 @@ void Camera::sync()
     data.fisheye_polynomial_bias = 0.0f;
     data.fisheye_polynomial_coefficients = float4(0.0f);
     data.central_cylindrical_range = float4(0.0f);
+    data.brown_conrady_k = float4(0.0f);
+    data.brown_conrady_p = float4(0.0f, 0.0f, 1.0f, 1.0f);
     data.equirect_bias = float2(0.0f);
     data.equirect_scale = float2(0.0f);
     data.equirect_scale_inv = float2(0.0f);

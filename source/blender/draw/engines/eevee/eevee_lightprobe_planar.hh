@@ -34,6 +34,7 @@ class PlanarProbeModule {
   friend class Instance;
   friend class HiZBuffer;
   friend class PlanarProbePipeline;
+  friend class PortalModule;
 
  private:
   Instance &inst_;

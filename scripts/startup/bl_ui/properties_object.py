@@ -629,6 +629,30 @@ class OBJECT_PT_shadow_terminator(ObjectButtonsPanel, Panel):
             flow.prop(ob, "shadow_terminator_shading_offset", text="Shading Offset")
 
 
+class OBJECT_PT_ray_portal(ObjectButtonsPanel, Panel):
+    bl_label = "EEVEE 光线传送门 / PiP"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return (ob and ob.type in {'MESH', 'CURVE', 'SURFACE', 'META', 'FONT'}) and (
+            context.engine in cls.COMPAT_ENGINES
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        ob = context.object
+
+        col = layout.column()
+        col.prop(ob, "portal_target", text="目标摄像机/物体")
+        sub = col.column()
+        sub.active = ob.portal_target is not None
+        sub.prop(ob, "portal_fov_scale", text="FOV 缩放")
+
+
 class OBJECT_PT_animation(ObjectButtonsPanel, PropertiesAnimationMixin, PropertyPanel, Panel):
     _animated_id_context_property = "object"
 
@@ -662,6 +686,7 @@ classes = (
     OBJECT_PT_shadow_linking,
     OBJECT_PT_shadow_terminator,
     OBJECT_PT_visibility,
+    OBJECT_PT_ray_portal,
     OBJECT_PT_lineart,
     OBJECT_PT_animation,
     OBJECT_PT_custom_props,

@@ -389,12 +389,14 @@ void RayTraceModule::sync()
     pass.bind_image("closure0_img", &fast_gi_scan_output_tx_[0]);
     pass.bind_image("closure1_img", &fast_gi_scan_output_tx_[1]);
     pass.bind_image("closure2_img", &fast_gi_scan_output_tx_[2]);
+    pass.bind_image("fast_gi_visibility_img", &fast_gi_visibility_tx_);
     pass.bind_ssbo("tiles_coord_buf", &fast_gi_denoise_tiles_buf_);
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.sampling);
     pass.bind_resources(inst_.gbuffer);
     pass.bind_resources(inst_.volume_probes);
     pass.bind_resources(inst_.sphere_probes);
+    inst_.vbao.bind_resources(pass);
     pass.dispatch(fast_gi_denoise_dispatch_buf_);
     /* Can either be loaded by another denoising stage or by combined pass as texture. */
     pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
@@ -610,6 +612,11 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
       }
       for (int i : IndexRange(3)) {
         fast_gi_scan_output_tx_[i] = result.closures[i];
+      }
+      if (fast_gi_visibility_tx_.ensure_2d(
+              gpu::TextureFormat::SFLOAT_16, inst_.film.render_extent_get(), usage_rw))
+      {
+        fast_gi_visibility_tx_.clear(float4(1.0f));
       }
 
       fast_gi_tracing_dispatch_buf_.clear_to_zero();

@@ -66,6 +66,10 @@ struct [[host_shared]] CameraData {
   float fisheye_lens;
   float4 fisheye_polynomial_coefficients;
   float4 central_cylindrical_range;
+  /** Brown-Conrady lens distortion: xyz = (k1, k2, k3), w = enabled (1.0 or 0.0). */
+  float4 brown_conrady_k;
+  /** Brown-Conrady lens distortion: xy = (p1, p2), z = anamorphic_squeeze, w = fit_scale. */
+  float4 brown_conrady_p;
   float2 fisheye_sensor;
   float fisheye_polynomial_bias;
   float panoramic_view_overscan;

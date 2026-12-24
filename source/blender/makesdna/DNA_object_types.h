@@ -669,6 +669,11 @@ struct Object {
   /** Irradiance caches baked for this object (light-probes only). */
   struct LightProbeObjectCache *lightprobe_cache = nullptr;
 
+  /** EEVEE Picture-in-Picture / Ray Portal target camera or transform object. */
+  struct Object *portal_target = nullptr;
+  float portal_fov_scale = 1.0f;
+  int _pad_portal = 0;
+
   bke::ObjectRuntime *runtime = nullptr;
 
 #ifdef __cplusplus

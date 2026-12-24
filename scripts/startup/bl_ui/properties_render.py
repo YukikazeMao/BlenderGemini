@@ -2,7 +2,10 @@
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-from bpy.types import Panel
+import os
+import bpy
+from bpy.props import EnumProperty, StringProperty
+from bpy.types import Menu, Operator, Panel
 from bpy.app.translations import contexts as i18n_contexts
 from bl_ui.properties_grease_pencil_common import GreasePencilSimplifyPanel
 from bl_ui.space_view3d import (
@@ -46,6 +49,9 @@ class RENDER_PT_context(Panel):
 
         if rd.has_multiple_engines:
             layout.prop(rd, "engine", text="Render Engine")
+
+        row = layout.row(align=True)
+        row.operator("render.cli_render_animation", text="Command Line Render Animation", icon='CONSOLE')
 
 
 class RENDER_PT_color_management(RenderButtonsPanel, Panel):
@@ -243,6 +249,142 @@ class RENDER_PT_color_management_white_balance(RenderButtonsPanel, Panel):
         col = layout.column()
         col.prop(view, "white_balance_temperature")
         col.prop(view, "white_balance_tint")
+
+
+_CUSTOM_LUT_EXTS = {".cube", ".3dl", ".csp", ".spi3d", ".png", ".exr", ".tif", ".tiff", ".tga"}
+_CUSTOM_LUT_NICE_NAMES = {
+    "kodak_2383_constlmap": "Kodak 2383 Cinema Print",
+    "kodak_2393_constlmap": "Kodak 2393 Cinema Print",
+    "fuji_3510_constlmap": "Fujifilm 3510 Cinema Print",
+    "fuji_3513_constlmap": "Fujifilm 3513 Cinema Print",
+    "kodak_ektar_100": "Kodak Ektar 100",
+    "kodak_portra_400_nc": "Kodak Portra 400 NC",
+    "kodak_tri-x_400": "Kodak Tri-X 400 (B&W)",
+    "fuji_superia_200": "Fujifilm Superia 200",
+    "fuji_400h": "Fujifilm Pro 400H",
+    "fuji_velvia_50": "Fujifilm Velvia 50",
+    "fuji_provia_100f": "Fujifilm Provia 100F",
+    "fuji_xtrans_iii_classic_chrome": "Fuji Classic Chrome",
+    "fuji_neopan_acros_100": "Fuji Neopan Acros 100 (B&W)",
+    "agfa_precisa_100": "Agfa Precisa 100",
+    "polaroid_px-100uv+_warm": "Polaroid PX-100UV+ Warm",
+    "polaroid_px-100uv+_cold": "Polaroid PX-100UV+ Cold",
+}
+
+
+def _iter_custom_lut_presets():
+    seen = set()
+    dirs = [
+        bpy.utils.user_resource('DATAFILES', path="colormanagement/custom_luts"),
+        bpy.utils.system_resource('DATAFILES', path="colormanagement/custom_luts"),
+    ]
+    items = []
+    for directory in dirs:
+        if not directory or not os.path.isdir(directory):
+            continue
+        for entry in sorted(os.listdir(directory)):
+            stem, ext = os.path.splitext(entry)
+            if ext.lower() not in _CUSTOM_LUT_EXTS:
+                continue
+            key = entry.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            label = _CUSTOM_LUT_NICE_NAMES.get(
+                stem.lower(),
+                stem.replace("_", " ").replace("-", " ").title(),
+            )
+            items.append((label, os.path.join(directory, entry)))
+    return items
+
+
+def _draw_custom_lut_preset_menu(layout, target):
+    items = _iter_custom_lut_presets()
+    if not items:
+        layout.label(text="未找到 LUT 预设")
+        return
+    for label, filepath in items:
+        op = layout.operator("render.apply_custom_lut_preset", text=label)
+        op.filepath = filepath
+        op.target = target
+
+
+class RENDER_OT_apply_custom_lut_preset(Operator):
+    """加载内置或用户自定义 LUT 预设文件"""
+    bl_idname = "render.apply_custom_lut_preset"
+    bl_label = "加载自定义 LUT 预设"
+    bl_options = {'INTERNAL', 'UNDO'}
+
+    filepath: StringProperty(subtype='FILE_PATH')
+    target: EnumProperty(
+        items=(
+            ('SCENE', "场景", "将预设应用到场景色彩管理"),
+            ('NODE', "节点", "将预设应用到当前合成器自定义 LUT 节点"),
+        ),
+        default='SCENE',
+    )
+
+    def execute(self, context):
+        if self.target == 'NODE':
+            node = getattr(context, "node", None) or getattr(context, "active_node", None)
+            if node is None or not hasattr(node, "filepath"):
+                return {'CANCELLED'}
+            node.filepath = self.filepath
+            if hasattr(node, "input_space"):
+                node.input_space = 'DISPLAY_SRGB'
+            return {'FINISHED'}
+
+        view = context.scene.view_settings
+        view.custom_lut_path = self.filepath
+        view.custom_lut_input_space = 'DISPLAY_SRGB'
+        view.use_custom_lut = True
+        return {'FINISHED'}
+
+
+class RENDER_MT_custom_lut_presets(Menu):
+    bl_label = "自定义 LUT 预设"
+
+    def draw(self, _context):
+        _draw_custom_lut_preset_menu(self.layout, 'SCENE')
+
+
+class NODE_MT_custom_lut_presets(Menu):
+    bl_label = "自定义 LUT 预设"
+
+    def draw(self, _context):
+        _draw_custom_lut_preset_menu(self.layout, 'NODE')
+
+
+class RENDER_PT_color_management_custom_lut(RenderButtonsPanel, Panel):
+    bl_label = "自定义 LUT"
+    bl_parent_id = "RENDER_PT_color_management"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {
+        'BLENDER_RENDER',
+        'BLENDER_EEVEE',
+        'BLENDER_WORKBENCH',
+    }
+
+    def draw_header(self, context):
+        view = context.scene.view_settings
+        self.layout.prop(view, "use_custom_lut", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        view = context.scene.view_settings
+
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        preset_row = layout.row()
+        preset_row.menu("RENDER_MT_custom_lut_presets", text="Load Preset...", icon='PRESET')
+
+        col = layout.column()
+        col.active = view.use_custom_lut
+        col.prop(view, "custom_lut_path", text="File")
+        col.prop(view, "custom_lut_intensity", text="Mix Intensity")
+        col.prop(view, "custom_lut_input_space", text="Input Space")
+        col.prop(view, "custom_lut_layout", text="Image Layout")
 
 
 class RENDER_PT_eevee_motion_blur(RenderButtonsPanel, Panel):
@@ -516,6 +658,38 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
         col.prop(props, "fast_gi_bias", text="Bias")
 
 
+class RENDER_PT_eevee_outline(RenderButtonsPanel, Panel):
+    bl_label = "NPR 描边 (Outline) [待实现]"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw_header(self, context):
+        props = context.scene.eevee
+        self.layout.prop(props, "use_outline", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        col = layout.column()
+        col.label(text="[待实现] NPR 相关内容等待开发", icon='INFO')
+        col.label(text="在材质节点树中添加“描边控制 (Outline Control)”节点以配置描边样式", icon='INFO')
+
+
+class RENDER_PT_eevee_portal(RenderButtonsPanel, Panel):
+    bl_label = "画中画 (Ray Portal)"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        props = context.scene.eevee
+        col = layout.column()
+        col.prop(props, "portal_max_bounces", text="画中画嵌套次数")
+
+
 class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
     bl_label = "Denoising"
     bl_options = {'DEFAULT_CLOSED'}
@@ -554,6 +728,110 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
         row = col.row()
         row.active = props.use_denoise and props.denoise_spatial and props.denoise_temporal
         row.prop(props, "denoise_bilateral")
+
+
+class RENDER_PT_eevee_ddgi(RenderButtonsPanel, Panel):
+    bl_label = "DDGI [开发中待测试]"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw_header(self, context):
+        props = context.scene.eevee
+        self.layout.prop(props, "use_ddgi", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        props = context.scene.eevee
+        layout.active = props.use_ddgi
+
+        col = layout.column()
+        col.label(text="[开发中待测试] 仅参考漫反射和光泽实现间接光，金属等表面待开发", icon='INFO')
+        col.prop(props, "ddgi_intensity", text="Indirect Intensity")
+        col.prop(props, "ddgi_rays_per_probe", text="Rays per Probe")
+        col.prop(props, "ddgi_hysteresis", text="Hysteresis")
+        col.prop(props, "ddgi_max_ray_distance", text="Max Ray Distance")
+        col.prop(props, "ddgi_bounce_energy", text="Bounce Energy")
+
+        col.separator()
+        sub = col.column(align=True)
+        sub.prop(props, "ddgi_normal_bias", text="Normal Bias")
+        sub.prop(props, "ddgi_view_bias", text="View Bias")
+
+        col.separator()
+        col.prop(props, "ddgi_debug_probes", text="Debug Probes")
+
+
+class RENDER_PT_eevee_vbao(RenderButtonsPanel, Panel):
+    bl_label = "VBAO"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw_header(self, context):
+        props = context.scene.eevee
+        self.layout.prop(props, "use_vbao", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        props = context.scene.eevee
+        layout.active = props.use_vbao
+
+        col = layout.column()
+        col.prop(props, "vbao_intensity", text="Intensity")
+        col.prop(props, "vbao_radius", text="Radius")
+        col.prop(props, "vbao_thickness", text="Thickness")
+
+        col.separator()
+        col.prop(props, "vbao_slices", text="Slices")
+        col.prop(props, "vbao_steps", text="Steps")
+        col.prop(props, "vbao_resolution_scale", text="Resolution")
+        col.prop(props, "vbao_use_denoise", text="Denoise")
+
+        col.separator()
+        col.prop(props, "vbao_ddgi_weight", text="DDGI Weight")
+
+
+class RENDER_PT_eevee_rt_thickness(RenderButtonsPanel, Panel):
+    bl_label = "RT Thickness (RTSSS) [开发中待测试]"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw_header(self, context):
+        props = context.scene.eevee
+        self.layout.prop(props, "use_rt_thickness", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        props = context.scene.eevee
+
+        col = layout.column()
+        col.label(text="[开发中待测试] 比例尺与原版 EEVEE 不同需缩小，多光源可能存在隐藏问题", icon='ERROR')
+        col.prop(props, "rt_thickness_samples", text="Samples")
+        col.prop(props, "rt_thickness_resolution", text="Resolution")
+        col.prop(props, "rt_thickness_max_distance", text="Max Distance")
+        col.prop(props, "rt_thickness_override_mode", text="Override Mode")
+        col.prop(props, "rt_thickness_denoise", text="Denoise")
+        col.prop(props, "rt_thickness_debug", text="Debug Heatmap")
 
 
 class RENDER_PT_eevee_light_paths(RenderButtonsPanel, Panel):
@@ -1195,7 +1473,33 @@ class RENDER_PT_hydra_debug(RenderButtonsPanel, Panel):
         layout.prop(hydra, "export_method")
 
 
+class RENDER_PT_npr_global_lighting(RenderButtonsPanel, Panel):
+    bl_label = "NPR 全局日光与阴影 [待实现]"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {
+        'BLENDER_EEVEE',
+        'BLENDER_WORKBENCH',
+    }
+
+    def draw_header(self, context):
+        self.layout.prop(context.scene, "npr_global_use", text="")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        scene = context.scene
+        layout.active = scene.npr_global_use
+        col = layout.column()
+        col.label(text="[待实现] NPR 相关内容等待开发", icon='INFO')
+        col.prop(scene, "npr_global_lit_tint", text="全局日光颜色")
+        col.prop(scene, "npr_global_shadow_color", text="全局阴影颜色")
+        col.prop(scene, "npr_global_shadow_strength", text="全局阴影强度")
+        col.prop(scene, "npr_global_shadow_threshold", text="全局阴影阈值")
+        col.prop(scene, "npr_global_shadow_feather", text="全局阴影羽化")
+
+
 classes = (
+    RENDER_PT_npr_global_lighting,
     RENDER_PT_context,
     RENDER_PT_eevee_sampling,
     RENDER_PT_eevee_sampling_viewport,
@@ -1212,6 +1516,11 @@ classes = (
     RENDER_PT_eevee_screen_trace,
     RENDER_PT_eevee_denoise,
     RENDER_PT_eevee_gi_approximation,
+    RENDER_PT_eevee_ddgi,
+    RENDER_PT_eevee_vbao,
+    RENDER_PT_eevee_rt_thickness,
+    RENDER_PT_eevee_outline,
+    RENDER_PT_eevee_portal,
     RENDER_PT_eevee_volumes,
     RENDER_PT_eevee_volumes_range,
     RENDER_PT_eevee_hair,
@@ -1243,6 +1552,10 @@ classes = (
     RENDER_PT_color_management_curves,
     RENDER_PT_color_management_white_balance_presets,
     RENDER_PT_color_management_white_balance,
+    RENDER_OT_apply_custom_lut_preset,
+    RENDER_MT_custom_lut_presets,
+    NODE_MT_custom_lut_presets,
+    RENDER_PT_color_management_custom_lut,
     RENDER_PT_color_management_working_space,
     RENDER_PT_color_management_advanced,
 )

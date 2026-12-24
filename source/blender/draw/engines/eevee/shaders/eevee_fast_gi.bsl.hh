@@ -27,6 +27,7 @@
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
 #include "eevee_utility_tx.bsl.hh"
+#include "eevee_vbao.bsl.hh"
 #include "gpu_shader_math_matrix_transform.bsl.hh"
 #include "gpu_shader_math_spherical_harmonics.bsl.hh"
 #include "gpu_shader_math_vector.bsl.hh"
@@ -887,6 +888,7 @@ struct Resolve {
   [[image(3, read_write, RAYTRACE_RADIANCE_FORMAT)]] image2D closure0_img;
   [[image(4, read_write, RAYTRACE_RADIANCE_FORMAT)]] image2D closure1_img;
   [[image(5, read_write, RAYTRACE_RADIANCE_FORMAT)]] image2D closure2_img;
+  [[image(6, write, SFLOAT_16)]] image2D fast_gi_visibility_img;
 };
 
 [[metal_max_total_threads_per_threadgroup(400)]] /* Tweak performance on metal. */
@@ -899,7 +901,8 @@ void resolve([[work_group_id]] const uint3 group_id,
              [[resource_table]] const gbuffer::Reader &reader,
              [[resource_table]] const Uniform &uni,
              [[resource_table]] const draw::View &views,
-             [[resource_table]] const LightprobeRenderData &lightprobes)
+             [[resource_table]] const LightprobeRenderData &lightprobes,
+             [[resource_table]] const eevee::vbao::VBAOResources &vbao)
 {
   constexpr uint tile_size = uint(RAYTRACE_GROUP_SIZE);
   uint2 tile_coord = unpackUvec2x16(tiles.tiles_coord_buf[group_id.x]);
@@ -977,6 +980,9 @@ void resolve([[work_group_id]] const uint3 group_id,
   const uchar closure_count = gbuf.header.closure_len();
   const uint3 bin_indices = gbuf.header.bin_index_per_layer();
   const Thickness thickness = reader.read_thickness(gbuf.header, texel_fullres);
+  const bool vbao_enabled = vbao.is_enabled();
+  const float vbao_factor = vbao_enabled ? vbao.sample_resolved(texel_fullres) : 1.0f;
+  float pixel_unoccluded_visibility = 1.0f;
 
   /* Unroll needed for gbuf.layer access. */
   for (int i = 0; i < 3 /* GBUFFER_LAYER_MAX */; i++) [[unroll]] {
@@ -1014,8 +1020,13 @@ void resolve([[work_group_id]] const uint3 group_id,
           radiance = float3(0.0);
         }
 
-        /* Apply missing distant lighting. */
-        radiance += distant_radiance_visibility * samp.volume_irradiance.evaluate_lambert(L).rgb;
+        /* Apply missing distant lighting.
+         * When VBAO is enabled, VBAO takes over world/probe occlusion to prevent AO^2 darkening. */
+        float world_ao = vbao_enabled ? vbao_factor : distant_radiance_visibility;
+        radiance += world_ao * samp.volume_irradiance.evaluate_lambert(L).rgb;
+        if (i == 0) {
+          pixel_unoccluded_visibility = distant_radiance_visibility;
+        }
 
         uchar layer_index = bin_indices[i];
 
@@ -1048,6 +1059,7 @@ void resolve([[work_group_id]] const uint3 group_id,
       }
     }
   }
+  imageStore(srt.fast_gi_visibility_img, texel_fullres, float4(pixel_unoccluded_visibility));
 }
 
 }  // namespace fast_gi

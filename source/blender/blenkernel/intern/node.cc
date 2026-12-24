@@ -404,6 +404,11 @@ static void library_foreach_node_socket(bNodeSocket *sock, LibraryForeachIDData 
 void node_node_foreach_id(bNode *node, LibraryForeachIDData *data)
 {
   BKE_LIB_FOREACHID_PROCESS_ID(data, node->id, IDWALK_CB_USER);
+  if (node->type_legacy == SH_NODE_GLSL_NPR && node->storage != nullptr) {
+    NodeShaderGLSLNPR *storage = static_cast<NodeShaderGLSLNPR *>(node->storage);
+    BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, storage->preset_text, IDWALK_CB_USER);
+    BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, storage->glsl_script, IDWALK_CB_USER);
+  }
 
   BKE_LIB_FOREACHID_PROCESS_FUNCTION_CALL(
       data, IDP_foreach_property(node->prop, IDP_TYPE_FILTER_ID, [&](IDProperty *prop) {

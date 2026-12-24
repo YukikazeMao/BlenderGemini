@@ -134,6 +134,14 @@ class DATA_PT_lightprobe_eevee(DataButtonsPanel, Panel):
             col.prop(probe, "influence_distance", text="Distance")
             col.prop(probe, "parallax_distance", text="Parallax")
             pass
+        elif probe.type == 'DDGI':
+            col = layout.column()
+            col.label(text="[开发中待测试] 仅参考漫反射和光泽间接光，金属等表面待开发", icon='INFO')
+            col.prop(probe, "ddgi_resolution", text="Resolution")
+            col.prop(probe, "ddgi_intensity_scale", text="Intensity Scale")
+            col.separator()
+            col.prop(probe, "ddgi_use_relocation", text="Probe Relocation")
+            col.prop(probe, "ddgi_use_classification", text="Probe Classification")
         else:
             # Currently unsupported
             pass
@@ -205,6 +213,42 @@ class DATA_PT_lightprobe_bake(DataButtonsPanel, Panel):
         row = col.row(align=True)
         row.operator("object.lightprobe_cache_bake").subset = 'ACTIVE'
         row.operator("object.lightprobe_cache_free", text="", icon='TRASH').subset = 'ACTIVE'
+
+
+class DATA_PT_lightprobe_rt(DataButtonsPanel, Panel):
+    bl_label = "Light Probe RT [开发中待测试]"
+    COMPAT_ENGINES = {'BLENDER_EEVEE', 'CYCLES'}
+
+    @classmethod
+    def poll(cls, context):
+        engine = context.engine
+        return (
+            context.lightprobe
+            and context.lightprobe.type == 'VOLUME'
+            and hasattr(context.scene, "cycles_probe_rt")
+            and getattr(context.preferences.system, "use_gemini_probe_rt", True)
+            and (engine in cls.COMPAT_ENGINES)
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        rt = context.scene.cycles_probe_rt
+        col = layout.column()
+        row = col.row(align=True)
+        row.operator("cycles.lightprobe_cache_bake", text="烘焙 Light Probe RT", icon='RENDER_STILL').subset = 'ACTIVE'
+        row.operator("object.lightprobe_cache_free", text="", icon='TRASH').subset = 'ACTIVE'
+
+        col.separator()
+        col.prop(rt, "samples")
+        col.prop(rt, "pano_resolution")
+        col.prop(rt, "max_bounces")
+        col.prop(rt, "indirect_clamp")
+        col.prop(rt, "inside_threshold")
+        col.prop(rt, "smooth_passes")
+        col.prop(rt, "l1_deringing")
 
 
 class DATA_PT_lightprobe_bake_resolution(DataButtonsPanel, Panel):
@@ -401,6 +445,7 @@ classes = (
     DATA_PT_lightprobe_bake_capture,
     DATA_PT_lightprobe_bake_clamping,
     DATA_PT_lightprobe_bake_offset,
+    DATA_PT_lightprobe_rt,
     DATA_PT_lightprobe_visibility,
     DATA_PT_lightprobe_parallax,
     DATA_PT_lightprobe_display,

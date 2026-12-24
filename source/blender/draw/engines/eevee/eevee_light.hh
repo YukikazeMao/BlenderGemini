@@ -21,7 +21,10 @@
 
 #pragma once
 
+#include <memory>
+
 #include "DNA_light_types.h"
+#include "GPU_material.hh"
 
 #include "DRW_gpu_wrapper.hh"
 
@@ -52,6 +55,11 @@ struct Light : public LightData, NonCopyable {
  public:
   bool initialized = false;
   bool used = false;
+  blender::Image *style_image = nullptr;
+  bNodeTree *style_nodetree = nullptr;
+  const char *style_nodetree_name = nullptr;
+  uint64_t style_light_uid = 0;
+  bool style_nodetree_dirty = false;
 
   /** Pointers to source Shadow. Type depends on `LightData::type`. */
   ShadowDirectional *directional = nullptr;
@@ -73,6 +81,11 @@ struct Light : public LightData, NonCopyable {
     *static_cast<LightData *>(this) = other;
     this->initialized = other.initialized;
     this->used = other.used;
+    this->style_image = other.style_image;
+    this->style_nodetree = other.style_nodetree;
+    this->style_nodetree_name = other.style_nodetree_name;
+    this->style_light_uid = other.style_light_uid;
+    this->style_nodetree_dirty = other.style_nodetree_dirty;
     this->directional = other.directional;
     this->punctual = other.punctual;
     this->shadow_set_membership = other.shadow_set_membership;
@@ -186,6 +199,31 @@ class LightModule {
   /** Debug Culling visualization. */
   PassSimple debug_draw_ps_ = {"LightCulling.Debug"};
 
+  /** Stylized light cookie atlas texture & packing pass. */
+  draw::Texture cookie_dummy_tx_ = {"LightCookieDummy"};
+  draw::Texture cookie_atlas_tx_ = {"LightCookieAtlas"};
+  gpu::Texture *cookie_atlas_bind_ = nullptr;
+  bool cookie_has_layers_ = false;
+  bool cookie_pack_pending_ = false;
+  bool cookie_bake_pending_ = false;
+  Vector<gpu::Texture *> cookie_src_textures_;
+  PassSimple cookie_pack_ps_ = {"LightCookiePack"};
+
+  struct LightBakeEntry {
+    ListBaseT<LinkData> gpumaterials = {nullptr, nullptr};
+    bNodeTree *last_nodetree = nullptr;
+  };
+  struct CookieBakeItem {
+    int layer = 0;
+    int light_bake_type = 0;
+    float spot_tan = 1.0f;
+    GPUMaterial *gpumat = nullptr;
+    Framebuffer fb = {"LightCookieBake"};
+    PassSimple pass = {"LightCookieBake"};
+  };
+  Map<uint64_t, LightBakeEntry> node_cookie_gpumats_;
+  Vector<std::unique_ptr<CookieBakeItem>> cookie_bake_items_;
+
  public:
   LightModule(Instance &inst) : inst_(inst) {};
   ~LightModule();
@@ -208,6 +246,10 @@ class LightModule {
     pass.bind_ssbo(LIGHT_BUF_SLOT, &culling_light_buf_);
     pass.bind_ssbo(LIGHT_ZBIN_BUF_SLOT, &culling_zbin_buf_);
     pass.bind_ssbo(LIGHT_TILE_BUF_SLOT, &culling_tile_buf_);
+    pass.bind_texture(
+        LIGHT_COOKIE_TEX_SLOT,
+        &cookie_atlas_bind_,
+        GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR | GPU_SAMPLER_FILTERING_MIPMAP});
   }
 
  private:

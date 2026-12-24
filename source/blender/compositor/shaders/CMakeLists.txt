@@ -27,6 +27,7 @@ set(SRC_GLSL_COMP
   compositor_cryptomatte_image.glsl
   compositor_cryptomatte_matte.glsl
   compositor_cryptomatte_pick.glsl
+  compositor_custom_lut.glsl
   compositor_defocus_blur.glsl
   compositor_defocus_radius_from_depth.glsl
   compositor_defocus_radius_from_scale.glsl
@@ -40,6 +41,7 @@ set(SRC_GLSL_COMP
   compositor_double_edge_mask_compute_gradient.glsl
   compositor_edge_filter.glsl
   compositor_ellipse_mask.glsl
+  compositor_film_grain.glsl
   compositor_filter.glsl
   compositor_flip.glsl
   compositor_gamma_correct.glsl

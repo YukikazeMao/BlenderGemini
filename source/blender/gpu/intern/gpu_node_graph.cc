@@ -162,6 +162,7 @@ static GPUNode *gpu_node_create(const char *name)
   GPUNode *node = MEM_new_zeroed<GPUNode>("GPUNode");
 
   node->name = name;
+  node->use_static_function = true;
   node->zone_index = -1;
   node->is_zone_end = false;
 
@@ -1077,6 +1078,48 @@ bool GPU_stack_link(GPUMaterial *material,
   return valid;
 }
 
+bool GPU_stack_link_custom(GPUMaterial *material,
+                           const bNode *bnode,
+                           StringRefNull name,
+                           StringRefNull dependency_name,
+                           eGPUCustomNodeDependencyFlag dependency_flags,
+                           GPUNodeStack *in,
+                           GPUNodeStack *out)
+{
+  if (material == nullptr || name.is_empty()) {
+    return false;
+  }
+
+  GPUNodeGraph *graph = gpu_material_node_graph(material);
+  GPUNode *node = gpu_node_create("");
+  STRNCPY(node->custom_name, name.c_str());
+  node->name = node->custom_name;
+  node->use_static_function = false;
+  if (!dependency_name.is_empty()) {
+    STRNCPY(node->dependency_name, dependency_name.c_str());
+  }
+  node->dependency_flags = dependency_flags;
+
+  if (in) {
+    for (int i = 0; !in[i].end; i++) {
+      if (in[i].type != GPU_NONE) {
+        gpu_node_input_socket(material, bnode, node, &in[i], i);
+      }
+    }
+  }
+
+  if (out) {
+    for (int i = 0; !out[i].end; i++) {
+      if (out[i].type != GPU_NONE) {
+        gpu_node_output(node, out[i].type, &out[i].link);
+      }
+    }
+  }
+
+  BLI_addtail(&graph->nodes, node);
+  return true;
+}
+
 bool GPU_stack_link_zone(GPUMaterial *material,
                          const bNode *bnode,
                          const char *name,
@@ -1181,6 +1224,7 @@ void gpu_node_graph_free_nodes(GPUNodeGraph *graph)
   graph->outlink_volume = nullptr;
   graph->outlink_displacement = nullptr;
   graph->outlink_thickness = nullptr;
+  graph->outlink_outline = nullptr;
 }
 
 void gpu_node_graph_free(GPUNodeGraph *graph)
@@ -1249,6 +1293,7 @@ void gpu_node_graph_prune_unused(GPUNodeGraph *graph)
   gpu_nodes_tag(graph, graph->outlink_volume, GPU_NODE_TAG_VOLUME);
   gpu_nodes_tag(graph, graph->outlink_displacement, GPU_NODE_TAG_DISPLACEMENT);
   gpu_nodes_tag(graph, graph->outlink_thickness, GPU_NODE_TAG_THICKNESS);
+  gpu_nodes_tag(graph, graph->outlink_outline, GPU_NODE_TAG_OUTLINE);
 
   for (GPUNodeGraphOutputLink &aovlink : graph->outlink_aovs) {
     gpu_nodes_tag(graph, aovlink.outlink, GPU_NODE_TAG_AOV);

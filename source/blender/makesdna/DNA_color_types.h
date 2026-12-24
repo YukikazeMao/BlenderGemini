@@ -116,9 +116,22 @@ enum eColorManageView_Flag : int {
   COLORMANAGE_VIEW_USE_WHITE_BALANCE = (1 << 2),
   /* Only work as pure view transform and look, no other settings.
    * Not user editable, but fixed depending on where settings are stored. */
-  COLORMANAGE_VIEW_ONLY_VIEW_LOOK = (1 << 3)
+  COLORMANAGE_VIEW_ONLY_VIEW_LOOK = (1 << 3),
+  COLORMANAGE_VIEW_USE_CUSTOM_LUT = (1 << 4),
 };
 ENUM_OPERATORS(eColorManageView_Flag)
+
+enum eCustomLutInputSpace : int {
+  CUSTOM_LUT_INPUT_DISPLAY_SRGB = 0,
+  CUSTOM_LUT_INPUT_SCENE_LINEAR = 1,
+};
+
+enum eCustomLutImageLayout : int {
+  CUSTOM_LUT_LAYOUT_AUTO = 0,
+  CUSTOM_LUT_LAYOUT_HALD = 1,
+  CUSTOM_LUT_LAYOUT_STRIP_H = 2,
+  CUSTOM_LUT_LAYOUT_STRIP_V = 3,
+};
 
 struct CurveMapPoint {
   float x = 0, y = 0;
@@ -236,6 +249,13 @@ struct ColorManagedViewSettings {
   /** Pre-display RGB curves transform. */
   struct CurveMapping *curve_mapping = nullptr;
   void *_pad2 = nullptr;
+
+  /** Custom external LUT filter (.cube / .3dl / .csp / PNG Hald/Strip). */
+  char custom_lut_path[1024] = "";
+  float custom_lut_intensity = 1.0f;
+  int custom_lut_input_space = CUSTOM_LUT_INPUT_DISPLAY_SRGB;
+  int custom_lut_layout = CUSTOM_LUT_LAYOUT_AUTO;
+  int _pad_lut = 0;
 };
 
 struct ColorManagedDisplaySettings {

@@ -893,6 +893,71 @@ static PyObject *maketx_func(PyObject * /*self*/, PyObject *args, PyObject *keyw
 #  endif
 #endif
 
+static PyObject *bake_lightprobe_volume_func(PyObject * /*self*/, PyObject *args)
+{
+  PyObject *pydepsgraph, *pydata, *pyscene, *pyprefs, *pyprobe;
+  int samples = 8;
+  int pano_w = 16;
+  int pano_h = 8;
+  int max_bounces = 3;
+  float indirect_clamp = 10.0f;
+  float inside_threshold = 0.55f;
+  int smooth_passes = 1;
+  float l1_deringing = 0.85f;
+
+  if (!PyArg_ParseTuple(args,
+                        "OOOOO|iiiiffif",
+                        &pydepsgraph,
+                        &pydata,
+                        &pyscene,
+                        &pyprefs,
+                        &pyprobe,
+                        &samples,
+                        &pano_w,
+                        &pano_h,
+                        &max_bounces,
+                        &indirect_clamp,
+                        &inside_threshold,
+                        &smooth_passes,
+                        &l1_deringing))
+  {
+    return nullptr;
+  }
+
+  blender::Depsgraph *b_depsgraph = static_cast<blender::Depsgraph *>(
+      PyLong_AsVoidPtr(pydepsgraph));
+  blender::Main *b_data = static_cast<blender::Main *>(PyLong_AsVoidPtr(pydata));
+  blender::Scene *b_scene = static_cast<blender::Scene *>(PyLong_AsVoidPtr(pyscene));
+  blender::UserDef *b_userpref = static_cast<blender::UserDef *>(PyLong_AsVoidPtr(pyprefs));
+  blender::Object *b_probe_ob = static_cast<blender::Object *>(PyLong_AsVoidPtr(pyprobe));
+
+  std::string error_msg;
+  bool ok = false;
+  Py_BEGIN_ALLOW_THREADS;
+  ok = bake_lightprobe_volume_cycles(*b_depsgraph,
+                                     *b_data,
+                                     *b_scene,
+                                     *b_userpref,
+                                     *b_probe_ob,
+                                     samples,
+                                     pano_w,
+                                     pano_h,
+                                     max_bounces,
+                                     indirect_clamp,
+                                     inside_threshold,
+                                     smooth_passes,
+                                     l1_deringing,
+                                     error_msg);
+  Py_END_ALLOW_THREADS;
+
+  if (!ok) {
+    PyErr_SetString(PyExc_RuntimeError, error_msg.empty() ? "Cycles probe bake failed" : error_msg.c_str());
+    return nullptr;
+  }
+
+  Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"init", init_func, METH_VARARGS, ""},
     {"exit", exit_func, METH_VARARGS, ""},
@@ -902,6 +967,7 @@ static PyMethodDef methods[] = {
     {"render_frame_finish", render_frame_finish_func, METH_VARARGS, ""},
     {"draw", draw_func, METH_VARARGS, ""},
     {"bake", bake_func, METH_VARARGS, ""},
+    {"bake_lightprobe_volume", bake_lightprobe_volume_func, METH_VARARGS, ""},
     {"view_draw", view_draw_func, METH_VARARGS, ""},
     {"view_pause", view_pause_func, METH_VARARGS, ""},
     {"sync", sync_func, METH_VARARGS, ""},

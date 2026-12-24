@@ -146,6 +146,22 @@ float4 apply_dither(float4 col, uint2 uv)
 /** \name Main Processing
  * \{ */
 
+#ifdef USE_CUSTOM_LUT
+float4 apply_custom_lut(float4 col)
+{
+  if (parameters.custom_lut_intensity <= 0.0 || parameters.custom_lut_size < 2) {
+    return col;
+  }
+  float n = float(parameters.custom_lut_size);
+  float3 scale = float3((n - 1.0) / n);
+  float3 offset = float3(0.5 / n);
+  float3 lut_coord = clamp(col.rgb, float3(0.0), float3(1.0)) * scale + offset;
+  float3 graded = texture(custom_lut_texture, lut_coord).rgb;
+  col.rgb = mix(col.rgb, graded, parameters.custom_lut_intensity);
+  return col;
+}
+#endif
+
 float4 OCIO_ProcessColor(float4 col, float4 col_overlay)
 {
 #ifdef USE_CURVE_MAPPING
@@ -172,8 +188,20 @@ float4 OCIO_ProcessColor(float4 col, float4 col_overlay)
   /* Apply exposure and white balance in scene linear. */
   col = parameters.scene_linear_matrix * col;
 
+#  ifdef USE_CUSTOM_LUT
+  if (parameters.custom_lut_input_mode == 1) {
+    col = apply_custom_lut(col);
+  }
+#  endif
+
   /* Convert to display space. */
   col = OCIO_to_display(col);
+
+#  ifdef USE_CUSTOM_LUT
+  if (parameters.custom_lut_input_mode == 0) {
+    col = apply_custom_lut(col);
+  }
+#  endif
 
   /* Blend with overlay in UI color-space.
    *

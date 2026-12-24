@@ -81,13 +81,17 @@ static int node_shader_gpu_subsurface_scattering(GPUMaterial *mat,
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[6].link);
   }
 
-  GPU_material_flag_set(mat, GPU_MATFLAG_DIFFUSE | GPU_MATFLAG_SUBSURFACE);
+  eGPUMaterialFlag flag = GPU_MATFLAG_DIFFUSE | GPU_MATFLAG_SUBSURFACE;
+  if (node->custom1 == SHD_SUBSURFACE_RT_THICKNESS) {
+    flag |= GPU_MATFLAG_SUBSURFACE_RT_THICKNESS;
+  }
+  GPU_material_flag_set(mat, flag);
 
   /* EEVEE's subsurface closure still uses the legacy approximation where the radius is scaled by
    * 1/(4pi) (e.g., SHD_SUBSURFACE_RANDOM_WALK_LEGACY) */
   GPUNodeLink *random_walk_radius_scale = nullptr;
   float random_walk_scale = 1.0f;
-  if (node->custom1 == SHD_SUBSURFACE_RANDOM_WALK) {
+  if (ELEM(node->custom1, SHD_SUBSURFACE_RANDOM_WALK, SHD_SUBSURFACE_RT_THICKNESS)) {
     random_walk_scale = 4.0f * M_PI;
   }
   random_walk_radius_scale = GPU_constant(&random_walk_scale);

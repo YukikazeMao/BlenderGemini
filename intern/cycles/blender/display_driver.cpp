@@ -2,6 +2,11 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include "DNA_camera_types.h"
+#include "DNA_object_types.h"
+#include "DNA_scene_types.h"
+#include "DRW_cycles_dof.hh"
+
 #include "GPU_context.hh"
 #include "GPU_immediate.hh"
 #include "GPU_platform.hh"
@@ -184,6 +189,7 @@ class DisplayGPUTexture {
   /* Dimensions of the texture in pixels. */
   int width = 0;
   int height = 0;
+  bool pixels_updated = true;
 
  protected:
   void reset()
@@ -191,6 +197,7 @@ class DisplayGPUTexture {
     gpu_texture = nullptr;
     width = 0;
     height = 0;
+    pixels_updated = true;
   }
 };
 
@@ -477,9 +484,9 @@ bool BlenderDisplayDriver::update_begin(const Params &params,
   return true;
 }
 
-static void update_tile_texture_pixels(const DrawTileAndPBO &tile)
+static void update_tile_texture_pixels(DrawTileAndPBO &tile)
 {
-  const DisplayGPUTexture &texture = tile.tile.texture;
+  DisplayGPUTexture &texture = tile.tile.texture;
 
   if (!DCHECK_NOTNULL(tile.buffer_object.gpu_pixel_buffer)) {
     LOG_ERROR << "Display driver tile pixel buffer unavailable.";
@@ -494,6 +501,7 @@ static void update_tile_texture_pixels(const DrawTileAndPBO &tile)
                                                     texture.width,
                                                     texture.height,
                                                     0);
+  texture.pixels_updated = true;
 }
 
 void BlenderDisplayDriver::update_end()
@@ -653,6 +661,77 @@ void BlenderDisplayDriver::set_zoom(const float zoom_x, const float zoom_y)
   zoom_ = make_float2(zoom_x, zoom_y);
 }
 
+bool BlenderDisplayDriver::supports_eevee_dof() const
+{
+  return !background_;
+}
+
+void BlenderDisplayDriver::set_eevee_dof_enabled(const bool enabled)
+{
+  const thread_scoped_lock lock(eevee_dof_mutex_);
+  if (eevee_dof_enabled_ != enabled) {
+    eevee_dof_enabled_ = enabled;
+    eevee_dof_dirty_ = true;
+  }
+}
+
+void BlenderDisplayDriver::set_eevee_dof_scene_context(blender::Scene *scene,
+                                                       blender::Object *camera_ob,
+                                                       blender::Depsgraph *depsgraph)
+{
+  const thread_scoped_lock lock(eevee_dof_mutex_);
+  if (eevee_dof_scene_ != scene || eevee_dof_camera_obj_ != camera_ob) {
+    eevee_dof_dirty_ = true;
+  }
+  eevee_dof_scene_ = scene;
+  eevee_dof_camera_obj_ = camera_ob;
+  eevee_dof_depsgraph_ = depsgraph;
+}
+
+void BlenderDisplayDriver::update_eevee_dof_depth(const float *depth_pixels,
+                                                  const int width,
+                                                  const int height)
+{
+  if (depth_pixels == nullptr || width <= 0 || height <= 0) {
+    return;
+  }
+  const thread_scoped_lock lock(eevee_dof_mutex_);
+  const size_t count = size_t(width) * height;
+  eevee_dof_depth_staging_.resize(count);
+  memcpy(eevee_dof_depth_staging_.data(), depth_pixels, count * sizeof(float));
+  eevee_dof_depth_width_ = width;
+  eevee_dof_depth_height_ = height;
+  eevee_dof_depth_dirty_ = true;
+  eevee_dof_dirty_ = true;
+}
+
+static uint64_t hash_eevee_dof_settings(const blender::Scene *scene,
+                                        const blender::Object *cam_ob)
+{
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_bytes = [&](const void *ptr, const size_t len) {
+    const uint8_t *b = static_cast<const uint8_t *>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+      h ^= uint64_t(b[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  if (scene != nullptr) {
+    mix_bytes(&scene->eevee.bokeh_max_size, sizeof(scene->eevee.bokeh_max_size));
+    mix_bytes(&scene->eevee.bokeh_threshold, sizeof(scene->eevee.bokeh_threshold));
+    mix_bytes(&scene->eevee.bokeh_neighbor_max, sizeof(scene->eevee.bokeh_neighbor_max));
+    mix_bytes(&scene->eevee.bokeh_overblur, sizeof(scene->eevee.bokeh_overblur));
+  }
+  if (cam_ob != nullptr && cam_ob->type == blender::OB_CAMERA && cam_ob->data != nullptr) {
+    const blender::Camera *cam = reinterpret_cast<const blender::Camera *>(cam_ob->data);
+    mix_bytes(&cam->dof, sizeof(cam->dof));
+    mix_bytes(&cam->lens, sizeof(cam->lens));
+    mix_bytes(&cam->clip_start, sizeof(cam->clip_start));
+    mix_bytes(&cam->clip_end, sizeof(cam->clip_end));
+  }
+  return h;
+}
+
 /* Update vertex buffer with new coordinates of vertex positions and texture coordinates.
  * This buffer is used to render texture in the viewport.
  *
@@ -783,6 +862,134 @@ void BlenderDisplayDriver::draw(const Params &params)
   blender::GPU_fence_wait(gpu_upload_sync_);
   blender::GPU_blend(blender::GPU_BLEND_ALPHA_PREMULT);
 
+  if (tiles_->current_tile.need_update_texture_pixels) {
+    update_tile_texture_pixels(tiles_->current_tile);
+    tiles_->current_tile.need_update_texture_pixels = false;
+  }
+
+  /* Run pure native EEVEE DepthOfField pipeline directly on Cycles' GPU HDR & Z textures. */
+  bool eevee_dof_enabled = false;
+  blender::Scene *dof_scene = nullptr;
+  blender::Object *dof_camera_obj = nullptr;
+  blender::Depsgraph *dof_depsgraph = nullptr;
+  bool depth_ready = false;
+  bool eevee_dirty = false;
+  {
+    const thread_scoped_lock lock(eevee_dof_mutex_);
+    eevee_dof_enabled = eevee_dof_enabled_;
+    dof_scene = eevee_dof_scene_;
+    dof_camera_obj = eevee_dof_camera_obj_;
+    dof_depsgraph = eevee_dof_depsgraph_;
+
+    if (eevee_dof_enabled && eevee_dof_depth_dirty_ && eevee_dof_depth_width_ > 0 &&
+        eevee_dof_depth_height_ > 0 && !eevee_dof_depth_staging_.empty())
+    {
+      if (eevee_dof_depth_tex_ == nullptr || eevee_dof_depth_tex_w_ != eevee_dof_depth_width_ ||
+          eevee_dof_depth_tex_h_ != eevee_dof_depth_height_)
+      {
+        GPU_TEXTURE_FREE_SAFE(eevee_dof_depth_tex_);
+        eevee_dof_depth_tex_ = blender::GPU_texture_create_2d(
+            "CyclesEEVEEDOFDepth",
+            eevee_dof_depth_width_,
+            eevee_dof_depth_height_,
+            1,
+            blender::gpu::TextureFormat::SFLOAT_32,
+            blender::GPU_TEXTURE_USAGE_SHADER_READ,
+            nullptr);
+        eevee_dof_depth_tex_w_ = eevee_dof_depth_width_;
+        eevee_dof_depth_tex_h_ = eevee_dof_depth_height_;
+      }
+      if (eevee_dof_depth_tex_ != nullptr) {
+        blender::GPU_texture_update(
+            eevee_dof_depth_tex_, blender::GPU_DATA_FLOAT, eevee_dof_depth_staging_.data());
+      }
+      eevee_dof_depth_dirty_ = false;
+      eevee_dof_dirty_ = true;
+    }
+    depth_ready = (eevee_dof_depth_tex_ != nullptr && eevee_dof_depth_tex_w_ > 0 &&
+                   eevee_dof_depth_tex_h_ > 0);
+    eevee_dirty = eevee_dof_dirty_;
+    eevee_dof_dirty_ = false;
+  }
+
+  blender::gpu::Texture *override_tile_texture = nullptr;
+  if (eevee_dof_enabled && depth_ready && dof_scene != nullptr && dof_camera_obj != nullptr &&
+      tiles_->current_tile.tile.ready_to_draw())
+  {
+    DrawTile &tile = tiles_->current_tile.tile;
+    const int tex_w = tile.texture.width;
+    const int tex_h = tile.texture.height;
+
+    const uint64_t settings_hash = hash_eevee_dof_settings(dof_scene, dof_camera_obj);
+    if (settings_hash != eevee_dof_last_settings_hash_) {
+      eevee_dof_last_settings_hash_ = settings_hash;
+      eevee_dirty = true;
+    }
+
+    if (tex_w == eevee_dof_depth_tex_w_ && tex_h == eevee_dof_depth_tex_h_) {
+      if (eevee_dof_output_tx_ == nullptr || eevee_dof_output_w_ != tex_w ||
+          eevee_dof_output_h_ != tex_h)
+      {
+        GPU_TEXTURE_FREE_SAFE(eevee_dof_output_tx_);
+        eevee_dof_output_tx_ = blender::GPU_texture_create_2d(
+            "CyclesEEVEEDOFOutput",
+            tex_w,
+            tex_h,
+            1,
+            blender::gpu::TextureFormat::SFLOAT_16_16_16_16,
+            blender::GPU_TEXTURE_USAGE_SHADER_READ | blender::GPU_TEXTURE_USAGE_SHADER_WRITE |
+                blender::GPU_TEXTURE_USAGE_ATTACHMENT,
+            nullptr);
+        eevee_dof_output_w_ = tex_w;
+        eevee_dof_output_h_ = tex_h;
+        eevee_dof_output_valid_ = false;
+        eevee_dirty = true;
+      }
+
+      if (tile.texture.pixels_updated || eevee_dof_last_viewport_size_ != params.full_size ||
+          eevee_dof_last_tile_offset_ != tile.params.full_offset ||
+          eevee_dof_last_tile_size_ != tile.params.size)
+      {
+        tile.texture.pixels_updated = false;
+        eevee_dof_last_viewport_size_ = params.full_size;
+        eevee_dof_last_tile_offset_ = tile.params.full_offset;
+        eevee_dof_last_tile_size_ = tile.params.size;
+        eevee_dirty = true;
+      }
+
+      if (eevee_dof_output_tx_ != nullptr) {
+        if (eevee_dirty || !eevee_dof_output_valid_) {
+          if (eevee_dof_handle_ == nullptr) {
+            eevee_dof_handle_ = blender::DRW_eevee_cycles_dof_create();
+          }
+          blender::CyclesEEVEEDOFParams eevee_params;
+          eevee_params.scene = dof_scene;
+          eevee_params.camera_object = dof_camera_obj;
+          eevee_params.depsgraph = dof_depsgraph;
+          eevee_params.viewport_size = blender::int2(params.full_size.x, params.full_size.y);
+          eevee_params.tile_offset = blender::int2(tile.params.full_offset.x,
+                                                   tile.params.full_offset.y);
+          eevee_params.tile_size = blender::int2(tile.params.size.x, tile.params.size.y);
+          eevee_params.input_color_tx = tile.texture.gpu_texture;
+          eevee_params.linear_depth_tx = eevee_dof_depth_tex_;
+          eevee_params.output_color_tx = eevee_dof_output_tx_;
+
+          eevee_dof_output_valid_ = blender::DRW_eevee_cycles_dof_apply(eevee_dof_handle_,
+                                                                        eevee_params);
+        }
+        if (eevee_dof_output_valid_) {
+          override_tile_texture = eevee_dof_output_tx_;
+        }
+      }
+    }
+    else if (eevee_dof_output_valid_ && eevee_dof_output_tx_ != nullptr) {
+      override_tile_texture = eevee_dof_output_tx_;
+    }
+  }
+  else {
+    eevee_dof_output_valid_ = false;
+  }
+
   blender::gpu::Shader *active_shader = display_shader_->bind(params.full_size.x,
                                                               params.full_size.y);
 
@@ -802,12 +1009,14 @@ void BlenderDisplayDriver::draw(const Params &params)
    * is bound externally. */
   blender::immBindShader(active_shader);
 
-  if (tiles_->current_tile.need_update_texture_pixels) {
-    update_tile_texture_pixels(tiles_->current_tile);
-    tiles_->current_tile.need_update_texture_pixels = false;
+  if (override_tile_texture != nullptr) {
+    blender::GPU_texture_bind_ex(
+        override_tile_texture, {blender::GPU_SAMPLER_FILTERING_LINEAR}, 0);
+    vertex_draw(tiles_->current_tile.tile.params, texcoord_attribute, position_attribute);
   }
-
-  draw_tile(zoom_, texcoord_attribute, position_attribute, tiles_->current_tile.tile);
+  else {
+    draw_tile(zoom_, texcoord_attribute, position_attribute, tiles_->current_tile.tile);
+  }
 
   for (const DrawTile &tile : tiles_->finished_tiles.tiles) {
     draw_tile(zoom_, texcoord_attribute, position_attribute, tile);
@@ -894,6 +1103,14 @@ void BlenderDisplayDriver::gpu_resources_destroy()
   gpu_context_enable();
 
   display_shader_.reset();
+
+  if (eevee_dof_handle_) {
+    blender::DRW_eevee_cycles_dof_free(eevee_dof_handle_);
+    eevee_dof_handle_ = nullptr;
+  }
+  GPU_TEXTURE_FREE_SAFE(eevee_dof_depth_tex_);
+  GPU_TEXTURE_FREE_SAFE(eevee_dof_output_tx_);
+  eevee_dof_output_valid_ = false;
 
   graphics_interop_buffer_.clear();
 

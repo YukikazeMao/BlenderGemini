@@ -238,7 +238,9 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
     }
     /* Camera */
     else if (b_id->id_type() == blender::ID_CA) {
-      if (b_dicing_camera_object && b_dicing_camera_object->data == b_id) {
+      if (b_dicing_camera_object && b_dicing_camera_object->data == b_id &&
+          !(scene->camera != nullptr && scene->camera->get_use_ignore_dof()))
+      {
         dicing_camera_updated = true;
       }
     }
@@ -545,6 +547,7 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
     integrator->set_denoiser_type(denoise_params.type);
     integrator->set_denoise_use_gpu(denoise_params.use_gpu);
     integrator->set_denoise_start_sample(denoise_params.start_sample);
+    integrator->set_denoise_after_sampling(denoise_params.after_sampling);
     integrator->set_denoiser_passes(denoise_params.passes);
     integrator->set_denoiser_prefilter(denoise_params.prefilter);
     integrator->set_denoiser_quality(denoise_params.quality);
@@ -577,9 +580,11 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
    * scrambling, DLSS disregards previous samples since they're so different, ultimately leading to
    * flickering and artifacts. */
   const bool preview_scrambling_distance = get_boolean(cscene, "preview_scrambling_distance");
+  const bool is_dlss_interactive = denoise_params.use && denoise_params.type == DENOISER_DLSS &&
+                                   !denoise_params.after_sampling &&
+                                   denoise_params.start_sample <= 1;
   if ((preview && !preview_scrambling_distance) ||
-      sampling_pattern != SAMPLING_PATTERN_TABULATED_SOBOL ||
-      (denoise_params.use && denoise_params.type == DENOISER_DLSS))
+      sampling_pattern != SAMPLING_PATTERN_TABULATED_SOBOL || is_dlss_interactive)
   {
     scrambling_distance = 1.0f;
   }
@@ -1130,8 +1135,17 @@ SessionParams BlenderSync::get_session_params(blender::RenderEngine &b_engine,
                          BlenderSession::print_render_stats;
 
   if (background) {
-    params.use_auto_tile = true;
-    params.tile_size = max(get_int(cscene, "tile_size"), 8);
+    const bool use_dlss = get_boolean(cscene, "use_denoising") &&
+                          ((DenoiserType)get_enum(cscene, "denoiser", DENOISER_NUM, DENOISER_NONE) ==
+                           DENOISER_DLSS);
+    if (use_dlss) {
+      /* DLSS Ray Reconstruction does not support tiled/subrect rendering. */
+      params.use_auto_tile = false;
+    }
+    else {
+      params.use_auto_tile = true;
+      params.tile_size = max(get_int(cscene, "tile_size"), 8);
+    }
   }
   else {
     params.use_auto_tile = false;
@@ -1169,6 +1183,43 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
 
   int input_passes = -1;
 
+  auto configure_dlss = [&](const char *upscale_prop, DenoiserUpscaleQuality default_upscale) {
+    /* Disable denoising when DLSS is not supported. */
+    if (!Denoiser::is_device_supported(denoising.type, denoise_device_info)) {
+      denoising.use = false;
+    }
+
+    switch ((DenoiserUpscaleQuality)get_enum(
+        cscene, upscale_prop, DENOISER_UPSCALE_NUM, default_upscale))
+    {
+      case DENOISER_UPSCALE_NONE:
+        denoising.quality = DENOISER_QUALITY_HIGH;
+        denoising.upscale_factor = 1.0f;
+        break;
+      case DENOISER_UPSCALE_QUALITY:
+        denoising.quality = DENOISER_QUALITY_HIGH;
+        denoising.upscale_factor = 1.0f / 0.66666667f;
+        break;
+      default:
+      case DENOISER_UPSCALE_BALANCED:
+        denoising.quality = DENOISER_QUALITY_BALANCED;
+        denoising.upscale_factor = 1.0f / 0.58f;
+        break;
+      case DENOISER_UPSCALE_PERFORMANCE:
+        denoising.quality = DENOISER_QUALITY_FAST;
+        denoising.upscale_factor = 2.0f;
+        break;
+      case DENOISER_UPSCALE_ULTRA_PERFORMANCE:
+        denoising.quality = DENOISER_QUALITY_FAST;
+        denoising.upscale_factor = 3.0f;
+        break;
+    }
+
+    denoising.passes = DENOISER_PASS_ALBEDO | DENOISER_PASS_SPECULAR_ALBEDO |
+                       DENOISER_PASS_NORMAL | DENOISER_PASS_ROUGHNESS | DENOISER_PASS_DEPTH |
+                       DENOISER_PASS_BACKWARD_MOTION | DENOISER_PASS_SPECULAR_MOTION;
+  };
+
   if (background) {
     /* Final Render Denoising */
     denoising.use = get_boolean(cscene, "use_denoising");
@@ -1189,6 +1240,13 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
       if (!get_boolean(clayer, "use_denoising")) {
         denoising.use = false;
       }
+    }
+
+    if (denoising.type == DENOISER_DLSS) {
+      denoising.start_sample = get_int(cscene, "denoising_start_sample");
+      denoising.after_sampling = get_boolean(cscene, "denoising_after_sampling");
+      configure_dlss("denoising_upscale_quality", DENOISER_UPSCALE_QUALITY);
+      return denoising;
     }
   }
   else {
@@ -1215,44 +1273,8 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
     }
 
     if (denoising.type == DENOISER_DLSS) {
-      /* Disable denoising when DLSS is not supported. */
-      if (!Denoiser::is_device_supported(denoising.type, denoise_device_info)) {
-        denoising.use = false;
-      }
-
-      denoising.start_sample = 0;
-
-      switch ((DenoiserUpscaleQuality)get_enum(cscene,
-                                               "preview_denoising_upscale_quality",
-                                               DENOISER_UPSCALE_NUM,
-                                               DENOISER_UPSCALE_BALANCED))
-      {
-        case DENOISER_UPSCALE_NONE:
-          denoising.quality = DENOISER_QUALITY_HIGH;
-          denoising.upscale_factor = 1.0f;
-          break;
-        case DENOISER_UPSCALE_QUALITY:
-          denoising.quality = DENOISER_QUALITY_HIGH;
-          denoising.upscale_factor = 1.0f / 0.66666667f;
-          break;
-        default:
-        case DENOISER_UPSCALE_BALANCED:
-          denoising.quality = DENOISER_QUALITY_BALANCED;
-          denoising.upscale_factor = 1.0f / 0.58f;
-          break;
-        case DENOISER_UPSCALE_PERFORMANCE:
-          denoising.quality = DENOISER_QUALITY_FAST;
-          denoising.upscale_factor = 2.0f;
-          break;
-        case DENOISER_UPSCALE_ULTRA_PERFORMANCE:
-          denoising.quality = DENOISER_QUALITY_FAST;
-          denoising.upscale_factor = 3.0f;
-          break;
-      }
-
-      denoising.passes = DENOISER_PASS_ALBEDO | DENOISER_PASS_SPECULAR_ALBEDO |
-                         DENOISER_PASS_NORMAL | DENOISER_PASS_ROUGHNESS | DENOISER_PASS_DEPTH |
-                         DENOISER_PASS_BACKWARD_MOTION | DENOISER_PASS_SPECULAR_MOTION;
+      denoising.after_sampling = get_boolean(cscene, "preview_denoising_after_sampling");
+      configure_dlss("preview_denoising_upscale_quality", DENOISER_UPSCALE_BALANCED);
       return denoising;
     }
   }

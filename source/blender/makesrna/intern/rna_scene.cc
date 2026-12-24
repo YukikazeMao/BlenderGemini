@@ -976,6 +976,8 @@ static void rna_Scene_set_set(PointerRNA *ptr, PointerRNA value, ReportList * /*
   scene->set = set;
 }
 
+void node_shader_glsl_npr_sync_global(Main *bmain, Scene *scene);
+
 void rna_Scene_set_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
 {
   Scene *scene = id_cast<Scene *>(ptr->owner_id);
@@ -988,6 +990,12 @@ void rna_Scene_set_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
      */
     DEG_id_tag_update_ex(bmain, &scene->set->id, ID_RECALC_BASE_FLAGS);
   }
+}
+
+static void rna_Scene_npr_global_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  Scene *scene = id_cast<Scene *>(ptr->owner_id);
+  node_shader_glsl_npr_sync_global(bmain, scene);
 }
 
 static void rna_Scene_camera_update(Main *bmain, Scene * /*scene_unused*/, PointerRNA *ptr)
@@ -8846,6 +8854,314 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  /* NPR Screen-Space Outline */
+
+  prop = RNA_def_property(srna, "use_outline", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", SCE_EEVEE_OUTLINE_ENABLED);
+  RNA_def_property_ui_text(
+      prop,
+      "NPR 描边 (Outline)",
+      "启用 EEVEE 内置屏幕空间 JFA 描边渲染通道（配合材质中的“描边控制”节点使用）");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* Picture-in-Picture / Ray Portal nested bounce count */
+  prop = RNA_def_property(srna, "portal_max_bounces", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "portal_max_bounces");
+  RNA_def_property_range(prop, 1, 8);
+  RNA_def_property_ui_range(prop, 1, 8, 1, -1);
+  RNA_def_property_int_default(prop, 1);
+  RNA_def_property_ui_text(
+      prop,
+      "画中画嵌套次数",
+      "EEVEE 实时画中画 / 传送门 (Ray Portal) 的递归嵌套层数（>1 可呈现镜廊/画中画多层套娃效果）");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* DDGI (Dynamic Diffuse Global Illumination) */
+  static const EnumPropertyItem eevee_ddgi_rays_items[] = {
+      {32, "32", 0, "32", "32 rays per probe (fastest)"},
+      {64, "64", 0, "64", "64 rays per probe"},
+      {128, "128", 0, "128", "128 rays per probe (balanced)"},
+      {256, "256", 0, "256", "256 rays per probe (highest quality)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "use_ddgi", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "ddgi_flags", SCE_EEVEE_DDGI_ENABLED);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop,
+      "DDGI",
+      "Enable Dynamic Diffuse Global Illumination probe volume for real-time light bounces");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_intensity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "ddgi_intensity");
+  RNA_def_property_range(prop, 0.0f, 100.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 5.0f, 1, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Indirect Intensity", "Multiplier for DDGI diffuse and rough glossy indirect lighting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_rays_per_probe", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "ddgi_rays_per_probe");
+  RNA_def_property_enum_items(prop, eevee_ddgi_rays_items);
+  RNA_def_property_enum_default(prop, 128);
+  RNA_def_property_ui_text(
+      prop, "Rays per Probe", "Number of rays traced per probe every frame");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_hysteresis", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "ddgi_hysteresis");
+  RNA_def_property_range(prop, 0.50f, 0.99f);
+  RNA_def_property_ui_range(prop, 0.50f, 0.99f, 1, 3);
+  RNA_def_property_float_default(prop, 0.95f);
+  RNA_def_property_ui_text(
+      prop, "Hysteresis", "Temporal blend factor; higher values reduce noise but converge slower");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_max_ray_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "ddgi_max_ray_distance");
+  RNA_def_property_range(prop, 1.0f, 500.0f);
+  RNA_def_property_ui_range(prop, 1.0f, 500.0f, 10, 1);
+  RNA_def_property_float_default(prop, 50.0f);
+  RNA_def_property_ui_text(
+      prop, "Max Ray Distance", "Maximum tracing distance for DDGI probe rays");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_bounce_energy", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "ddgi_bounce_energy");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1, 2);
+  RNA_def_property_float_default(prop, 0.85f);
+  RNA_def_property_ui_text(
+      prop, "Bounce Energy", "Fraction of diffuse and glossy energy reused at each probe update");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_normal_bias", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "ddgi_normal_bias");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1, 2);
+  RNA_def_property_float_default(prop, 0.15f);
+  RNA_def_property_ui_text(
+      prop, "Normal Bias", "Surface normal bias scaled by minimum probe spacing");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_view_bias", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "ddgi_view_bias");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1, 2);
+  RNA_def_property_float_default(prop, 0.25f);
+  RNA_def_property_ui_text(
+      prop, "View Bias", "View direction bias scaled by minimum probe spacing");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_debug_probes", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "ddgi_flags", SCE_EEVEE_DDGI_DEBUG_PROBES);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop, "Debug Probes", "Visualize DDGI probe spheres in the viewport");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* VBAO (Visibility Bitmask Ambient Occlusion) */
+  static const EnumPropertyItem eevee_vbao_slices_items[] = {
+      {2, "2", 0, "2", "2 slices (fastest)"},
+      {4, "4", 0, "4", "4 slices"},
+      {6, "6", 0, "6", "6 slices"},
+      {8, "8", 0, "8", "8 slices (highest quality)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem eevee_vbao_res_items[] = {
+      {1, "FULL", 0, "1:1 (Full)", "Trace VBAO at full resolution"},
+      {2, "HALF", 0, "1:2 (Half)", "Trace VBAO at half resolution with bilateral upsampling"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "use_vbao", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "vbao_flags", SCE_EEVEE_VBAO_ENABLED);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop,
+      "VBAO",
+      "Enable 32-bit Visibility Bitmask Ambient Occlusion for world and DDGI contact shadows");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_intensity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "vbao_intensity");
+  RNA_def_property_range(prop, 0.0f, 4.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 4.0f, 1, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Intensity", "Exponent controlling ambient occlusion contrast");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_radius", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "vbao_radius");
+  RNA_def_property_range(prop, 0.05f, 10.0f);
+  RNA_def_property_ui_range(prop, 0.05f, 10.0f, 1, 2);
+  RNA_def_property_float_default(prop, 0.65f);
+  RNA_def_property_ui_text(
+      prop, "Radius", "World-space occlusion sampling radius");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_thickness", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "vbao_thickness");
+  RNA_def_property_range(prop, 0.01f, 5.0f);
+  RNA_def_property_ui_range(prop, 0.01f, 5.0f, 1, 2);
+  RNA_def_property_float_default(prop, 0.25f);
+  RNA_def_property_ui_text(
+      prop, "Thickness", "Finite geometry thickness to prevent dark halos around thin objects");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_slices", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "vbao_slices");
+  RNA_def_property_enum_items(prop, eevee_vbao_slices_items);
+  RNA_def_property_enum_default(prop, 4);
+  RNA_def_property_ui_text(
+      prop, "Slices", "Number of evenly paired horizon slices per pixel");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_steps", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "vbao_steps");
+  RNA_def_property_range(prop, 2, 16);
+  RNA_def_property_ui_range(prop, 2, 16, 1, -1);
+  RNA_def_property_int_default(prop, 6);
+  RNA_def_property_ui_text(
+      prop, "Steps", "Number of depth march steps per slice direction");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_resolution_scale", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "vbao_resolution_scale");
+  RNA_def_property_enum_items(prop, eevee_vbao_res_items);
+  RNA_def_property_enum_default(prop, 2);
+  RNA_def_property_ui_text(
+      prop, "Resolution", "Tracing resolution scale for VBAO");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_use_denoise", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "vbao_flags", SCE_EEVEE_VBAO_DENOISE);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop, "Denoise", "Enable temporal reprojection and edge-preserving bilateral filtering");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "vbao_ddgi_weight", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "vbao_ddgi_weight");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1, 2);
+  RNA_def_property_float_default(prop, 0.65f);
+  RNA_def_property_ui_text(
+      prop, "DDGI Weight", "How strongly VBAO modulates DDGI indirect lighting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  /* RT Thickness (Hardware Ray-Traced Subsurface Thickness Estimation) */
+
+  static const EnumPropertyItem eevee_rt_thickness_res_items[] = {
+      {SCE_EEVEE_RT_THICKNESS_RES_FULL, "FULL", 0, "1:1 (Full)", "Full resolution ray tracing"},
+      {SCE_EEVEE_RT_THICKNESS_RES_HALF, "HALF", 0, "1:2 (Half)", "Half resolution with bilateral upsampling"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem eevee_rt_thickness_override_items[] = {
+      {SCE_EEVEE_RT_THICKNESS_OVERRIDE_AUTO,
+       "AUTO",
+       0,
+       "Auto",
+       "Respect explicit material Thin Wall / Slab thickness, apply RT thickness otherwise"},
+      {SCE_EEVEE_RT_THICKNESS_OVERRIDE_FORCE,
+       "FORCE_RT",
+       0,
+       "Force RT",
+       "Always override subsurface thickness with hardware ray-traced thickness"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "use_rt_thickness", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "rt_thickness_flags", SCE_EEVEE_RT_THICKNESS_ENABLED);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop,
+      "RT Thickness (Global)",
+      "Enable hardware ray-traced geometric thickness estimation for all SSS materials "
+      "(materials using Principled BSDF 'RT厚度估计' always enable it automatically)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "rt_thickness_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "rt_thickness_samples");
+  RNA_def_property_range(prop, 1, 4);
+  RNA_def_property_ui_range(prop, 1, 4, 1, -1);
+  RNA_def_property_int_default(prop, 1);
+  RNA_def_property_ui_text(
+      prop, "Samples", "Number of hemisphere ray queries per pixel for thickness estimation");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "rt_thickness_resolution", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "rt_thickness_resolution");
+  RNA_def_property_enum_items(prop, eevee_rt_thickness_res_items);
+  RNA_def_property_enum_default(prop, SCE_EEVEE_RT_THICKNESS_RES_HALF);
+  RNA_def_property_ui_text(
+      prop, "Resolution", "Evaluation resolution for RT thickness estimation");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "rt_thickness_max_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_float_sdna(prop, nullptr, "rt_thickness_max_distance");
+  RNA_def_property_range(prop, 0.01f, 10.0f);
+  RNA_def_property_ui_range(prop, 0.01f, 5.0f, 5, 3);
+  RNA_def_property_float_default(prop, 0.5f);
+  RNA_def_property_ui_text(
+      prop, "Max Distance", "Global hard upper bound for thickness ray queries in meters");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "rt_thickness_denoise", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "rt_thickness_flags", SCE_EEVEE_RT_THICKNESS_DENOISE);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop, "Denoise", "Enable 3x3 joint bilateral and lightweight temporal EMA filtering");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "rt_thickness_override_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "rt_thickness_override_mode");
+  RNA_def_property_enum_items(prop, eevee_rt_thickness_override_items);
+  RNA_def_property_enum_default(prop, SCE_EEVEE_RT_THICKNESS_OVERRIDE_AUTO);
+  RNA_def_property_ui_text(
+      prop, "Override Mode", "How RT thickness interacts with explicit material thickness settings");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "rt_thickness_debug", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "rt_thickness_flags", SCE_EEVEE_RT_THICKNESS_DEBUG);
+  RNA_def_property_boolean_default(prop, false);
+  RNA_def_property_ui_text(
+      prop, "Debug Heatmap", "Visualize estimated RT thickness as a color heatmap");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   /* Depth of Field */
 
   prop = RNA_def_property(srna, "bokeh_max_size", PROP_FLOAT, PROP_PIXEL);
@@ -9543,6 +9859,44 @@ void RNA_def_scene(BlenderRNA *brna)
   RNA_def_property_enum_default(prop, SCE_LOOP_MODE_INFINITE);
   RNA_def_property_ui_text(prop, "Loop Mode", "What to do when playback reaches the last frame");
   RNA_def_property_update(prop, NC_SCENE, nullptr);
+
+  /* Global NPR Top-Level Lit & Shadow Parameters */
+  prop = RNA_def_property(srna, "npr_global_use", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "npr_global_use", 1);
+  RNA_def_property_ui_text(prop, "启用全局 NPR 日光/阴影", "启用后所有 GLSL_NPR 节点共享并同步顶级日光与阴影参数");
+  RNA_def_property_update(prop, NC_SCENE | NC_MATERIAL | ND_SHADING, "rna_Scene_npr_global_update");
+
+  prop = RNA_def_property(srna, "npr_global_lit_tint", PROP_FLOAT, PROP_COLOR);
+  RNA_def_property_float_sdna(prop, nullptr, "npr_global_lit_tint");
+  RNA_def_property_array(prop, 4);
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "全局日光颜色", "同步所有 GLSL_NPR 节点的日光着色 (Lit Tint)");
+  RNA_def_property_update(prop, NC_SCENE | NC_MATERIAL | ND_SHADING, "rna_Scene_npr_global_update");
+
+  prop = RNA_def_property(srna, "npr_global_shadow_color", PROP_FLOAT, PROP_COLOR);
+  RNA_def_property_float_sdna(prop, nullptr, "npr_global_shadow_color");
+  RNA_def_property_array(prop, 4);
+  RNA_def_property_range(prop, 0.0f, 10.0f);
+  RNA_def_property_ui_text(prop, "全局阴影颜色", "同步所有 GLSL_NPR 节点的阴影颜色 (Shadow Color)");
+  RNA_def_property_update(prop, NC_SCENE | NC_MATERIAL | ND_SHADING, "rna_Scene_npr_global_update");
+
+  prop = RNA_def_property(srna, "npr_global_shadow_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "npr_global_shadow_strength");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "全局阴影强度", "同步所有 GLSL_NPR 节点的阴影强度 (Shadow Strength)");
+  RNA_def_property_update(prop, NC_SCENE | NC_MATERIAL | ND_SHADING, "rna_Scene_npr_global_update");
+
+  prop = RNA_def_property(srna, "npr_global_shadow_threshold", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "npr_global_shadow_threshold");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "全局阴影阈值", "同步所有 GLSL_NPR 节点的阴影阈值 (Shadow Threshold)");
+  RNA_def_property_update(prop, NC_SCENE | NC_MATERIAL | ND_SHADING, "rna_Scene_npr_global_update");
+
+  prop = RNA_def_property(srna, "npr_global_shadow_feather", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "npr_global_shadow_feather");
+  RNA_def_property_range(prop, 0.001f, 1.0f);
+  RNA_def_property_ui_text(prop, "全局阴影羽化", "同步所有 GLSL_NPR 节点的阴影羽化 (Shadow Feather)");
+  RNA_def_property_update(prop, NC_SCENE | NC_MATERIAL | ND_SHADING, "rna_Scene_npr_global_update");
 
   prop = RNA_def_property(srna, "compositor_effects", PROP_COLLECTION, PROP_NONE);
   RNA_def_property_struct_type(prop, "SceneCompositorEffect");

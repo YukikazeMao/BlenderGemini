@@ -653,6 +653,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_get_vector_component.bsl.hh
   shaders/material/gpu_shader_material_glass.bsl.hh
   shaders/material/gpu_shader_material_glossy.bsl.hh
+  shaders/material/gpu_shader_material_glsl_npr.bsl.hh
   shaders/material/gpu_shader_material_hair.bsl.hh
   shaders/material/gpu_shader_material_hair_info.bsl.hh
   shaders/material/gpu_shader_material_hash_value.bsl.hh
@@ -669,6 +670,8 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_light_info.bsl.hh
   shaders/material/gpu_shader_material_light_iter_internal.bsl.hh
   shaders/material/gpu_shader_material_light_path.bsl.hh
+  shaders/material/gpu_shader_material_light_projection.bsl.hh
+  shaders/material/gpu_shader_material_light_projection_lib.bsl.hh
   shaders/material/gpu_shader_material_map_range.bsl.hh
   shaders/material/gpu_shader_material_mapping.bsl.hh
   shaders/material/gpu_shader_material_matrix_svd.bsl.hh
@@ -682,6 +685,7 @@ set(GLSL_SRC
   shaders/material/gpu_shader_material_open_pbr_util.bsl.hh
   shaders/material/gpu_shader_material_output_aov.bsl.hh
   shaders/material/gpu_shader_material_output_material.bsl.hh
+  shaders/material/gpu_shader_material_outline_control.bsl.hh
   shaders/material/gpu_shader_material_output_world.bsl.hh
   shaders/material/gpu_shader_material_particle_info.bsl.hh
   shaders/material/gpu_shader_material_point_info.bsl.hh

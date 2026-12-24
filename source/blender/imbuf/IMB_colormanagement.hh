@@ -33,6 +33,10 @@ struct Main;
 struct MainColorspace;
 struct bContext;
 
+namespace gpu {
+class Texture;
+}
+
 namespace ocio {
 class CPUProcessor;
 class ColorSpace;
@@ -526,12 +530,34 @@ void IMB_colormanagement_colorspace_items_add(EnumPropertyItem **items, int *tot
 /* -------------------------------------------------------------------- */
 /** \name Pixel Processor Functions
  * \{ */
+struct CustomLUTData {
+  int size = 0;
+  Vector<float> rgba;
+  mutable gpu::Texture *gpu_tex = nullptr;
+
+  ~CustomLUTData();
+};
+
+std::shared_ptr<const CustomLUTData> IMB_custom_lut_load(const char *filepath, int layout_mode);
+gpu::Texture *IMB_custom_lut_gpu_texture_get(const CustomLUTData *lut);
+void IMB_custom_lut_apply_pixel(const CustomLUTData *lut, float rgb[3], float intensity);
+void IMB_custom_lut_apply_buffer(const CustomLUTData *lut,
+                                 float *buffer,
+                                 int width,
+                                 int height,
+                                 int channels,
+                                 float intensity);
+void IMB_custom_lut_exit();
+
 class ColormanageProcessor : NonCopyable {
   using ProcessorType =
       std::variant<std::shared_ptr<const ocio::CPUProcessor>, const ocio::CPUProcessor *>;
 
   ProcessorType cpu_processor_ = nullptr;
   CurveMapping *curve_mapping_ = nullptr;
+  std::shared_ptr<const CustomLUTData> custom_lut_;
+  float custom_lut_intensity_ = 0.0f;
+  int custom_lut_input_space_ = 0;
   bool is_data_result_ = false;
 
  public:

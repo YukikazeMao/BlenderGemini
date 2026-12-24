@@ -50,6 +50,9 @@ enum eMaterialPipeline {
 
   /* Pipeline for surfel capture. */
   MAT_PIPE_CAPTURE,
+
+  /* Pipeline for baking native Light node trees into cookie atlas layers. */
+  MAT_PIPE_LIGHT_BAKE,
 };
 
 /**

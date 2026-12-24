@@ -41,6 +41,8 @@ static StructRNA *rna_LightProbe_refine(PointerRNA *ptr)
       return RNA_LightProbeSphere;
     case LIGHTPROBE_TYPE_VOLUME:
       return RNA_LightProbeVolume;
+    case LIGHTPROBE_TYPE_DDGI:
+      return RNA_LightProbeDDGI;
     default:
       return RNA_LightProbe;
   }
@@ -79,6 +81,11 @@ static EnumPropertyItem lightprobe_type_items[] = {
      ICON_LIGHTPROBE_VOLUME,
      "Volume",
      "Light probe that captures low frequency lighting inside a volume"},
+    {LIGHTPROBE_TYPE_DDGI,
+     "DDGI",
+     ICON_LIGHTPROBE_VOLUME,
+     "DDGI Volume",
+     "Dynamic Diffuse Global Illumination probe volume"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -451,12 +458,59 @@ static void rna_def_lightprobe_volume(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_LightProbe_recalc");
 }
 
+static void rna_def_lightprobe_ddgi(BlenderRNA *brna)
+{
+  StructRNA *srna;
+  PropertyRNA *prop;
+
+  srna = RNA_def_struct(brna, "LightProbeDDGI", "LightProbe");
+  RNA_def_struct_sdna(srna, "LightProbe");
+  RNA_def_struct_ui_text(
+      srna,
+      "DDGI Volume Probe",
+      "Dynamic Diffuse Global Illumination probe volume for real-time indirect lighting");
+  RNA_def_struct_ui_icon(srna, ICON_LIGHTPROBE_VOLUME);
+
+  prop = RNA_def_property(srna, "ddgi_resolution", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "ddgi_resolution");
+  RNA_def_property_array(prop, 3);
+  RNA_def_property_range(prop, 2, 64);
+  RNA_def_property_ui_range(prop, 2, 64, 1, -1);
+  RNA_def_property_ui_text(
+      prop, "Resolution", "Number of DDGI probes along each local axis");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_LightProbe_recalc");
+
+  prop = RNA_def_property(srna, "ddgi_intensity_scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "ddgi_intensity_scale");
+  RNA_def_property_range(prop, 0.0f, 100.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 5.0f, 1, 2);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(
+      prop, "Intensity Scale", "Per-volume multiplier combined with global DDGI intensity");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_use_relocation", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "ddgi_flag", LIGHTPROBE_DDGI_USE_RELOCATION);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop, "Probe Relocation", "Automatically push probes away from geometry walls");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, nullptr);
+
+  prop = RNA_def_property(srna, "ddgi_use_classification", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "ddgi_flag", LIGHTPROBE_DDGI_USE_CLASSIFICATION);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop, "Probe Classification", "Automatically deactivate probes stuck inside solid geometry");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, nullptr);
+}
+
 void RNA_def_lightprobe(BlenderRNA *brna)
 {
   rna_def_lightprobe(brna);
   rna_def_lightprobe_plane(brna);
   rna_def_lightprobe_sphere(brna);
   rna_def_lightprobe_volume(brna);
+  rna_def_lightprobe_ddgi(brna);
 }
 
 }  // namespace blender

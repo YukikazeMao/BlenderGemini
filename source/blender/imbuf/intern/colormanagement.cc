@@ -568,6 +568,7 @@ void colormanage_environment_setup_for_test(std::optional<std::string> blender_o
 void colormanagement_exit()
 {
   global_gpu_state.reset();
+  IMB_custom_lut_exit();
   colormanage_free_config();
 }
 
@@ -2053,6 +2054,8 @@ static bool is_colorspace_same_as_display(const ColorSpace *colorspace,
   if (view_settings) {
     if ((view_settings->flag & COLORMANAGE_VIEW_USE_CURVES) != 0 ||
         (view_settings->flag & COLORMANAGE_VIEW_USE_WHITE_BALANCE) != 0 ||
+        ((view_settings->flag & COLORMANAGE_VIEW_USE_CUSTOM_LUT) != 0 &&
+         view_settings->custom_lut_path[0] != '\0' && view_settings->custom_lut_intensity > 0.0f) ||
         view_settings->exposure != 0.0f || view_settings->gamma != 1.0f)
     {
       return false;
@@ -3871,10 +3874,15 @@ ColormanageProcessor::ColormanageProcessor(ColormanageProcessor &&other) noexcep
 {
   cpu_processor_ = std::move(other.cpu_processor_);
   curve_mapping_ = other.curve_mapping_;
+  custom_lut_ = std::move(other.custom_lut_);
+  custom_lut_intensity_ = other.custom_lut_intensity_;
+  custom_lut_input_space_ = other.custom_lut_input_space_;
   is_data_result_ = other.is_data_result_;
 
   other.cpu_processor_ = nullptr;
   other.curve_mapping_ = nullptr;
+  other.custom_lut_intensity_ = 0.0f;
+  other.custom_lut_input_space_ = 0;
   other.is_data_result_ = false;
 }
 ColormanageProcessor &ColormanageProcessor::operator=(ColormanageProcessor &&other) noexcept
@@ -3889,10 +3897,15 @@ ColormanageProcessor &ColormanageProcessor::operator=(ColormanageProcessor &&oth
 
   cpu_processor_ = std::move(other.cpu_processor_);
   curve_mapping_ = other.curve_mapping_;
+  custom_lut_ = std::move(other.custom_lut_);
+  custom_lut_intensity_ = other.custom_lut_intensity_;
+  custom_lut_input_space_ = other.custom_lut_input_space_;
   is_data_result_ = other.is_data_result_;
 
   other.cpu_processor_ = nullptr;
   other.curve_mapping_ = nullptr;
+  other.custom_lut_intensity_ = 0.0f;
+  other.custom_lut_input_space_ = 0;
   other.is_data_result_ = false;
 
   return *this;
@@ -3991,6 +4004,18 @@ ColormanageProcessor ColormanageProcessor::display_processor_new(
     BKE_curvemapping_premultiply(cm_processor.curve_mapping_, false);
   }
 
+  if (!inverse && (applied_view_settings->flag & COLORMANAGE_VIEW_USE_CUSTOM_LUT) != 0 &&
+      applied_view_settings->custom_lut_path[0] != '\0' &&
+      applied_view_settings->custom_lut_intensity > 0.0f)
+  {
+    cm_processor.custom_lut_ = IMB_custom_lut_load(applied_view_settings->custom_lut_path,
+                                                   applied_view_settings->custom_lut_layout);
+    if (cm_processor.custom_lut_) {
+      cm_processor.custom_lut_intensity_ = applied_view_settings->custom_lut_intensity;
+      cm_processor.custom_lut_input_space_ = applied_view_settings->custom_lut_input_space;
+    }
+  }
+
   return cm_processor;
 }
 
@@ -4017,10 +4042,8 @@ bool ColormanageProcessor::is_data_result() const
 
 bool ColormanageProcessor::is_noop() const
 {
-  if (curve_mapping_) {
-    /* Consider processor which has curve mapping as a non no-op.
-     * This is mainly for the simplicity of the check, since the current cases where this
-     * function is used the curve mapping is never assigned. */
+  if (curve_mapping_ || (custom_lut_ && custom_lut_intensity_ > 0.0f)) {
+    /* Consider processor which has curve mapping or custom LUT as a non no-op. */
     return false;
   }
 
@@ -4046,10 +4069,17 @@ void ColormanageProcessor::apply_v4(float pixel[4]) const
   if (curve_mapping_) {
     BKE_curvemapping_evaluate_premulRGBF(curve_mapping_, pixel, pixel);
   }
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_SCENE_LINEAR) {
+    IMB_custom_lut_apply_pixel(custom_lut_.get(), pixel, custom_lut_intensity_);
+  }
 
   const ocio::CPUProcessor *cpu_processor = get_cpu_processor();
   if (cpu_processor) {
     cpu_processor->apply_rgba(pixel);
+  }
+
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_DISPLAY_SRGB) {
+    IMB_custom_lut_apply_pixel(custom_lut_.get(), pixel, custom_lut_intensity_);
   }
 }
 
@@ -4058,10 +4088,17 @@ void ColormanageProcessor::apply_v4_predivide(float pixel[4]) const
   if (curve_mapping_) {
     BKE_curvemapping_evaluate_premulRGBF(curve_mapping_, pixel, pixel);
   }
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_SCENE_LINEAR) {
+    IMB_custom_lut_apply_pixel(custom_lut_.get(), pixel, custom_lut_intensity_);
+  }
 
   const ocio::CPUProcessor *cpu_processor = get_cpu_processor();
   if (cpu_processor) {
     cpu_processor->apply_rgba_predivide(pixel);
+  }
+
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_DISPLAY_SRGB) {
+    IMB_custom_lut_apply_pixel(custom_lut_.get(), pixel, custom_lut_intensity_);
   }
 }
 
@@ -4070,10 +4107,17 @@ void ColormanageProcessor::apply_v3(float pixel[3]) const
   if (curve_mapping_) {
     BKE_curvemapping_evaluate_premulRGBF(curve_mapping_, pixel, pixel);
   }
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_SCENE_LINEAR) {
+    IMB_custom_lut_apply_pixel(custom_lut_.get(), pixel, custom_lut_intensity_);
+  }
 
   const ocio::CPUProcessor *cpu_processor = get_cpu_processor();
   if (cpu_processor) {
     cpu_processor->apply_rgb(pixel);
+  }
+
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_DISPLAY_SRGB) {
+    IMB_custom_lut_apply_pixel(custom_lut_.get(), pixel, custom_lut_intensity_);
   }
 }
 
@@ -4112,6 +4156,11 @@ void ColormanageProcessor::apply(
     }
   }
 
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_SCENE_LINEAR) {
+    IMB_custom_lut_apply_buffer(
+        custom_lut_.get(), buffer, width, height, channels, custom_lut_intensity_);
+  }
+
   const ocio::CPUProcessor *cpu_processor = get_cpu_processor();
   if (cpu_processor && channels >= 3) {
     /* apply OCIO processor */
@@ -4130,6 +4179,11 @@ void ColormanageProcessor::apply(
     else {
       cpu_processor->apply(img);
     }
+  }
+
+  if (custom_lut_ && custom_lut_input_space_ == CUSTOM_LUT_INPUT_DISPLAY_SRGB) {
+    IMB_custom_lut_apply_buffer(
+        custom_lut_.get(), buffer, width, height, channels, custom_lut_intensity_);
   }
 }
 
@@ -4245,6 +4299,22 @@ bool IMB_colormanagement_setup_glsl_draw_from_space(
                                                  false;
   display_parameters.use_scope_space = (display_space == DISPLAY_SPACE_SCOPE);
   display_parameters.opacity = opacity;
+
+  if ((applied_view_settings->flag & COLORMANAGE_VIEW_USE_CUSTOM_LUT) != 0 &&
+      applied_view_settings->custom_lut_path[0] != '\0' &&
+      applied_view_settings->custom_lut_intensity > 0.0f)
+  {
+    std::shared_ptr<const CustomLUTData> lut = IMB_custom_lut_load(
+        applied_view_settings->custom_lut_path, applied_view_settings->custom_lut_layout);
+    if (lut) {
+      if (gpu::Texture *lut_tex = IMB_custom_lut_gpu_texture_get(lut.get())) {
+        display_parameters.custom_lut_texture = lut_tex;
+        display_parameters.custom_lut_size = lut->size;
+        display_parameters.custom_lut_intensity = applied_view_settings->custom_lut_intensity;
+        display_parameters.custom_lut_input_mode = applied_view_settings->custom_lut_input_space;
+      }
+    }
+  }
 
   /* Bind shader. Internally GPU shaders are created and cached on demand. */
   global_gpu_state.gpu_shader_bound = g_config()->get_gpu_shader_binder().display_bind(

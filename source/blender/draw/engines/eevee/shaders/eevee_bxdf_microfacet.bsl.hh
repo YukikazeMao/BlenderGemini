@@ -362,10 +362,22 @@ float3 bxdf_ggx_dominant_direction_transmission(float3 N, float3 V, float ior, f
 
 LightProbeRay bxdf_ggx_lightprobe_reflection(ClosureReflection cl, float3 V)
 {
+  float3 N_probe = cl.N;
+  if (cl.anisotropy > 1e-4f) {
+    const float3 up = (abs(cl.N.z) < 0.9999f) ? float3(0.0f, 0.0f, 1.0f) :
+                                                float3(1.0f, 0.0f, 0.0f);
+    const float3 T_ref = safe_normalize(cross(up, cl.N));
+    const float3 B_ref = cross(cl.N, T_ref);
+    const float phi = cl.tangent_angle * (2.0f * M_PI);
+    const float3 B_surf = -sin(phi) * T_ref + cos(phi) * B_ref;
+    const float3 aniso_dir = cross(V, B_surf);
+    const float3 aniso_N = safe_normalize(cross(aniso_dir, B_surf));
+    N_probe = safe_normalize(mix(cl.N, aniso_N, saturate(cl.anisotropy) * 0.5f));
+  }
   LightProbeRay probe;
   probe.perceptual_roughness = cl.roughness;
   probe.dominant_direction = bxdf_ggx_dominant_direction_reflection(
-      cl.N, V, probe.perceptual_roughness);
+      N_probe, V, probe.perceptual_roughness);
   return probe;
 }
 
@@ -420,7 +432,8 @@ ClosureLight bxdf_ggx_light_reflection(const UtilityTexture &util_tx,
   ClosureLight light;
   light.N = cl.N;
   light.type = LIGHT_SPECULAR;
-  eevee::LTCData::pack_ltc_lut(light, util_tx, light.N, V, cos_theta, cl.roughness);
+  eevee::LTCData::pack_ltc_lut_aniso(
+      light, util_tx, light.N, V, cos_theta, cl.roughness, cl.anisotropy, cl.tangent_angle);
 
   return light;
 }

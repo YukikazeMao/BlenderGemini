@@ -7,6 +7,7 @@
 #include "eevee_bxdf_types.bsl.hh"
 #include "eevee_light_iter.bsl.hh"
 #include "eevee_light_lib.bsl.hh"
+#include "eevee_light_style_lib.bsl.hh"
 #include "eevee_ltc_lib.bsl.hh"
 #include "eevee_shadow.bsl.hh"
 #include "eevee_shadow_tracing.bsl.hh"
@@ -20,6 +21,7 @@ struct LightEvalConstants {
   /* Same as above but clamped to a minimum of 1 to avoid zero sized arrays. */
   [[compilation_constant]] int light_closure_count_reflect;
   [[compilation_constant]] int light_closure_count_transmit;
+  [[compilation_constant]] bool is_indirect_light = false;
 };
 
 struct LightEvalData {
@@ -27,6 +29,7 @@ struct LightEvalData {
 
   [[resource_table]] ShadowRenderData shadow_data;
   [[resource_table]] UtilityTexture utility_tx;
+  [[sampler(LIGHT_COOKIE_TEX_SLOT)]] sampler2DArray cookie_tx;
 };
 
 namespace light {
@@ -46,6 +49,7 @@ void eval_single_closure(sampler2DArray util_tx,
                          LightVector lv,
                          LightShape shape,
                          ClosureLight &cl,
+                         float3 style_tint,
                          float attenuation,
                          float shadow)
 {
@@ -57,7 +61,7 @@ void eval_single_closure(sampler2DArray util_tx,
   LTCData ltc_data = LTCData::unpack_from(cl);
   float ltc_result = ltc::evaluate(util_tx, light, shape, lv, ltc_data);
 
-  float3 out_radiance = light.color * ltc_result;
+  float3 out_radiance = light.color * style_tint * ltc_result;
   float visibility = shadow * attenuation;
   cl.light_shadowed += visibility * out_radiance;
   cl.light_unshadowed += attenuation * out_radiance;
@@ -113,6 +117,11 @@ template<bool is_transmission> struct EvalCtx {
     }
 
     LightShape shape = LightShape::get(light, lv);
+    if (srt.constants.is_indirect_light) [[static_branch]] {
+      attenuation *= max(light.style_params1.w, 0.0f);
+    }
+    float3 style_tint = eevee::light::light_style_color(light, P, lv, srt.cookie_tx) *
+                        light_falloff_compensation(light, lv.dist);
 
     const UtilityTexture &util = srt.utility_tx;
     const auto &util_tx = util.utility_tx;
@@ -120,12 +129,14 @@ template<bool is_transmission> struct EvalCtx {
     for (uint i = 0u; i < 3; i++) [[unroll]] {
       if constexpr (is_transmission) {
         if (srt.constants.light_closure_eval_count_transmit > i) [[static_branch]] {
-          eval_single_closure(util_tx, light, lv, shape, stack.cl[i], attenuation, shadow);
+          eval_single_closure(
+              util_tx, light, lv, shape, stack.cl[i], style_tint, attenuation, shadow);
         }
       }
       else {
         if (srt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
-          eval_single_closure(util_tx, light, lv, shape, stack.cl[i], attenuation, shadow);
+          eval_single_closure(
+              util_tx, light, lv, shape, stack.cl[i], style_tint, attenuation, shadow);
         }
       }
     }

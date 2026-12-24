@@ -226,6 +226,8 @@ class RayTraceModule {
   gpu::Texture *screen_radiance_back_tx_ = nullptr;
 
   Texture radiance_dummy_black_tx_ = {"radiance_dummy_black_tx"};
+  /** Unoccluded sky/distant visibility factor from Fast GI for DDGI blending. */
+  Texture fast_gi_visibility_tx_ = {"fast_gi_visibility_tx"};
   /** Dummy texture when the tracing is disabled. */
   TextureFromPool dummy_result_tx_ = {"dummy_result_tx"};
   /** Pointer to `inst_.render_buffers.depth_tx` updated before submission. */
@@ -247,6 +249,18 @@ class RayTraceModule {
   RayTraceModule(Instance &inst, RayTraceData &data) : inst_(inst), data_(data) {};
 
   void init();
+
+  Texture &fast_gi_visibility_tx()
+  {
+    if (!fast_gi_visibility_tx_.is_valid()) {
+      fast_gi_visibility_tx_.ensure_2d(
+          gpu::TextureFormat::SFLOAT_16,
+          int2(1),
+          GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
+      fast_gi_visibility_tx_.clear(float4(1.0f));
+    }
+    return fast_gi_visibility_tx_;
+  }
 
   void sync();
 

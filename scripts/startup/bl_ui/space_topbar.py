@@ -579,6 +579,7 @@ class TOPBAR_MT_render(Menu):
         props = layout.operator("render.render", text="Render Animation", icon='RENDER_ANIMATION')
         props.animation = True
         props.use_viewport = True
+        layout.operator("render.cli_render_animation", text="Command Line Render Animation", icon='CONSOLE')
 
         layout.separator()
 
@@ -590,6 +591,13 @@ class TOPBAR_MT_render(Menu):
             props = layout.operator("render.render", text="Render Sequencer Animation", icon='RENDER_ANIMATION')
             props.animation = True
             props.use_viewport = True
+            props.use_sequencer_scene = True
+
+            props = layout.operator(
+                "render.cli_render_animation",
+                text="Command Line Render Sequencer Animation",
+                icon='CONSOLE',
+            )
             props.use_sequencer_scene = True
 
             layout.separator()

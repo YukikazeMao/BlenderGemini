@@ -49,6 +49,17 @@ class CAMERA_PT_safe_areas_presets(PresetPanel, Panel):
     }
 
 
+class CAMERA_PT_dof_presets(PresetPanel, Panel):
+    bl_label = "散景预设 (Bokeh)"
+    preset_subdir = "camera/dof"
+    preset_operator = "script.execute_preset"
+    preset_add_operator = "camera.dof_preset_add"
+    COMPAT_ENGINES = {
+        'BLENDER_EEVEE',
+        'BLENDER_WORKBENCH',
+    }
+
+
 class DATA_PT_context_camera(CameraButtonsPanel, Panel):
     bl_label = ""
     bl_options = {'HIDE_HEADER'}
@@ -165,6 +176,24 @@ class DATA_PT_lens(CameraButtonsPanel, Panel):
         sub = col.column(align=True)
         sub.prop(cam, "clip_start", text="Clip Start")
         sub.prop(cam, "clip_end", text="End", text_ctxt=i18n_contexts.id_camera)
+
+        if cam.type == 'PERSP' and context.engine == 'BLENDER_EEVEE':
+            col.separator()
+            col.prop(cam, "brown_conrady_enable", text="Brown-Conrady 镜头畸变")
+            if cam.brown_conrady_enable:
+                box = col.box()
+                bcol = box.column()
+                bcol.prop(cam, "brown_conrady_preset", text="预设")
+                bcol.prop(cam, "brown_conrady_strength", text="总强度")
+                sub_k = bcol.column(align=True)
+                sub_k.prop(cam, "brown_conrady_k1", text="径向 K1 (r²)")
+                sub_k.prop(cam, "brown_conrady_k2", text="径向 K2 (r⁴)")
+                sub_k.prop(cam, "brown_conrady_k3", text="径向 K3 (r⁶)")
+                sub_p = bcol.column(align=True)
+                sub_p.prop(cam, "brown_conrady_p1", text="切向 P1 (Y)")
+                sub_p.prop(cam, "brown_conrady_p2", text="切向 P2 (X)")
+                bcol.prop(cam, "brown_conrady_squeeze", text="变形挤压比")
+                bcol.prop(cam, "brown_conrady_autofit", text="自动适配画面边界")
 
 
 class DATA_PT_camera_stereoscopy(CameraButtonsPanel, Panel):
@@ -304,6 +333,9 @@ class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
         'BLENDER_WORKBENCH',
     }
 
+    def draw_header_preset(self, _context):
+        CAMERA_PT_dof_presets.draw_panel_header(self.layout)
+
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
@@ -316,11 +348,129 @@ class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
 
         col = flow.column()
         col.prop(dof, "aperture_fstop")
+        col.prop(dof, "bokeh_preset")
 
-        col = flow.column()
-        col.prop(dof, "aperture_blades")
-        col.prop(dof, "aperture_rotation")
-        col.prop(dof, "aperture_ratio")
+        preset = dof.bokeh_preset
+        if preset == 'CUSTOM':
+            col = flow.column()
+            col.prop(dof, "aperture_blades")
+            sub = col.column()
+            sub.active = dof.aperture_blades >= 3
+            sub.prop(dof, "bokeh_blade_curvature")
+            col.prop(dof, "aperture_rotation")
+            col.prop(dof, "aperture_ratio")
+            sub = col.column()
+            sub.active = abs(dof.aperture_ratio - 1.0) > 1e-4
+            sub.prop(dof, "bokeh_anamorphic_flip_fg")
+
+            col = flow.column()
+            col.prop(dof, "bokeh_bubble")
+            sub = col.column()
+            sub.active = abs(dof.bokeh_bubble) > 1e-4
+            sub.prop(dof, "bokeh_bubble_invert_fg")
+
+            col.separator()
+            col.prop(dof, "bokeh_cats_eye")
+            sub = col.column()
+            sub.active = dof.bokeh_cats_eye > 0.0
+            sub.prop(dof, "bokeh_cats_eye_asymmetry")
+            sub.prop(dof, "bokeh_cats_eye_invert_fg")
+            col.prop(dof, "bokeh_hood_cut")
+
+            col.separator()
+            col.prop(dof, "bokeh_swirl")
+            col.prop(dof, "bokeh_astigmatism")
+            col.prop(dof, "bokeh_coma")
+            col.prop(dof, "bokeh_field_curvature")
+
+            col.separator()
+            col.prop(dof, "bokeh_donut_radius")
+            sub = col.column()
+            sub.active = dof.bokeh_donut_radius > 0.0
+            sub.prop(dof, "bokeh_donut_eccentricity")
+            sub.prop(dof, "bokeh_donut_spider")
+
+            col.separator()
+            col.prop(dof, "bokeh_outline_strength")
+            sub = col.column()
+            sub.active = dof.bokeh_outline_strength > 0.0 and dof.bokeh_cats_eye > 0.0
+            sub.prop(dof, "bokeh_cats_eye_rim_mode")
+
+            col.separator()
+            col.prop(dof, "bokeh_dirt_strength")
+            sub = col.column()
+            sub.active = dof.bokeh_dirt_strength > 0.0
+            sub.prop(dof, "bokeh_dirt_shape")
+            sub.prop(dof, "bokeh_dirt_seed")
+            sub.prop(dof, "bokeh_dirt_rotation")
+            if dof.bokeh_dirt_shape in {'DUST', 'STREAK', 'SCRATCHES'}:
+                sub.prop(dof, "bokeh_dirt_diffraction")
+
+            col.separator()
+            col.prop(dof, "bokeh_dispersion_mode")
+            sub = col.column()
+            sub.active = dof.bokeh_dispersion_mode != 'NONE'
+            sub.prop(dof, "bokeh_dispersion_strength")
+            sub.prop(dof, "bokeh_dispersion_invert_fg")
+
+            col.separator()
+            col.prop(dof, "bokeh_preserve_energy")
+            col.prop(dof, "bokeh_bloom")
+            sub = col.column()
+            sub.active = dof.bokeh_bloom > 0.0
+            sub.prop(dof, "bokeh_bloom_radius")
+            col.prop(dof, "bokeh_gamma")
+            col.template_ID(dof, "bokeh_image", open="image.open")
+        elif preset == 'BUBBLE':
+            col = flow.column()
+            col.prop(dof, "bokeh_bubble")
+            col.prop(dof, "bokeh_bubble_invert_fg")
+            col.prop(dof, "bokeh_outline_strength")
+            col.prop(dof, "bokeh_cats_eye")
+            col.prop(dof, "bokeh_bloom")
+            col.prop(dof, "bokeh_preserve_energy")
+        elif preset == 'SWIRL':
+            col = flow.column()
+            col.prop(dof, "bokeh_swirl")
+            col.prop(dof, "bokeh_cats_eye")
+            col.prop(dof, "bokeh_field_curvature")
+            col.prop(dof, "bokeh_astigmatism")
+            col.prop(dof, "bokeh_preserve_energy")
+        elif preset == 'ANAMORPHIC':
+            col = flow.column()
+            col.prop(dof, "aperture_ratio")
+            col.prop(dof, "bokeh_anamorphic_flip_fg")
+            col.prop(dof, "bokeh_cats_eye")
+            col.prop(dof, "bokeh_hood_cut")
+            col.prop(dof, "bokeh_dispersion_strength")
+            col.prop(dof, "bokeh_preserve_energy")
+        elif preset == 'DONUT':
+            col = flow.column()
+            col.prop(dof, "bokeh_donut_radius")
+            col.prop(dof, "bokeh_donut_eccentricity")
+            col.prop(dof, "bokeh_donut_spider")
+            col.prop(dof, "bokeh_cats_eye")
+            col.prop(dof, "bokeh_preserve_energy")
+        elif preset == 'CATS_EYE':
+            col = flow.column()
+            col.prop(dof, "bokeh_cats_eye")
+            col.prop(dof, "bokeh_cats_eye_asymmetry")
+            col.prop(dof, "bokeh_cats_eye_invert_fg")
+            col.prop(dof, "bokeh_hood_cut")
+            col.prop(dof, "bokeh_outline_strength")
+        elif preset == 'CREAMY':
+            col = flow.column()
+            col.prop(dof, "bokeh_bubble")
+            col.prop(dof, "bokeh_cats_eye")
+            col.prop(dof, "bokeh_bloom")
+            col.prop(dof, "bokeh_preserve_energy")
+        elif preset == 'NINJA_STAR':
+            col = flow.column()
+            col.prop(dof, "aperture_blades")
+            col.prop(dof, "bokeh_blade_curvature")
+            col.prop(dof, "aperture_rotation")
+            col.prop(dof, "bokeh_cats_eye")
+            col.prop(dof, "bokeh_coma")
 
 
 class DATA_PT_camera_background_image(CameraButtonsPanel, Panel):
@@ -594,6 +744,7 @@ class DATA_PT_custom_props_camera(CameraButtonsPanel, PropertyPanel, Panel):
 classes = (
     CAMERA_PT_presets,
     CAMERA_PT_safe_areas_presets,
+    CAMERA_PT_dof_presets,
     DATA_PT_context_camera,
     DATA_PT_lens,
     DATA_PT_camera_dof,

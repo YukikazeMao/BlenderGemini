@@ -151,6 +151,11 @@ class PathTraceDisplay {
   /* Flush outstanding display commands before ending the render loop. */
   void flush();
 
+  /* Native EEVEE DepthOfField takeover passthrough to the underlying DisplayDriver. */
+  bool supports_eevee_dof() const;
+  void set_eevee_dof_enabled(bool enabled);
+  void update_eevee_dof_depth(const float *depth_pixels, int width, int height);
+
  private:
   /* Display driver implemented by the host application. */
   unique_ptr<DisplayDriver> driver_;

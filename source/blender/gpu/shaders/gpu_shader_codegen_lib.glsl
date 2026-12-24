@@ -158,6 +158,8 @@ struct ClosureReflection {
   packed_float3 color;
   packed_float3 N;
   float roughness;
+  float anisotropy;
+  float tangent_angle;
 };
 
 struct ClosureRefraction {
@@ -229,6 +231,8 @@ ClosureReflection to_closure_reflection(ClosureUndetermined cl)
   closure.N = cl.N;
   closure.color = cl.color;
   closure.roughness = cl.data.x;
+  closure.anisotropy = cl.data.y;
+  closure.tangent_angle = cl.data.z;
   return closure;
 }
 

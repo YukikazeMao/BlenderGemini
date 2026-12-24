@@ -169,11 +169,19 @@ def show_denoise_active(context):
     if not cscene.use_denoising:
         return False
 
+    if cscene.denoiser == 'DLSS':
+        return has_dlss_gpu_devices(context)
+
     if cscene.denoiser == 'OPTIX':
         return has_optixdenoiser_gpu_devices(context)
 
     # OIDN is always available, thanks to CPU support
     return True
+
+
+def show_dlss_active(context):
+    cscene = context.scene.cycles
+    return cscene.use_denoising and cscene.denoiser == 'DLSS' and has_dlss_gpu_devices(context)
 
 
 def show_preview_dlss_active(context):
@@ -279,7 +287,13 @@ class CYCLES_RENDER_PT_sampling_viewport_denoise(CyclesButtonsPanel, Panel):
 
         if effective_preview_denoiser == 'DLSS':
             if has_dlss_gpu_devices(context):
-                col.prop(cscene, "preview_denoising_upscale_quality", text="Upscale Mode")
+                col.label(text="[实验性] 体积雾不受支持，DLSS_RR 档位暂不可用（默认为无）", icon='ERROR')
+                col.label(text="景深支持较差，建议在相机中开启「不参考景深」", icon='INFO')
+                col.prop(cscene, "preview_denoising_upscale_quality", text="超分模式")
+                col.prop(cscene, "preview_denoising_after_sampling", text="采样完成后降噪")
+                sub = col.column()
+                sub.active = not cscene.preview_denoising_after_sampling
+                sub.prop(cscene, "preview_denoising_start_sample", text="起始采样")
             else:
                 col.label_multiline(
                     text=rpt_("Requires NVIDIA GPU with compute capability %s and NVIDIA driver version %s or newer.") %
@@ -317,6 +331,7 @@ class CYCLES_RENDER_PT_sampling_render(CyclesButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         heading = layout.column(align=True, heading="Noise Threshold")
+        heading.active = not show_dlss_active(context)
         row = heading.row(align=True)
         row.prop(cscene, "use_adaptive_sampling", text="")
         sub = row.row()
@@ -357,6 +372,21 @@ class CYCLES_RENDER_PT_sampling_render_denoise(CyclesButtonsPanel, Panel):
         sub = col.column()
         sub.active = show_denoise_active(context)
         sub.prop(cscene, "denoiser", text="Denoiser")
+
+        if cscene.denoiser == 'DLSS':
+            if has_dlss_gpu_devices(context):
+                col.label(text="[实验性] 体积雾不受支持，DLSS_RR 档位暂不可用（默认为无）", icon='ERROR')
+                col.label(text="景深支持较差，建议在相机中开启「不参考景深」", icon='INFO')
+                col.prop(cscene, "denoising_upscale_quality", text="超分模式")
+                col.prop(cscene, "denoising_after_sampling", text="采样完成后降噪")
+                sub = col.column()
+                sub.active = not cscene.denoising_after_sampling
+                sub.prop(cscene, "denoising_start_sample", text="起始采样")
+            else:
+                col.label_multiline(
+                    text=rpt_("需要计算能力 %s 及以上且驱动版本 %s 或更新的 NVIDIA GPU。") %
+                    ("7.5", "620"), icon='STATUS_INFO', translate=False)
+            return
 
         col.prop(cscene, "denoising_input_passes", text="Passes")
         if cscene.denoiser == 'OPENIMAGEDENOISE':
@@ -1205,6 +1235,17 @@ class CYCLES_PT_post_processing(CyclesButtonsPanel, Panel):
 
         layout.prop(rd, "dither_intensity", text="Dither", slider=True)
 
+        cscene = context.scene.cycles
+        col = layout.column()
+        col.separator()
+        col.prop(cscene, "use_ignore_dof")
+        if cscene.use_ignore_dof:
+            eevee = context.scene.eevee
+            sub = col.column(align=True)
+            sub.prop(eevee, "bokeh_max_size")
+            sub.prop(eevee, "bokeh_threshold")
+            sub.prop(eevee, "bokeh_neighbor_max")
+
 
 class CYCLES_CAMERA_PT_dof(CyclesButtonsPanel, Panel):
     bl_label = "Depth of Field"
@@ -1225,11 +1266,21 @@ class CYCLES_CAMERA_PT_dof(CyclesButtonsPanel, Panel):
 
         cam = context.camera
         dof = cam.dof
+        cscene = context.scene.cycles
         layout.active = dof.use_dof
 
         split = layout.split()
 
         col = split.column()
+        col.prop(cscene, "use_ignore_dof")
+        if cscene.use_ignore_dof:
+            eevee = context.scene.eevee
+            sub_dof = col.column(align=True)
+            sub_dof.prop(eevee, "bokeh_max_size")
+            sub_dof.prop(eevee, "bokeh_threshold")
+            sub_dof.prop(eevee, "bokeh_neighbor_max")
+            col.separator()
+
         col.prop(dof, "focus_object", text="Focus on Object")
         if dof.focus_object and dof.focus_object.type == 'ARMATURE':
             col.prop_search(dof, "focus_subtarget", dof.focus_object.data, "bones", text="Focus Bone")
@@ -1260,11 +1311,136 @@ class CYCLES_CAMERA_PT_dof_aperture(CyclesButtonsPanel, Panel):
         layout.active = dof.use_dof
         flow = layout.grid_flow(row_major=True, columns=0, even_columns=True, even_rows=False, align=False)
 
+        cscene = context.scene.cycles
         col = flow.column()
         col.prop(dof, "aperture_fstop")
-        col.prop(dof, "aperture_blades")
-        col.prop(dof, "aperture_rotation")
-        col.prop(dof, "aperture_ratio")
+        if not cscene.use_ignore_dof:
+            col.prop(dof, "aperture_blades")
+            col.prop(dof, "aperture_rotation")
+            col.prop(dof, "aperture_ratio")
+        else:
+            col.prop(dof, "bokeh_preset")
+            preset = dof.bokeh_preset
+            if preset == 'CUSTOM':
+                col = flow.column()
+                col.prop(dof, "aperture_blades")
+                sub = col.column()
+                sub.active = dof.aperture_blades >= 3
+                sub.prop(dof, "bokeh_blade_curvature")
+                col.prop(dof, "aperture_rotation")
+                col.prop(dof, "aperture_ratio")
+                sub = col.column()
+                sub.active = abs(dof.aperture_ratio - 1.0) > 1e-4
+                sub.prop(dof, "bokeh_anamorphic_flip_fg")
+
+                col = flow.column()
+                col.prop(dof, "bokeh_bubble")
+                sub = col.column()
+                sub.active = abs(dof.bokeh_bubble) > 1e-4
+                sub.prop(dof, "bokeh_bubble_invert_fg")
+
+                col.separator()
+                col.prop(dof, "bokeh_cats_eye")
+                sub = col.column()
+                sub.active = dof.bokeh_cats_eye > 0.0
+                sub.prop(dof, "bokeh_cats_eye_asymmetry")
+                sub.prop(dof, "bokeh_cats_eye_invert_fg")
+                col.prop(dof, "bokeh_hood_cut")
+
+                col.separator()
+                col.prop(dof, "bokeh_swirl")
+                col.prop(dof, "bokeh_astigmatism")
+                col.prop(dof, "bokeh_coma")
+                col.prop(dof, "bokeh_field_curvature")
+
+                col.separator()
+                col.prop(dof, "bokeh_donut_radius")
+                sub = col.column()
+                sub.active = dof.bokeh_donut_radius > 0.0
+                sub.prop(dof, "bokeh_donut_eccentricity")
+                sub.prop(dof, "bokeh_donut_spider")
+
+                col.separator()
+                col.prop(dof, "bokeh_outline_strength")
+                sub = col.column()
+                sub.active = dof.bokeh_outline_strength > 0.0 and dof.bokeh_cats_eye > 0.0
+                sub.prop(dof, "bokeh_cats_eye_rim_mode")
+
+                col.separator()
+                col.prop(dof, "bokeh_dirt_strength")
+                sub = col.column()
+                sub.active = dof.bokeh_dirt_strength > 0.0
+                sub.prop(dof, "bokeh_dirt_shape")
+                sub.prop(dof, "bokeh_dirt_seed")
+                sub.prop(dof, "bokeh_dirt_rotation")
+                if dof.bokeh_dirt_shape in {'DUST', 'STREAK', 'SCRATCHES'}:
+                    sub.prop(dof, "bokeh_dirt_diffraction")
+
+                col.separator()
+                col.prop(dof, "bokeh_dispersion_mode")
+                sub = col.column()
+                sub.active = dof.bokeh_dispersion_mode != 'NONE'
+                sub.prop(dof, "bokeh_dispersion_strength")
+                sub.prop(dof, "bokeh_dispersion_invert_fg")
+
+                col.separator()
+                col.prop(dof, "bokeh_preserve_energy")
+                col.prop(dof, "bokeh_bloom")
+                sub = col.column()
+                sub.active = dof.bokeh_bloom > 0.0
+                sub.prop(dof, "bokeh_bloom_radius")
+                col.prop(dof, "bokeh_gamma")
+                col.template_ID(dof, "bokeh_image", open="image.open")
+            elif preset == 'BUBBLE':
+                col = flow.column()
+                col.prop(dof, "bokeh_bubble")
+                col.prop(dof, "bokeh_bubble_invert_fg")
+                col.prop(dof, "bokeh_outline_strength")
+                col.prop(dof, "bokeh_cats_eye")
+                col.prop(dof, "bokeh_bloom")
+                col.prop(dof, "bokeh_preserve_energy")
+            elif preset == 'SWIRL':
+                col = flow.column()
+                col.prop(dof, "bokeh_swirl")
+                col.prop(dof, "bokeh_cats_eye")
+                col.prop(dof, "bokeh_field_curvature")
+                col.prop(dof, "bokeh_astigmatism")
+                col.prop(dof, "bokeh_preserve_energy")
+            elif preset == 'ANAMORPHIC':
+                col = flow.column()
+                col.prop(dof, "aperture_ratio")
+                col.prop(dof, "bokeh_anamorphic_flip_fg")
+                col.prop(dof, "bokeh_cats_eye")
+                col.prop(dof, "bokeh_hood_cut")
+                col.prop(dof, "bokeh_dispersion_strength")
+                col.prop(dof, "bokeh_preserve_energy")
+            elif preset == 'DONUT':
+                col = flow.column()
+                col.prop(dof, "bokeh_donut_radius")
+                col.prop(dof, "bokeh_donut_eccentricity")
+                col.prop(dof, "bokeh_donut_spider")
+                col.prop(dof, "bokeh_cats_eye")
+                col.prop(dof, "bokeh_preserve_energy")
+            elif preset == 'CATS_EYE':
+                col = flow.column()
+                col.prop(dof, "bokeh_cats_eye")
+                col.prop(dof, "bokeh_cats_eye_asymmetry")
+                col.prop(dof, "bokeh_cats_eye_invert_fg")
+                col.prop(dof, "bokeh_hood_cut")
+                col.prop(dof, "bokeh_outline_strength")
+            elif preset == 'CREAMY':
+                col = flow.column()
+                col.prop(dof, "bokeh_bubble")
+                col.prop(dof, "bokeh_cats_eye")
+                col.prop(dof, "bokeh_bloom")
+                col.prop(dof, "bokeh_preserve_energy")
+            elif preset == 'NINJA_STAR':
+                col = flow.column()
+                col.prop(dof, "aperture_blades")
+                col.prop(dof, "bokeh_blade_curvature")
+                col.prop(dof, "aperture_rotation")
+                col.prop(dof, "bokeh_cats_eye")
+                col.prop(dof, "bokeh_coma")
 
 
 class CYCLES_CAMERA_PT_lens_custom_parameters(CyclesButtonsPanel, Panel):
@@ -1693,6 +1869,7 @@ class CYCLES_LIGHT_PT_settings(CyclesButtonsPanel, Panel):
             col.separator()
             sub = col.column()
             sub.prop(clamp, "max_bounces")
+            sub.prop(light, "indirect_factor", text="间接光倍率")
 
         sub = col.column(align=True)
         sub.active = not (light.type == 'AREA' and clamp.is_portal)

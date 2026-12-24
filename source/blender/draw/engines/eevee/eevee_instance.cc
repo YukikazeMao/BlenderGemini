@@ -237,12 +237,16 @@ void Instance::init(const int2 &output_res,
   ambient_occlusion.init();
   velocity.init();
   raytracing.init();
+  ddgi.init();
+  rt_thickness.init();
+  vbao.init();
   depth_of_field.init();
   shadows.init();
   motion_blur.init();
   main_view.init();
   light_probes.init();
   planar_probes.init();
+  portals.init();
   /* Irradiance Cache needs reflection probes to be initialized. */
   sphere_probes.init();
   volume_probes.init();
@@ -321,12 +325,16 @@ void Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
   ambient_occlusion.init();
   velocity.init();
   raytracing.init();
+  ddgi.init();
+  rt_thickness.init();
+  vbao.init();
   depth_of_field.init();
   shadows.init();
   motion_blur.init();
   main_view.init();
   light_probes.init();
   planar_probes.init();
+  portals.init();
   /* Irradiance Cache needs reflection probes to be initialized. */
   sphere_probes.init();
   volume_probes.init();
@@ -380,6 +388,7 @@ void Instance::begin_sync()
   shadows.begin_sync();
   volume.begin_sync();
   pipelines.begin_sync();
+  portals.begin_sync();
   cryptomatte.begin_sync();
   sphere_probes.begin_sync();
   light_probes.begin_sync();
@@ -391,6 +400,10 @@ void Instance::begin_sync()
   main_view.sync();
   film.sync();
   ambient_occlusion.sync();
+  vbao.sync();
+  ddgi.begin_sync();
+  rt_thickness.begin_sync();
+  outline.begin_sync();
   volume_probes.sync();
   lookdev.sync();
 
@@ -443,11 +456,13 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
     switch (ob->type) {
       case OB_LAMP:
         lights.sync_light(ob_ref);
+        ddgi.sync_object(ob_ref);
         break;
       case OB_MESH:
         if (!sync.sync_sculpt(ob_ref)) {
           sync.sync_mesh(ob_ref);
         }
+        ddgi.sync_object(ob_ref);
         break;
       case OB_POINTCLOUD:
         sync.sync_pointcloud(ob_ref);
@@ -460,6 +475,7 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
         break;
       case OB_LIGHTPROBE:
         light_probes.sync_probe(ob_ref);
+        ddgi.sync_object(ob_ref);
         break;
       default:
         break;
@@ -497,14 +513,18 @@ void Instance::end_sync()
   volume.end_sync();  /* Needs to be before shadows. */
   shadows.end_sync(); /* Needs to be before lights. */
   lights.end_sync();
+  ddgi.end_sync(); /* Can reset viewport accumulation when probe settings change. */
+  rt_thickness.end_sync();
   sampling.end_sync();
   subsurface.end_sync();
   film.end_sync();
   cryptomatte.end_sync();
   pipelines.end_sync();
+  outline.sync();
   light_probes.end_sync();
   sphere_probes.end_sync();
   planar_probes.end_sync();
+  portals.end_sync();
 
   depsgraph_last_update_ = DEG_get_update_count(depsgraph);
 }
@@ -540,7 +560,7 @@ bool Instance::do_lightprobe_sphere_sync() const
 
 bool Instance::needs_planar_probe_passes() const
 {
-  return planar_probes.update_probes_;
+  return planar_probes.update_probes_ || portals.enabled();
 }
 
 bool Instance::do_planar_probe_sync() const

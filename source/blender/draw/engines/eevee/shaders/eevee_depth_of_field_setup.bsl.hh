@@ -636,6 +636,20 @@ struct Resources {
   }
 };
 
+float3 dof_apply_bokeh_gamma(float3 col, DepthOfFieldData dof_buf)
+{
+  if (dof_buf.bokeh_gamma == 1.0f) {
+    return col;
+  }
+  float pivot = max(dof_buf.scatter_color_threshold, 0.1f);
+  float luma = max(reduce_max(col), 1e-5f);
+  if (luma <= pivot) {
+    return col;
+  }
+  float boosted = pivot * pow(luma / pivot, dof_buf.bokeh_gamma);
+  return col * (boosted / luma);
+}
+
 [[compute, local_size(DOF_REDUCE_GROUP_SIZE, DOF_REDUCE_GROUP_SIZE)]]
 void comp_main([[resource_table]] Resources &srt,
                [[global_invocation_id]] const uint3 global_id,
@@ -687,12 +701,28 @@ void comp_main([[resource_table]] Resources &srt,
     float2 offset = float2(global_id.xy) + 1;
     /* Add 2.5 to max_coc because the max_coc may not be centered on the sprite origin
      * and because we smooth the bokeh shape a bit in the pixel shader. */
-    float2 half_extent = reduce_max(abs(coc4)) * srt.dof_buf.bokeh_anisotropic_scale + 2.5f;
+    float bloom_scale = (srt.dof_buf.bokeh_bloom > 0.0f) ? (1.0f + srt.dof_buf.bokeh_bloom_radius) :
+                                                           1.0f;
+    float dispersion_scale = (srt.dof_buf.bokeh_dispersion_mode != 0 &&
+                              srt.dof_buf.bokeh_dispersion_strength > 0.0f) ?
+                                 (1.0f + 0.26f * srt.dof_buf.bokeh_dispersion_strength) :
+                                 1.0f;
+    float2 aniso_bg = srt.dof_buf.bokeh_anisotropic_scale;
+    float2 aniso_fg = (srt.dof_buf.bokeh_anamorphic_flip_fg != 0) ?
+                          srt.dof_buf.bokeh_anisotropic_scale.yx :
+                          srt.dof_buf.bokeh_anisotropic_scale;
+    float extent_mul = max(bloom_scale, dispersion_scale);
+    float2 half_extent = reduce_max(abs(coc4)) * aniso_bg * extent_mul + 2.5f;
+    float2 half_extent_fg = reduce_max(abs(coc4)) * aniso_fg * extent_mul + 2.5f;
     /* Follows quad_offsets order. */
-    float3 color4_0 = srt.load_color_cache(thread_co + quad_offsets_u[0]).rgb;
-    float3 color4_1 = srt.load_color_cache(thread_co + quad_offsets_u[1]).rgb;
-    float3 color4_2 = srt.load_color_cache(thread_co + quad_offsets_u[2]).rgb;
-    float3 color4_3 = srt.load_color_cache(thread_co + quad_offsets_u[3]).rgb;
+    float3 color4_0 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[0]).rgb,
+                                            srt.dof_buf);
+    float3 color4_1 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[1]).rgb,
+                                            srt.dof_buf);
+    float3 color4_2 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[2]).rgb,
+                                            srt.dof_buf);
+    float3 color4_3 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[3]).rgb,
+                                            srt.dof_buf);
     /* Issue a sprite for each field if any CoC matches. */
     if (any(lessThan(do_scatter4 * sign(coc4), float4(0.0f)))) {
       /* Same value for all threads. Not an issue if we don't sync access to it. */
@@ -709,7 +739,7 @@ void comp_main([[resource_table]] Resources &srt,
         ScatterRect rect_fg;
         rect_fg.offset = offset;
         /* Negate extent to flip the sprite. Mimics optical phenomenon. */
-        rect_fg.half_extent = -half_extent;
+        rect_fg.half_extent = -half_extent_fg;
         /* NOTE: Since we flipped the quad along (1,-1) line, we need to also swap the (1,1) and
          * (0,0) values so that quad_offsets is in the right order in the vertex shader. */
 
@@ -813,9 +843,38 @@ void comp_main([[resource_table]] Resources &srt,
 
 }  // namespace reduce
 
+namespace depth_convert {
+
+struct Resources {
+  [[sampler(0)]] sampler2D linear_depth_tx;
+};
+
+[[vertex]]
+void vert_main([[vertex_id]] const uint vert_id, [[position]] float4 &out_position)
+{
+  out_position = float4((vert_id == 1u) ? 3.0f : -1.0f, (vert_id == 2u) ? 3.0f : -1.0f, 0.0f, 1.0f);
+}
+
+[[fragment]]
+void frag_main([[resource_table]] Resources &srt,
+               [[resource_table]] const draw::View &views,
+               [[frag_coord]] const float4 frag_co,
+               [[frag_depth(any)]] float out_depth)
+{
+  int2 texel = int2(frag_co.xy);
+  float linear_d = texelFetch(srt.linear_depth_tx, texel, 0).r;
+  float screen_d = (linear_d >= 1e9f) ? 1.0f : saturate(views.get(0).depth_view_to_screen(-linear_d));
+  /* Reverse-Z encoding matches `reverse_z::read(d) = 1.0f - d`. */
+  out_depth = saturate(1.0f - screen_d);
+}
+
+}  // namespace depth_convert
+
 }  // namespace eevee::dof::setup
 
 PipelineCompute eevee_depth_of_field_setup(eevee::dof::setup::setup::comp_main);
 PipelineCompute eevee_depth_of_field_stabilize(eevee::dof::setup::stabilize::comp_main);
 PipelineCompute eevee_depth_of_field_downsample(eevee::dof::setup::downsample::comp_main);
 PipelineCompute eevee_depth_of_field_reduce(eevee::dof::setup::reduce::comp_main);
+PipelineGraphic eevee_depth_of_field_depth_from_linear(
+    eevee::dof::setup::depth_convert::vert_main, eevee::dof::setup::depth_convert::frag_main);

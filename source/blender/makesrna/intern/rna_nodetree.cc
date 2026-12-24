@@ -17,6 +17,7 @@
 
 #include "BLT_translation.hh"
 
+#include "DNA_light_types.h"
 #include "DNA_node_types.h"
 #include "DNA_object_types.h"
 #include "DNA_texture_types.h"
@@ -787,6 +788,57 @@ using nodes::RaycastSampleAttributeItemsAccessor;
 using nodes::RepeatItemsAccessor;
 using nodes::SeparateBundleItemsAccessor;
 using nodes::SimulationItemsAccessor;
+
+static Map<const NodeShaderGLSLDefineValue *, RawVector<bke::GLSLIntChoiceItem>> &
+rna_ShaderNodeGLSLDefineValue_choice_items()
+{
+  static Map<const NodeShaderGLSLDefineValue *, RawVector<bke::GLSLIntChoiceItem>> items;
+  return items;
+}
+
+static std::string rna_glsl_int_choice_identifier(const int value)
+{
+  std::string value_text = std::to_string(value);
+  if (!value_text.empty() && value_text[0] == '-') {
+    value_text.replace(0, 1, "NEG_");
+  }
+  return "VALUE_" + value_text;
+}
+
+void RNA_shader_node_glsl_define_value_choices_register(NodeShaderGLSLDefineValue *define_value,
+                                                        const int *values,
+                                                        const char *const *labels,
+                                                        const int choices_num)
+{
+  if (define_value == nullptr || values == nullptr || labels == nullptr || choices_num <= 0) {
+    if (define_value != nullptr) {
+      rna_ShaderNodeGLSLDefineValue_choice_items().remove(define_value);
+    }
+    return;
+  }
+
+  RawVector<bke::GLSLIntChoiceItem> items;
+  items.reserve(choices_num);
+  for (const int i : IndexRange(choices_num)) {
+    bke::GLSLIntChoiceItem item;
+    item.value = values[i];
+    item.label = labels[i] != nullptr ? labels[i] : "";
+    item.identifier = rna_glsl_int_choice_identifier(item.value);
+    items.append(std::move(item));
+  }
+  rna_ShaderNodeGLSLDefineValue_choice_items().add_overwrite(define_value, std::move(items));
+}
+
+void RNA_shader_node_glsl_define_value_choices_unregister(NodeShaderGLSLDefineValue *define_values,
+                                                          const int define_values_num)
+{
+  if (define_values == nullptr || define_values_num <= 0) {
+    return;
+  }
+  for (const int i : IndexRange(define_values_num)) {
+    rna_ShaderNodeGLSLDefineValue_choice_items().remove(&define_values[i]);
+  }
+}
 
 extern FunctionRNA *rna_NodeTree_poll_func;
 extern FunctionRNA *rna_NodeTree_update_func;
@@ -2783,6 +2835,14 @@ void rna_Node_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
   bNode *node = ptr->data_as<bNode>();
   BKE_ntree_update_tag_node_property(ntree, node);
   BKE_main_ensure_invariants(*bmain, ntree->id);
+  if (ntree->type == NTREE_SHADER && (ntree->id.flag & ID_FLAG_EMBEDDED_DATA) != 0) {
+    for (Light &la : bmain->lights) {
+      if (la.nodetree == ntree) {
+        DEG_id_tag_update(&la.id, ID_RECALC_SHADING);
+        WM_main_add_notifier(NC_LAMP | ND_LIGHTING_DRAW, &la);
+      }
+    }
+  }
 }
 
 void rna_Node_update_relations(Main *bmain, Scene *scene, PointerRNA *ptr)
@@ -2793,8 +2853,18 @@ void rna_Node_update_relations(Main *bmain, Scene *scene, PointerRNA *ptr)
 
 static void rna_Node_socket_value_update(ID *id, bNode * /*node*/, bContext *C)
 {
-  BKE_ntree_update_tag_all(reinterpret_cast<bNodeTree *>(id));
-  BKE_main_ensure_invariants(*CTX_data_main(C), *id);
+  Main *bmain = CTX_data_main(C);
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(id);
+  BKE_ntree_update_tag_all(ntree);
+  BKE_main_ensure_invariants(*bmain, *id);
+  if (ntree->type == NTREE_SHADER && (ntree->id.flag & ID_FLAG_EMBEDDED_DATA) != 0) {
+    for (Light &la : bmain->lights) {
+      if (la.nodetree == ntree) {
+        DEG_id_tag_update(&la.id, ID_RECALC_SHADING);
+        WM_main_add_notifier(NC_LAMP | ND_LIGHTING_DRAW, &la);
+      }
+    }
+  }
 }
 
 static void rna_Node_select_set(PointerRNA *ptr, bool value)
@@ -4234,6 +4304,267 @@ static void rna_ShaderNodeScript_bytecode_set(PointerRNA *ptr, const char *value
   }
 }
 
+static void rna_ShaderNodeGLSLFunction_tag_dirty(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data != nullptr) {
+    data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  }
+}
+
+static void rna_ShaderNodeGLSLFunction_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  rna_ShaderNodeGLSLFunction_tag_dirty(ptr);
+  rna_Node_update(bmain, scene, ptr);
+}
+
+static void rna_ShaderNodeGLSLFunction_filepath_set(PointerRNA *ptr, const char *value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data == nullptr) {
+    return;
+  }
+
+  if (!STREQ(data->filepath, value) && data->packed_source != nullptr) {
+    MEM_delete(data->packed_source);
+    data->packed_source = nullptr;
+  }
+
+  STRNCPY(data->filepath, value);
+  data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+}
+
+static NodeShaderGLSLFunction *rna_ShaderNodeGLSLFunction_ensure_parsed(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data == nullptr) {
+    return nullptr;
+  }
+  if (node->typeinfo != nullptr && node->typeinfo->updatefunc != nullptr && ntree != nullptr) {
+    node->typeinfo->updatefunc(ntree, node);
+  }
+  return data;
+}
+
+static void rna_ShaderNodeGLSLFunction_define_values_begin(CollectionPropertyIterator *iter,
+                                                           PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  if (data == nullptr) {
+    rna_iterator_array_begin(
+        iter, ptr, nullptr, sizeof(NodeShaderGLSLDefineValue), 0, false, nullptr);
+    return;
+  }
+  rna_iterator_array_begin(iter,
+                           ptr,
+                           data->define_values,
+                           sizeof(NodeShaderGLSLDefineValue),
+                           data->define_values_num,
+                           false,
+                           nullptr);
+}
+
+static int rna_ShaderNodeGLSLFunction_define_values_length(PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  return data != nullptr ? data->define_values_num : 0;
+}
+
+static bool rna_ShaderNodeGLSLFunction_define_values_lookup_int(PointerRNA *ptr,
+                                                                int index,
+                                                                PointerRNA *r_ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  if (data == nullptr || index < 0 || index >= data->define_values_num ||
+      data->define_values == nullptr)
+  {
+    return false;
+  }
+  rna_pointer_create_with_ancestors(
+      *ptr, RNA_ShaderNodeGLSLDefineValue, &data->define_values[index], *r_ptr);
+  return true;
+}
+
+static bool rna_ShaderNodeGLSLFunction_define_values_lookup_string(PointerRNA *ptr,
+                                                                   const char *key,
+                                                                   PointerRNA *r_ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  if (data == nullptr || data->define_values == nullptr) {
+    return false;
+  }
+  for (const int i : IndexRange(data->define_values_num)) {
+    NodeShaderGLSLDefineValue &value = data->define_values[i];
+    if (STREQ(value.name, key)) {
+      rna_pointer_create_with_ancestors(*ptr, RNA_ShaderNodeGLSLDefineValue, &value, *r_ptr);
+      return true;
+    }
+  }
+  return false;
+}
+
+static int rna_ShaderNodeGLSLFunction_parse_status_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  return data != nullptr ? data->parse_status : SHD_GLSL_FUNCTION_PARSE_DIRTY;
+}
+
+static int rna_ShaderNodeGLSLFunction_signature_hash_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLFunction *data = rna_ShaderNodeGLSLFunction_ensure_parsed(ptr);
+  return data != nullptr ? data->signature_hash : 0;
+}
+
+static void rna_ShaderNodeGLSLFunction_source_mode_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+
+  if (data == nullptr || data->source_mode == value) {
+    return;
+  }
+
+  data->source_mode = value;
+  data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  data->function_name[0] = '\0';
+  if (data->packed_source != nullptr) {
+    MEM_delete(data->packed_source);
+    data->packed_source = nullptr;
+  }
+
+  if (value == SHD_GLSL_FUNCTION_SOURCE_EXTERNAL) {
+    data->filepath[0] = '\0';
+
+    if (node->id != nullptr) {
+      Text *text = reinterpret_cast<Text *>(node->id);
+      if (text->filepath) {
+        STRNCPY(data->filepath, text->filepath);
+        BLI_path_abs(data->filepath, ID_BLEND_PATH_FROM_GLOBAL(&text->id));
+        BLI_path_rel(data->filepath, ID_BLEND_PATH_FROM_GLOBAL(ptr->owner_id));
+      }
+
+      id_us_min(node->id);
+      node->id = nullptr;
+    }
+  }
+}
+
+static bNode *rna_ShaderNodeGLSLDefineValue_find_node(bNodeTree &ntree,
+                                                      NodeShaderGLSLDefineValue &define_value)
+{
+  for (bNode *node : ntree.all_nodes()) {
+    if (node->type_legacy != SH_NODE_GLSL_FUNCTION || node->storage == nullptr) {
+      continue;
+    }
+    NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(node->storage);
+    if (data->define_values == nullptr || data->define_values_num <= 0) {
+      continue;
+    }
+    if (&define_value >= data->define_values &&
+        &define_value < (data->define_values + data->define_values_num))
+    {
+      return node;
+    }
+  }
+  return nullptr;
+}
+
+static void rna_ShaderNodeGLSLDefineValue_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
+{
+  bNodeTree &ntree = *reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  NodeShaderGLSLDefineValue &define_value = *static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  bNode *owner_node = rna_ShaderNodeGLSLDefineValue_find_node(ntree, define_value);
+  if (owner_node == nullptr) {
+    return;
+  }
+
+  NodeShaderGLSLFunction *data = static_cast<NodeShaderGLSLFunction *>(owner_node->storage);
+  if (data != nullptr) {
+    data->parse_status = SHD_GLSL_FUNCTION_PARSE_DIRTY;
+  }
+
+  BKE_ntree_update_tag_node_property(&ntree, owner_node);
+  BKE_main_ensure_invariants(*bmain, ntree.id);
+}
+
+static void rna_ShaderNodeGLSLDefineValue_name_get(PointerRNA *ptr, char *value)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  strcpy(value, define_value->name);
+}
+
+static int rna_ShaderNodeGLSLDefineValue_name_length(PointerRNA *ptr)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  return int(strlen(define_value->name));
+}
+
+static bool rna_ShaderNodeGLSLDefineValue_bool_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  return define_value->value != 0;
+}
+
+static void rna_ShaderNodeGLSLDefineValue_bool_set(PointerRNA *ptr, bool value)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  define_value->value = value ? 1 : 0;
+}
+
+static int rna_ShaderNodeGLSLDefineValue_int_get(PointerRNA *ptr)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  return define_value->value;
+}
+
+static void rna_ShaderNodeGLSLDefineValue_int_set(PointerRNA *ptr, int value)
+{
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  define_value->value = value;
+}
+
+static const EnumPropertyItem *rna_ShaderNodeGLSLDefineValue_choice_itemf(bContext * /*C*/,
+                                                                          PointerRNA *ptr,
+                                                                          PropertyRNA * /*prop*/,
+                                                                          bool *r_free)
+{
+  if (ptr == nullptr || ptr->data == nullptr) {
+    *r_free = false;
+    return rna_enum_dummy_NULL_items;
+  }
+
+  NodeShaderGLSLDefineValue *define_value = static_cast<NodeShaderGLSLDefineValue *>(ptr->data);
+  const RawVector<bke::GLSLIntChoiceItem> *choices =
+      rna_ShaderNodeGLSLDefineValue_choice_items().lookup_ptr(define_value);
+  if (choices == nullptr || choices->is_empty()) {
+    *r_free = false;
+    return rna_enum_dummy_NULL_items;
+  }
+
+  EnumPropertyItem tmp = {0};
+  EnumPropertyItem *result = nullptr;
+  int totitem = 0;
+  for (const bke::GLSLIntChoiceItem &choice : *choices) {
+    tmp.value = choice.value;
+    tmp.identifier = choice.identifier.c_str();
+    tmp.icon = ICON_NONE;
+    tmp.name = choice.label.c_str();
+    tmp.description = choice.label.c_str();
+    RNA_enum_item_add(&result, &totitem, &tmp);
+  }
+
+  RNA_enum_item_end(&result, &totitem);
+  *r_free = true;
+  return result;
+}
+
 static void rna_ShaderNodeScript_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
   bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
@@ -4253,6 +4584,153 @@ static void rna_ShaderNodeScript_update(Main *bmain, Scene *scene, PointerRNA *p
 
 static void rna_ShaderNode_socket_update(Main *bmain, Scene *scene, PointerRNA *ptr)
 {
+  rna_Node_update(bmain, scene, ptr);
+}
+
+static int rna_ShaderNodeGLSLNPR_specular_style_get(PointerRNA *ptr)
+{
+  bNode *node = ptr->data_as<bNode>();
+  return node->custom2 & SHD_GLSL_NPR_SPEC_MASK;
+}
+
+static void rna_ShaderNodeGLSLNPR_specular_style_set(PointerRNA *ptr, int value)
+{
+  bNode *node = ptr->data_as<bNode>();
+  node->custom2 = (node->custom2 & ~SHD_GLSL_NPR_SPEC_MASK) | (value & SHD_GLSL_NPR_SPEC_MASK);
+}
+
+static void glsl_npr_set_unlinked_float(bNode *node, int idx, float val)
+{
+  bNodeSocket *sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, idx));
+  if (sock != nullptr && !sock->is_logically_linked()) {
+    sock->default_value_typed<bNodeSocketValueFloat>()->value = val;
+  }
+}
+
+static void glsl_npr_set_unlinked_rgba(bNode *node, int idx, const float rgba[4])
+{
+  bNodeSocket *sock = static_cast<bNodeSocket *>(BLI_findlink(&node->inputs, idx));
+  if (sock != nullptr && !sock->is_logically_linked()) {
+    copy_v4_v4(sock->default_value_typed<bNodeSocketValueRGBA>()->value, rgba);
+  }
+}
+
+static void rna_ShaderNodeGLSLNPR_preset_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode *node = ptr->data_as<bNode>();
+  if (ntree != nullptr && node != nullptr) {
+    ntree->ensure_topology_cache();
+    /* Socket indices match node_shader_glsl_npr.cc SocketIndex. */
+    constexpr int SOCK_SHADOW_COLOR = 6;
+    constexpr int SOCK_SHADOW_STRENGTH = 7;
+    constexpr int SOCK_SHADOW_THRESHOLD = 8;
+    constexpr int SOCK_SHADOW_FEATHER = 9;
+    constexpr int SOCK_SSS_COLOR = 14;
+    constexpr int SOCK_SSS_STRENGTH = 15;
+    constexpr int SOCK_METALLIC = 21;
+    constexpr int SOCK_ROUGHNESS = 22;
+    constexpr int SOCK_SPECULAR_COLOR = 23;
+    constexpr int SOCK_SPECULAR_STRENGTH = 24;
+    constexpr int SOCK_ANISOTROPY = 25;
+    constexpr int SOCK_ENV_REFLECTION = 26;
+    constexpr int SOCK_PARALLAX_DEPTH = 27;
+    constexpr int SOCK_CAUSTIC_STRENGTH = 30;
+    constexpr int SOCK_HAIR_SHIFT = 31;
+    constexpr int SOCK_WETNESS = 32;
+
+    switch (node->custom1) {
+      case SHD_GLSL_NPR_UNIVERSAL_CEL: {
+        const float sh_col[4] = {0.58f, 0.60f, 0.72f, 1.0f};
+        const float sp_col[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        glsl_npr_set_unlinked_rgba(node, SOCK_SHADOW_COLOR, sh_col);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_STRENGTH, 0.85f);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_THRESHOLD, 0.50f);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_FEATHER, 0.04f);
+        glsl_npr_set_unlinked_float(node, SOCK_METALLIC, 0.0f);
+        glsl_npr_set_unlinked_float(node, SOCK_ROUGHNESS, 0.32f);
+        glsl_npr_set_unlinked_rgba(node, SOCK_SPECULAR_COLOR, sp_col);
+        glsl_npr_set_unlinked_float(node, SOCK_SPECULAR_STRENGTH, 0.65f);
+        glsl_npr_set_unlinked_float(node, SOCK_ANISOTROPY, 0.0f);
+        glsl_npr_set_unlinked_float(node, SOCK_WETNESS, 0.0f);
+        node->custom2 = (node->custom2 & ~SHD_GLSL_NPR_SPEC_MASK) | SHD_GLSL_NPR_SPEC_STYLIZED;
+        break;
+      }
+      case SHD_GLSL_NPR_SKIN_FACE_SDF: {
+        const float sh_col[4] = {0.78f, 0.48f, 0.46f, 1.0f};
+        const float sss_col[4] = {0.95f, 0.36f, 0.24f, 1.0f};
+        glsl_npr_set_unlinked_rgba(node, SOCK_SHADOW_COLOR, sh_col);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_STRENGTH, 0.75f);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_THRESHOLD, 0.48f);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_FEATHER, 0.07f);
+        glsl_npr_set_unlinked_rgba(node, SOCK_SSS_COLOR, sss_col);
+        glsl_npr_set_unlinked_float(node, SOCK_SSS_STRENGTH, 0.65f);
+        glsl_npr_set_unlinked_float(node, SOCK_ROUGHNESS, 0.45f);
+        glsl_npr_set_unlinked_float(node, SOCK_SPECULAR_STRENGTH, 0.25f);
+        glsl_npr_set_unlinked_float(node, SOCK_WETNESS, 0.0f);
+        node->custom2 = (node->custom2 & ~SHD_GLSL_NPR_SPEC_MASK) | SHD_GLSL_NPR_SPEC_STYLIZED;
+        break;
+      }
+      case SHD_GLSL_NPR_METAL_ENDFIELD: {
+        const float sh_col[4] = {0.28f, 0.32f, 0.40f, 1.0f};
+        glsl_npr_set_unlinked_rgba(node, SOCK_SHADOW_COLOR, sh_col);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_STRENGTH, 0.92f);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_THRESHOLD, 0.45f);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_FEATHER, 0.025f);
+        glsl_npr_set_unlinked_float(node, SOCK_METALLIC, 0.92f);
+        glsl_npr_set_unlinked_float(node, SOCK_ROUGHNESS, 0.22f);
+        glsl_npr_set_unlinked_float(node, SOCK_SPECULAR_STRENGTH, 1.20f);
+        glsl_npr_set_unlinked_float(node, SOCK_ANISOTROPY, 0.55f);
+        glsl_npr_set_unlinked_float(node, SOCK_ENV_REFLECTION, 1.10f);
+        glsl_npr_set_unlinked_float(node, SOCK_WETNESS, 0.0f);
+        node->custom2 = (node->custom2 & ~SHD_GLSL_NPR_SPEC_MASK) | SHD_GLSL_NPR_SPEC_GGX;
+        break;
+      }
+      case SHD_GLSL_NPR_EYE_PARALLAX: {
+        const float sh_col[4] = {0.55f, 0.60f, 0.72f, 1.0f};
+        glsl_npr_set_unlinked_rgba(node, SOCK_SHADOW_COLOR, sh_col);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_STRENGTH, 0.55f);
+        glsl_npr_set_unlinked_float(node, SOCK_ROUGHNESS, 0.10f);
+        glsl_npr_set_unlinked_float(node, SOCK_SPECULAR_STRENGTH, 1.25f);
+        glsl_npr_set_unlinked_float(node, SOCK_ENV_REFLECTION, 0.85f);
+        glsl_npr_set_unlinked_float(node, SOCK_PARALLAX_DEPTH, 0.08f);
+        glsl_npr_set_unlinked_float(node, SOCK_CAUSTIC_STRENGTH, 0.75f);
+        glsl_npr_set_unlinked_float(node, SOCK_WETNESS, 0.85f);
+        break;
+      }
+      case SHD_GLSL_NPR_HAIR_WET_CLOTH: {
+        const float sh_col[4] = {0.48f, 0.50f, 0.62f, 1.0f};
+        glsl_npr_set_unlinked_rgba(node, SOCK_SHADOW_COLOR, sh_col);
+        glsl_npr_set_unlinked_float(node, SOCK_SHADOW_STRENGTH, 0.82f);
+        glsl_npr_set_unlinked_float(node, SOCK_ROUGHNESS, 0.28f);
+        glsl_npr_set_unlinked_float(node, SOCK_SPECULAR_STRENGTH, 0.85f);
+        glsl_npr_set_unlinked_float(node, SOCK_ANISOTROPY, 0.65f);
+        glsl_npr_set_unlinked_float(node, SOCK_HAIR_SHIFT, 0.18f);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  rna_Node_update(bmain, scene, ptr);
+}
+
+bool node_shader_glsl_npr_preset_load(Main *bmain,
+                                      bNodeTree &ntree,
+                                      bNode &node,
+                                      std::string &r_error);
+
+static void rna_ShaderNodeGLSLNPR_preset_text_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  bNodeTree *ntree = reinterpret_cast<bNodeTree *>(ptr->owner_id);
+  bNode *node = ptr->data_as<bNode>();
+  if (ntree != nullptr && node != nullptr && node->storage != nullptr) {
+    NodeShaderGLSLNPR *storage = static_cast<NodeShaderGLSLNPR *>(node->storage);
+    if (storage->preset_text != nullptr) {
+      std::string err;
+      node_shader_glsl_npr_preset_load(bmain, *ntree, *node, err);
+    }
+  }
   rna_Node_update(bmain, scene, ptr);
 }
 
@@ -4891,6 +5369,12 @@ static const EnumPropertyItem node_subsurface_method_items[] = {
      "Random Walk (Legacy)",
      "Volumetric approximation to physically based volume scattering, using the scattering radius "
      "as specified"},
+    {SHD_SUBSURFACE_RT_THICKNESS,
+     "RT_THICKNESS",
+     0,
+     "RT厚度估计",
+     "Hardware ray-traced geometric thickness estimation for subsurface transmission in EEVEE "
+     "(Vulkan)"},
     {0, nullptr, 0, nullptr, nullptr}};
 
 static const EnumPropertyItem prop_image_extension[] = {
@@ -5762,6 +6246,176 @@ static void def_sh_tex_environment(BlenderRNA *brna, StructRNA *srna)
       "Image User",
       "Parameters defining which layer, pass and frame of the image is displayed");
   RNA_def_property_update(prop, 0, "rna_Node_update");
+}
+
+extern const EnumPropertyItem rna_enum_light_style_mode_items[];
+
+static void def_sh_light_projection(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "preset", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, rna_enum_light_style_mode_items + 1);
+  RNA_def_property_ui_text(
+      prop,
+      "预设",
+      "灯光投影图案 (Gobo) 或自定义图像纹理预设");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "图像", "当预设为图像纹理时用于投影的图像");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_tex_image_update");
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, nullptr, nullptr, "rna_Image_no_renderresult_or_viewer_poll");
+
+  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", LA_STYLE_INVERT);
+  RNA_def_property_ui_text(prop, "反转", "反转投影 Gobo 图案的明暗亮度");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "world_space", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", LA_STYLE_WORLD_SPACE);
+  RNA_def_property_ui_text(
+      prop, "世界空间", "将程序化投影坐标锁定在世界空间中");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+}
+
+static void def_sh_glsl_npr(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem rna_enum_glsl_npr_preset_items[] = {
+      {SHD_GLSL_NPR_UNIVERSAL_CEL,
+       "UNIVERSAL_CEL",
+       0,
+       "通用二分 (Universal Cel)",
+       "日光二分光影、多光源与扁平化、Ramp LUT 及风格化高光"},
+      {SHD_GLSL_NPR_SKIN_FACE_SDF,
+       "SKIN_FACE_SDF",
+       0,
+       "皮肤与脸部 SDF (Skin & Face SDF)",
+       "皮肤二分区域 SSS 过渡带、脸部 SDF 阴影过渡与皮肤湿润汗光"},
+      {SHD_GLSL_NPR_METAL_ENDFIELD,
+       "METAL_ENDFIELD",
+       0,
+       "终末地金属 (Endfield Metal)",
+       "PBR+NPR 混合工业风金属、各向异性高光与探针/MatCap 环境反射"},
+      {SHD_GLSL_NPR_EYE_PARALLAX,
+       "EYE_PARALLAX",
+       0,
+       "眼球视差 (Eye Parallax)",
+       "角膜折射虹膜视差偏移、下弦焦散高光与水润泪膜"},
+      {SHD_GLSL_NPR_HAIR_WET_CLOTH,
+       "HAIR_WET_CLOTH",
+       0,
+       "发丝天使环与湿润布料 (Hair & Wet Cloth)",
+       "Kajiya-Kay 头发各向异性天使环高光，或切换至湿润布料吸湿压暗模式"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem rna_enum_glsl_npr_spec_style_items[] = {
+      {SHD_GLSL_NPR_SPEC_STYLIZED, "STYLIZED", 0, "Stylized", "风格化锐利可控各向异性高光"},
+      {SHD_GLSL_NPR_SPEC_GGX, "GGX", 0, "GGX", "各向异性微表面 GGX 混合 PBR 高光"},
+      {SHD_GLSL_NPR_SPEC_BLINN_STEP, "BLINN_STEP", 0, "Blinn Step", "经典二阶硬边动漫高光"},
+      {SHD_GLSL_NPR_SPEC_SILK, "SILK", 0, "Silk", "丝袜与织物掠射各向异性光泽"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "preset", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "custom1");
+  RNA_def_property_enum_items(prop, rna_enum_glsl_npr_preset_items);
+  RNA_def_property_ui_text(prop, "Preset", "选择内置 GLSL_NPR 风格化渲染预设");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLNPR_preset_update");
+
+  prop = RNA_def_property(srna, "specular_style", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_glsl_npr_spec_style_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeGLSLNPR_specular_style_get",
+                              "rna_ShaderNodeGLSLNPR_specular_style_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Specular Style", "高光叶片形状与材质表现类型");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "preset_image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop,
+      "Preset Map",
+      "预设贴图：Ramp LUT / 脸部 SDF 贴图 / Metal MatCap / 眼球虹膜贴图 / 头发高光偏移图");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_tex_image_update");
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, nullptr, nullptr, "rna_Image_no_renderresult_or_viewer_poll");
+
+  prop = RNA_def_property(srna, "use_receive_shadows", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_GLSL_NPR_FLAG_RECEIVE_SHADOWS);
+  RNA_def_property_ui_text(prop, "Receive Shadows", "使用 EEVEE 实时阴影贴图参与二分明暗裁切");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_multi_light_flatten", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_GLSL_NPR_FLAG_MULTI_LIGHT_FLATTEN);
+  RNA_def_property_ui_text(
+      prop, "Flatten Multi-Light", "对多光源贡献做扁平化阶梯融合与亮度上限约束，防止色块碎裂");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_face_sdf", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_GLSL_NPR_FLAG_USE_FACE_SDF);
+  RNA_def_property_ui_text(
+      prop, "Use Face SDF", "使用预设贴图作为脸部有向距离场（SDF）自动左右镜像阴影过渡");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_sdf_invert_x", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_GLSL_NPR_FLAG_SDF_INVERT_X);
+  RNA_def_property_ui_text(prop, "Invert SDF X", "反转脸部 SDF 左右光照的 UV 水平镜像方向");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "use_wet_cloth_mode", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_GLSL_NPR_FLAG_WET_CLOTH_MODE);
+  RNA_def_property_ui_text(
+      prop, "Wet Cloth Mode", "切换为湿润布料物理吸湿压暗与水膜掠射高光模式");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLNPR_preset_update");
+
+  prop = RNA_def_property(srna, "use_custom_glsl", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "custom2", SHD_GLSL_NPR_FLAG_USE_CUSTOM_GLSL);
+  RNA_def_property_ui_text(
+      prop,
+      "Use Custom GLSL",
+      "编译并执行脚本工作区中关联文本数据块 (glsl_script) 的 GLSL 代码");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderGLSLNPR", "storage");
+
+  prop = RNA_def_property(srna, "preset_text", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "preset_text");
+  RNA_def_property_struct_type(prop, "Text");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop, "Preset Text", "用于保存与加载 GLSL_NPR 自定义参数预设的文本数据块");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLNPR_preset_text_update");
+
+  prop = RNA_def_property(srna, "glsl_script", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "glsl_script");
+  RNA_def_property_struct_type(prop, "Text");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop, "GLSL Script", "在脚本工作区暴露并可实时编辑重编译的 GLSL_NPR 着色器源码文本");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "preset_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "preset_name");
+  RNA_def_property_ui_text(prop, "Preset Name", "新建并保存文本预设时使用的文本数据块名称");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
 }
 
 static void def_sh_tex_gabor(BlenderRNA *brna, StructRNA *srna)
@@ -7249,6 +7903,65 @@ static void def_cmp_convert_to_display(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_pointer_sdna(prop, nullptr, "display_settings");
   RNA_def_property_struct_type(prop, "ColorManagedDisplaySettings");
   RNA_def_property_ui_text(prop, "Display Settings", "Color management display device settings");
+}
+
+static void def_cmp_custom_lut(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  PropertyRNA *prop;
+  RNA_def_struct_sdna_from(srna, "NodeCustomLUT", "storage");
+
+  static const EnumPropertyItem input_space_items[] = {
+      {CUSTOM_LUT_INPUT_DISPLAY_SRGB,
+       "DISPLAY_SRGB",
+       0,
+       "sRGB（标准）",
+       "在查找前将合成器线性颜色转换至 sRGB 并在查找后转回（适用于 .cube / PNG LUT 的标准模式）"},
+      {CUSTOM_LUT_INPUT_SCENE_LINEAR,
+       "SCENE_LINEAR",
+       0,
+       "线性空间",
+       "直接在场景线性空间中采样 3D LUT"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem layout_items[] = {
+      {CUSTOM_LUT_LAYOUT_AUTO,
+       "AUTO",
+       0,
+       "自动",
+       "自动检测图像 LUT 布局（HaldCLUT、水平条带、垂直条带）"},
+      {CUSTOM_LUT_LAYOUT_HALD, "HALD", 0, "HaldCLUT", "方形 HaldCLUT 像素布局"},
+      {CUSTOM_LUT_LAYOUT_STRIP_H,
+       "STRIP_H",
+       0,
+       "水平条带",
+       "水平切片条带 (N^2 x N)"},
+      {CUSTOM_LUT_LAYOUT_STRIP_V,
+       "STRIP_V",
+       0,
+       "垂直条带",
+       "垂直切片条带 (N x N^2)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "filepath", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "filepath");
+  RNA_def_property_ui_text(
+      prop, "LUT 文件", ".cube、.3dl、.csp、.spi3d 或 .png/.exr 色彩查找表文件路径");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "input_space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "input_space");
+  RNA_def_property_enum_items(prop, input_space_items);
+  RNA_def_property_ui_text(prop, "输入空间", "LUT 文件所期望的输入色彩空间");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "layout", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "layout");
+  RNA_def_property_enum_items(prop, layout_items);
+  RNA_def_property_ui_text(
+      prop, "图像布局", "加载 PNG/EXR/TIFF 色彩查找表图像时的 2D 排列布局");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
 static void def_cmp_defocus(BlenderRNA * /*brna*/, StructRNA *srna)
@@ -10889,6 +11602,164 @@ static StructRNA *define_specific_node(BlenderRNA *brna,
   return srna;
 }
 
+static const EnumPropertyItem node_glsl_function_source_mode_items[] = {
+    {SHD_GLSL_FUNCTION_SOURCE_INTERNAL,
+     "INTERNAL",
+     0,
+     "内部文本",
+     "使用内部文本数据块作为 GLSL 源码"},
+    {SHD_GLSL_FUNCTION_SOURCE_EXTERNAL,
+     "EXTERNAL",
+     0,
+     "外部文件",
+     "使用外部 GLSL 文件路径作为源码"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem node_glsl_function_parse_status_items[] = {
+    {SHD_GLSL_FUNCTION_PARSE_DIRTY,
+     "DIRTY",
+     0,
+     "待更新",
+     "GLSL 函数元数据需要重新解析"},
+    {SHD_GLSL_FUNCTION_PARSE_READY,
+     "READY",
+     0,
+     "就绪",
+     "GLSL 函数元数据已解析并可正常使用"},
+    {SHD_GLSL_FUNCTION_PARSE_ERROR,
+     "ERROR",
+     0,
+     "错误",
+     "GLSL 函数元数据解析失败"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem node_glsl_function_define_type_items[] = {
+    {SHD_GLSL_FUNCTION_DEFINE_BOOL, "BOOL", 0, "布尔", "布尔编译期宏定义"},
+    {SHD_GLSL_FUNCTION_DEFINE_INT, "INT", 0, "整数", "整数编译期宏定义"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static void rna_def_sh_glsl_define_value(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "ShaderNodeGLSLDefineValue", nullptr);
+  RNA_def_struct_ui_text(srna, "GLSL 函数宏定义值", "");
+  RNA_def_struct_sdna(srna, "NodeShaderGLSLDefineValue");
+
+  PropertyRNA *prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_funcs(prop,
+                                "rna_ShaderNodeGLSLDefineValue_name_get",
+                                "rna_ShaderNodeGLSLDefineValue_name_length",
+                                nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "名称", "GLSL 预处理器宏定义名称");
+  RNA_def_struct_name_property(srna, prop);
+
+  prop = RNA_def_property(srna, "type", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "type");
+  RNA_def_property_enum_items(prop, node_glsl_function_define_type_items);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "类型", "GLSL 预处理器宏定义值类型");
+
+  prop = RNA_def_property(srna, "value", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "value");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "原始值", "GLSL 宏定义存储的整数值");
+
+  prop = RNA_def_property(srna, "bool_value", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_ShaderNodeGLSLDefineValue_bool_get",
+                                 "rna_ShaderNodeGLSLDefineValue_bool_set");
+  RNA_def_property_ui_text(prop, "值", "GLSL 宏定义的布尔值");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLDefineValue_update");
+
+  prop = RNA_def_property(srna, "int_value", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_ShaderNodeGLSLDefineValue_int_get",
+                             "rna_ShaderNodeGLSLDefineValue_int_set",
+                             nullptr);
+  RNA_def_property_range(prop, INT_MIN, INT_MAX);
+  RNA_def_property_ui_text(prop, "值", "GLSL 宏定义的整数值");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLDefineValue_update");
+
+  prop = RNA_def_property(srna, "choice_value", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_dummy_NULL_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_ShaderNodeGLSLDefineValue_int_get",
+                              "rna_ShaderNodeGLSLDefineValue_int_set",
+                              "rna_ShaderNodeGLSLDefineValue_choice_itemf");
+  RNA_def_property_ui_text(prop, "选项值", "GLSL 宏定义的枚举选项值");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLDefineValue_update");
+  RNA_def_property_flag(prop, PROP_ENUM_NO_CONTEXT);
+}
+
+static void def_sh_glsl_function(BlenderRNA *brna, StructRNA *srna)
+{
+  PropertyRNA *prop;
+
+  rna_def_sh_glsl_define_value(brna);
+
+  prop = RNA_def_property(srna, "script", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Text");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(prop, "脚本", "定义 GLSL 函数的内部文本数据块");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderGLSLFunction", "storage");
+
+  prop = RNA_def_property(srna, "filepath", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_ui_text(prop, "文件路径", "外部 GLSL 源码文件路径");
+  RNA_def_property_flag(prop, PROP_PATH_SUPPORTS_BLEND_RELATIVE);
+  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_ShaderNodeGLSLFunction_filepath_set");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
+  prop = RNA_def_property(srna, "source_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "source_mode");
+  RNA_def_property_enum_funcs(prop, nullptr, "rna_ShaderNodeGLSLFunction_source_mode_set", nullptr);
+  RNA_def_property_enum_items(prop, node_glsl_function_source_mode_items);
+  RNA_def_property_ui_text(prop, "源码来源", "GLSL 函数源码的加载来源");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "function_name", PROP_STRING, PROP_NONE);
+  RNA_def_property_string_sdna(prop, nullptr, "function_name");
+  RNA_def_property_ui_text(prop, "函数名", "所选导出的 GLSL 函数名称");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNodeGLSLFunction_update");
+
+  prop = RNA_def_property(srna, "parse_status", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "parse_status");
+  RNA_def_property_enum_funcs(prop, "rna_ShaderNodeGLSLFunction_parse_status_get", nullptr, nullptr);
+  RNA_def_property_enum_items(prop, node_glsl_function_parse_status_items);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "解析状态", "GLSL 函数元数据的缓存解析状态");
+
+  prop = RNA_def_property(srna, "signature_hash", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "signature_hash");
+  RNA_def_property_int_funcs(prop, "rna_ShaderNodeGLSLFunction_signature_hash_get", nullptr, nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "签名哈希", "已解析的 GLSL 函数签名的缓存哈希值");
+
+  prop = RNA_def_property(srna, "define_values", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_collection_sdna(prop, nullptr, "define_values", "define_values_num");
+  RNA_def_property_struct_type(prop, "ShaderNodeGLSLDefineValue");
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_ShaderNodeGLSLFunction_define_values_begin",
+                                    "rna_iterator_array_next",
+                                    "rna_iterator_array_end",
+                                    "rna_iterator_array_get",
+                                    "rna_ShaderNodeGLSLFunction_define_values_length",
+                                    "rna_ShaderNodeGLSLFunction_define_values_lookup_int",
+                                    "rna_ShaderNodeGLSLFunction_define_values_lookup_string",
+                                    nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "宏定义", "编译期 GLSL 宏定义值集合");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
 static void rna_def_nodes(BlenderRNA *brna)
 {
   const auto define = [&](const char *base_name,
@@ -10956,6 +11827,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeEmission");
   define("ShaderNode", "ShaderNodeFloatCurve", def_float_curve);
   define("ShaderNode", "ShaderNodeFresnel");
+  define("ShaderNode", "ShaderNodeGLSLNPR", def_sh_glsl_npr);
   define("ShaderNode", "ShaderNodeGamma");
   define("ShaderNode", "ShaderNodeHairInfo");
   define("ShaderNode", "ShaderNodeHoldout");
@@ -10967,6 +11839,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeLightFalloff");
   define("ShaderNode", "ShaderNodeLightInfo");
   define("ShaderNode", "ShaderNodeLightIterInternalInput");
+  define("ShaderNode", "ShaderNodeLightProjection", def_sh_light_projection);
   define("ShaderNode", "ShaderNodeLightIterInternalOutput");
   define("ShaderNode", "ShaderNodeLightPath");
   define("ShaderNode", "ShaderNodeMapping", def_sh_mapping);
@@ -10983,6 +11856,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeOutputLight", def_sh_output);
   define("ShaderNode", "ShaderNodeOutputLineStyle", def_sh_output_linestyle);
   define("ShaderNode", "ShaderNodeOutputMaterial", def_sh_output);
+  define("ShaderNode", "ShaderNodeOutlineControl");
   define("ShaderNode", "ShaderNodeOutputWorld", def_sh_output);
   define("ShaderNode", "ShaderNodeParticleInfo");
   define("ShaderNode", "ShaderNodePointInfo");
@@ -10992,6 +11866,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeRGBCurve", def_rgb_curve);
   define("ShaderNode", "ShaderNodeRGBToBW");
   define("ShaderNode", "ShaderNodeScript", def_sh_script);
+  define("ShaderNode", "ShaderNodeGLSLFunction", def_sh_glsl_function);
   define("ShaderNode", "ShaderNodeSeparateColor", def_sh_combsep_color);
   define("ShaderNode", "ShaderNodeSeparateXYZ");
   define("ShaderNode", "ShaderNodeShaderToRGB");
@@ -11054,6 +11929,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("CompositorNode", "CompositorNodeCrop");
   define("CompositorNode", "CompositorNodeCryptomatte", def_cmp_cryptomatte_legacy);
   define("CompositorNode", "CompositorNodeCryptomatteV2", def_cmp_cryptomatte);
+  define("CompositorNode", "CompositorNodeCustomLUT", def_cmp_custom_lut);
   define("CompositorNode", "CompositorNodeCurveRGB", def_rgb_curve);
   define("CompositorNode", "CompositorNodeDBlur");
   define("CompositorNode", "CompositorNodeDefocus", def_cmp_defocus);
@@ -11066,6 +11942,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("CompositorNode", "CompositorNodeDoubleEdgeMask");
   define("CompositorNode", "CompositorNodeEllipseMask");
   define("CompositorNode", "CompositorNodeExposure");
+  define("CompositorNode", "CompositorNodeFilmGrain");
   define("CompositorNode", "CompositorNodeFilter");
   define("CompositorNode", "CompositorNodeFlip");
   define("CompositorNode", "CompositorNodeGamma");
@@ -11119,6 +11996,18 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("CompositorNode", "CompositorNodeVecBlur");
   define("CompositorNode", "CompositorNodeViewer", def_cmp_viewer);
   define("CompositorNode", "CompositorNodeZcombine");
+  define("CompositorNode", "CompositorNodeGeminiSharpen");
+  define("CompositorNode", "CompositorNodeGeminiSoften");
+  define("CompositorNode", "CompositorNodeGeminiDLSSFilter");
+  define("CompositorNode", "CompositorNodeGeminiGlow");
+  define("CompositorNode", "CompositorNodeGeminiSpectralDispersion");
+  define("CompositorNode", "CompositorNodeGeminiChromaticAberration");
+  define("CompositorNode", "CompositorNodeGeminiColorGrade");
+  define("CompositorNode", "CompositorNodeGeminiLensDirt");
+  define("CompositorNode", "CompositorNodeGeminiVignette");
+  define("CompositorNode", "CompositorNodeGeminiLensDistortion");
+  define("CompositorNode", "CompositorNodeGeminiFilmHalation");
+  define("CompositorNode", "CompositorNodeGeminiLensFlare");
 
   define("TextureNode", "TextureNodeAt");
   define("TextureNode", "TextureNodeBricks", def_tex_bricks);

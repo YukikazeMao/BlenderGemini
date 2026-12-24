@@ -256,6 +256,7 @@ void Prepass::init(DRWState extra_state,
   pass_.bind_resources(inst_.uniform_data);
   pass_.bind_resources(inst_.velocity);
   pass_.bind_resources(inst_.sampling);
+  pass_.bind_resources(inst_.portals.dummy_resources);
   if (pass_setup_cb) {
     pass_setup_cb(pass_);
   }
@@ -425,6 +426,7 @@ void ForwardPipeline::sync()
       opaque_ps_.bind_resources(inst_.volume_probes);
       opaque_ps_.bind_resources(inst_.sphere_probes);
       opaque_ps_.bind_resources(inst_.planar_probes);
+      opaque_ps_.bind_resources(inst_.portals);
     }
 
     const DRWState state = DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE |
@@ -467,6 +469,7 @@ void ForwardPipeline::sync()
     sub.bind_resources(inst_.volume_probes);
     sub.bind_resources(inst_.sphere_probes);
     sub.bind_resources(inst_.planar_probes);
+    sub.bind_resources(inst_.portals);
   }
   {
     gpu::Shader *sh = inst_.shaders.static_shader_get(TRANSPARENCY_RESOLVE);
@@ -720,6 +723,8 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
   /* RenderPasses & AOVs. */
   gbuffer_ps_.bind_image(RBUFS_COLOR_SLOT, &inst.render_buffers.rp_color_tx);
   gbuffer_ps_.bind_image(RBUFS_VALUE_SLOT, &inst.render_buffers.rp_value_tx);
+  gbuffer_ps_.bind_image(OUTLINE_COLOR_SLOT, &inst.render_buffers.outline_color_tx);
+  gbuffer_ps_.bind_image(OUTLINE_INFO_SLOT, &inst.render_buffers.outline_info_tx);
   /* Cryptomatte. */
   gbuffer_ps_.bind_image(RBUFS_CRYPTOMATTE_SLOT, &inst.render_buffers.cryptomatte_tx);
   /* Storage Buffer. */
@@ -730,6 +735,12 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
   gbuffer_ps_.bind_resources(inst.sampling);
   gbuffer_ps_.bind_resources(inst.hiz_buffer.front);
   gbuffer_ps_.bind_resources(inst.cryptomatte);
+  if (is_probe_) {
+    gbuffer_ps_.bind_resources(inst.portals.capture_resources);
+  }
+  else {
+    gbuffer_ps_.bind_resources(inst.portals);
+  }
 
   DRWState state = DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_EQUAL | DRW_STATE_WRITE_STENCIL |
                    DRW_STATE_CLIP_CONTROL_UNIT_RANGE | DRW_STATE_STENCIL_ALWAYS;
@@ -810,12 +821,14 @@ bool DeferredLayer::do_merge_direct_indirect_eval(const Instance &inst)
 bool DeferredLayer::do_modify_radiance(const Instance &inst)
 {
   return inst.sampling.use_clamp_direct() || inst.sampling.use_clamp_indirect() ||
-         inst.sampling.use_direct_scale() || inst.sampling.use_indirect_scale();
+         inst.sampling.use_direct_scale() || inst.sampling.use_indirect_scale() ||
+         inst.ddgi.is_active();
 }
 
 bool DeferredLayer::do_split_direct_indirect_radiance(const Instance &inst)
 {
-  return do_merge_direct_indirect_eval(inst) && do_modify_radiance(inst);
+  return do_merge_direct_indirect_eval(inst) &&
+         (do_modify_radiance(inst) || inst.vbao.enabled() || inst.ddgi.is_active());
 }
 
 void DeferredLayer::end_sync(bool is_first_pass,
@@ -904,7 +917,10 @@ void DeferredLayer::end_sync(bool is_first_pass,
       pass.init();
 
       /* TODO(fclem): Could also skip if no material uses thickness from shadow. */
-      if (closure_bits_ & CLOSURE_TRANSMISSION) {
+      const bool skip_shadow_thickness_amend =
+          inst_.rt_thickness.is_active() &&
+          ((inst_.scene->eevee.rt_thickness_flags & SCE_EEVEE_RT_THICKNESS_ENABLED) != 0);
+      if ((closure_bits_ & CLOSURE_TRANSMISSION) && !skip_shadow_thickness_amend) {
         PassSimple::Sub &sub = pass.sub("Eval.ThicknessFromShadow");
         sub.shader_set(inst_.shaders.static_shader_get(DEFERRED_THICKNESS_AMEND));
         sub.bind_resources(inst_.lights);
@@ -997,6 +1013,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
                                    (rbuf_data.specular_color_id != -1));
       pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
       pass.specialize_constant(
+          sh, "use_fast_gi", use_raytracing_ && inst_.raytracing.use_fast_gi());
+      pass.specialize_constant(sh, "use_raytracing", use_raytracing_);
+      pass.specialize_constant(
           sh, "use_radiance_feedback", use_feedback_output_ && do_modify_radiance(inst_));
       pass.specialize_constant(sh, "render_pass_normal_enabled", rbuf_data.normal_id != -1);
       pass.specialize_constant(sh, "render_pass_position_enabled", rbuf_data.position_id != -1);
@@ -1031,6 +1050,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
       pass.bind_resources(inst_.gbuffer);
       pass.bind_resources(inst_.uniform_data);
       pass.bind_resources(inst_.hiz_buffer.front);
+      inst_.vbao.bind_resources(pass);
+      inst_.ddgi.bind_resources(pass);
+      pass.bind_texture(FAST_GI_VISIBILITY_TEX_SLOT, &inst_.raytracing.fast_gi_visibility_tx());
       pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
       pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
     }
@@ -1116,6 +1138,12 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   inst_.gbuffer.bind(gbuffer_fb);
   inst_.manager->submit(gbuffer_ps_, render_view);
 
+  /* Update DDGI probes, hardware RT SSS thickness, and VBAO after G-Buffer & Hi-Z are ready. */
+  inst_.ddgi.update(render_view);
+  inst_.rt_thickness.render(render_view, extent);
+  inst_.vbao.render(
+      render_view, extent, use_raytracing_ && inst_.raytracing.use_fast_gi(), inst_.ddgi.is_active());
+
   /* Only three layers of closures are ever written,. */
   direct_radiance_txs_.acquire_2d_array(
       extent, min_ii(closure_count_, 3), gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT, usage_rw);
@@ -1159,6 +1187,7 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   indirect_result_.release();
   direct_radiance_txs_.release();
 
+  inst_.rt_thickness.draw_debug(render_view, combined_fb, extent);
   inst_.pipelines.deferred.debug_draw(render_view, combined_fb);
 
   return use_feedback_output_ ? radiance_feedback_tx_ : nullptr;

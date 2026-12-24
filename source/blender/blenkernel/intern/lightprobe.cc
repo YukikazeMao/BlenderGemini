@@ -92,6 +92,16 @@ void BKE_lightprobe_type_set(LightProbe *probe, const eLightProbeType lightprobe
       probe->falloff = 1.0f;
       probe->clipsta = 0.01f;
       break;
+    case LIGHTPROBE_TYPE_DDGI:
+      probe->distinf = 0.3f;
+      probe->falloff = 1.0f;
+      probe->clipsta = 0.01f;
+      probe->ddgi_resolution[0] = 12;
+      probe->ddgi_resolution[1] = 12;
+      probe->ddgi_resolution[2] = 8;
+      probe->ddgi_intensity_scale = 1.0f;
+      probe->ddgi_flag = LIGHTPROBE_DDGI_USE_RELOCATION | LIGHTPROBE_DDGI_USE_CLASSIFICATION;
+      break;
     case LIGHTPROBE_TYPE_PLANE:
       probe->distinf = 0.1f;
       probe->falloff = 0.5f;

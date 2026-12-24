@@ -57,6 +57,25 @@ enum [[host_shared]] LightFlag : uint32_t {
   LIGHT_USE_SHADOW_JITTER = 1u << 1u,
 };
 
+#define LIGHT_STYLE_NONE 0
+#define LIGHT_STYLE_IMAGE 1
+#define LIGHT_STYLE_LEAVES 2
+#define LIGHT_STYLE_CLOUDS 3
+#define LIGHT_STYLE_CAUSTICS 4
+#define LIGHT_STYLE_IES 5
+#define LIGHT_STYLE_DISCO 6
+#define LIGHT_STYLE_BLINDS 7
+#define LIGHT_STYLE_WINDOW 8
+#define LIGHT_STYLE_STARBURST 9
+#define LIGHT_STYLE_AURORA 10
+#define LIGHT_STYLE_FIRE 11
+#define LIGHT_STYLE_PRISM 12
+#define LIGHT_STYLE_RAIN 13
+
+#define LIGHT_STYLE_FLAG_INVERT (1u << 0u)
+#define LIGHT_STYLE_FLAG_WORLD_SPACE (1u << 1u)
+#define LIGHT_STYLE_FLAG_NO_BORDER_FADE (1u << 2u)
+
 static inline bool is_area_light(eLightType type)
 {
   return type >= LIGHT_RECT;
@@ -216,6 +235,19 @@ struct [[host_shared]] LightData {
   /* Shadow Map resolution maximum resolution. */
   float lod_min;
   uint2 light_set_membership;
+
+  /** Distance falloff & stylized light projection. */
+  float falloff_strength;
+  float falloff_ref_distance;
+  int style_mode;
+  int style_cookie_layer;
+
+  float4 style_params0;
+  float4 style_params1;
+  /** Mapping node transform (offset.xyz + coord_mode.w, rot.xyz, scale.xyz). */
+  float4 style_tex_offset;
+  float4 style_tex_rot;
+  float4 style_tex_scale;
 
   union {
     LightLocalData local;

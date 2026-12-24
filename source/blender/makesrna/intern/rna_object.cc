@@ -3119,6 +3119,24 @@ static void rna_def_object(BlenderRNA *brna)
       "Use the final evaluated indices rather than the original mesh indices");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update");
 
+  prop = RNA_def_property(srna, "portal_target", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "portal_target");
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_SELF_CHECK);
+  RNA_def_property_ui_text(
+      prop,
+      "传送门目标",
+      "渲染到此物体 EEVEE 光线传送门 / 画中画 (PiP) 材质中的目标摄像机或物体");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_dependency_update");
+
+  prop = RNA_def_property(srna, "portal_fov_scale", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "portal_fov_scale");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.1f, 5.0f);
+  RNA_def_property_ui_text(
+      prop, "传送门 FOV 缩放", "画中画 (PiP) / 光线传送门视角的焦距缩放倍率");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update");
+
   prop = RNA_def_property(srna, "use_camera_lock_parent", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(
       prop, nullptr, "transflag", OB_TRANSFORM_ADJUST_ROOT_PARENT_FOR_VIEW_LOCK);

@@ -40,11 +40,13 @@ void comp_main([[resource_table]] Resources &srt, [[global_invocation_id]] const
     /* NOTE: atan(y,x) has output range [-M_PI..M_PI], so add 2pi to avoid negative angles. */
     float theta = atan(gather_uv.y, gather_uv.x) + M_TAU;
 
-    radius /= circle_to_polygon_radius(srt.dof_buf.bokeh_blades,
-                                       theta - srt.dof_buf.bokeh_rotation);
+    radius /= circle_to_curved_polygon_radius(srt.dof_buf.bokeh_blades,
+                                              theta - srt.dof_buf.bokeh_rotation,
+                                              srt.dof_buf.bokeh_blade_curvature);
 
     float theta_new = circle_to_polygon_angle(srt.dof_buf.bokeh_blades, theta);
-    float r_new = circle_to_polygon_radius(srt.dof_buf.bokeh_blades, theta_new);
+    float r_new = circle_to_curved_polygon_radius(
+        srt.dof_buf.bokeh_blades, theta_new, srt.dof_buf.bokeh_blade_curvature);
 
     theta_new -= srt.dof_buf.bokeh_rotation;
 
@@ -55,8 +57,9 @@ void comp_main([[resource_table]] Resources &srt, [[global_invocation_id]] const
       slight_focus_texel *= srt.dof_buf.bokeh_anisotropic_scale_inv;
       /* Note that `atan(y,x)` is unused for `x = 0` or `y = 0`. */
       float theta = atan(slight_focus_texel.y + 1e-8f, -slight_focus_texel.x + 1e-8f) + M_TAU;
-      slight_focus_texel /= circle_to_polygon_radius(srt.dof_buf.bokeh_blades,
-                                                     theta + srt.dof_buf.bokeh_rotation);
+      slight_focus_texel /= circle_to_curved_polygon_radius(srt.dof_buf.bokeh_blades,
+                                                            theta + srt.dof_buf.bokeh_rotation,
+                                                            srt.dof_buf.bokeh_blade_curvature);
     }
   }
   else {

@@ -488,6 +488,16 @@ void raycast_eval([[resource_table]] KernelGlobals & /*kg*/,
 {
 }
 
+/* Ray Portal Node. */
+
+float3 node_ray_portal_sample_impl([[resource_table]] KernelGlobals & /*kg*/,
+                                   const ShadingData & /*sd*/,
+                                   float3 /*position*/,
+                                   float3 /*direction*/)
+{
+  return float3(0.0f);
+}
+
 /* Image Texture Node. */
 
 float texture_lod_bias_get([[resource_table]] KernelGlobals & /*kg*/)
@@ -509,6 +519,50 @@ void output_aov([[resource_table]] KernelGlobals & /* kg */,
                 uint /*hash*/,
                 float /*holdout*/,
                 eObjectInfoFlag /*ob_flag*/)
+{
+}
+
+void output_outline([[resource_table]] KernelGlobals & /*kg*/,
+                    ShadingData & /*sd*/,
+                    float4 /*line_color*/,
+                    float /*line_width*/,
+                    float /*depth_threshold*/,
+                    float /*depth_threshold_range*/,
+                    float /*depth_edge_width*/,
+                    float /*normal_threshold*/,
+                    float /*normal_threshold_range*/,
+                    float /*normal_edge_width*/,
+                    float /*outline_id*/,
+                    bool /*id_edge*/,
+                    float /*id_edge_width*/,
+                    bool /*freestyle_edge*/)
+{
+}
+
+void eevee_glsl_npr_scene_eval([[resource_table]] KernelGlobals & /*kg*/,
+                               const ShadingData & /*sd*/,
+                               float3 /*N*/,
+                               float3 /*T*/,
+                               float3 /*B*/,
+                               float /*roughness*/,
+                               float /*anisotropy*/,
+                               float /*shadow_threshold*/,
+                               float /*shadow_feather*/,
+                               float /*multi_flatten_thr*/,
+                               float /*multi_flatten_max*/,
+                               int /*spec_style*/,
+                               bool /*receive_shadows*/,
+                               bool /*multi_flatten*/,
+                               float3 & /*out_view_V*/,
+                               float3 & /*out_view_N*/,
+                               float3 & /*out_key_L*/,
+                               float3 & /*out_key_color*/,
+                               float & /*out_key_shadow*/,
+                               float & /*out_has_key*/,
+                               float3 & /*out_multi_diff*/,
+                               float3 & /*out_multi_spec*/,
+                               float3 & /*out_ambient_gi*/,
+                               float3 & /*out_env_refl*/)
 {
 }
 

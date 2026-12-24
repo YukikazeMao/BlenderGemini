@@ -24,11 +24,16 @@
 
 #include "DNA_lightprobe_types.h"
 
+#include "DRW_cycles_dof.hh"
 #include "DRW_render.hh"
 
 #include "GPU_work_in_flight.hh"
 
 #include "eevee_ambient_occlusion.hh"
+#include "eevee_ddgi.hh"
+#include "eevee_rt_thickness.hh"
+#include "eevee_vbao.hh"
+#include "eevee_outline.hh"
 #include "eevee_camera.hh"
 #include "eevee_cryptomatte.hh"
 #include "eevee_debug_shared.hh"
@@ -37,6 +42,7 @@
 #include "eevee_gbuffer.hh"
 #include "eevee_hizbuffer.hh"
 #include "eevee_light.hh"
+#include "eevee_portal.hh"
 #include "eevee_lightprobe.hh"
 #include "eevee_lightprobe_planar.hh"
 #include "eevee_lightprobe_sphere.hh"
@@ -118,6 +124,10 @@ class Instance : public DrawEngine {
   ShadowModule shadows;
   LightModule lights;
   AmbientOcclusion ambient_occlusion;
+  DDGIModule ddgi;
+  RTThicknessModule rt_thickness;
+  VBAOModule vbao;
+  OutlineModule outline;
   RayTraceModule raytracing;
   VelocityModule velocity;
   MotionBlurModule motion_blur;
@@ -136,6 +146,7 @@ class Instance : public DrawEngine {
   LookdevModule lookdev;
   SphereProbeModule sphere_probes;
   PlanarProbeModule planar_probes;
+  PortalModule portals;
   VolumeProbeModule volume_probes;
   LightProbeModule light_probes;
   VolumeModule volume;
@@ -206,6 +217,10 @@ class Instance : public DrawEngine {
         shadows(*this, uniform_data.data.shadow),
         lights(*this),
         ambient_occlusion(*this, uniform_data.data.ao),
+        ddgi(*this),
+        rt_thickness(*this),
+        vbao(*this),
+        outline(*this),
         raytracing(*this, uniform_data.raytrace),
         velocity(*this),
         motion_blur(*this),
@@ -223,6 +238,7 @@ class Instance : public DrawEngine {
         lookdev(*this),
         sphere_probes(*this),
         planar_probes(*this),
+        portals(*this),
         volume_probes(*this),
         light_probes(*this),
         volume(*this, uniform_data.data.volumes) {};
@@ -285,6 +301,9 @@ class Instance : public DrawEngine {
 
   void draw_viewport();
   void draw_viewport_image_render();
+
+  /* Lightweight EEVEE 11-pass DOF bridge driven by Cycles viewport textures. */
+  bool render_cycles_post_dof(const CyclesEEVEEDOFParams &params);
 
   void draw(Manager &manager) final;
 

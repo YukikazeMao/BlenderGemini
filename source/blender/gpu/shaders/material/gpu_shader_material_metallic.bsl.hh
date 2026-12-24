@@ -63,6 +63,8 @@ void node_bsdf_metallic(float4 base_color,
   ClosureReflection reflection_data;
   reflection_data.N = N;
   reflection_data.roughness = roughness;
+  reflection_data.anisotropy = 0.0f;
+  reflection_data.tangent_angle = 0.0f;
 
   float3 metallic_brdf;
   brdf_f82_tint_lut(kg, F0, F82, NV, roughness, do_multiscatter != 0.0f, metallic_brdf);

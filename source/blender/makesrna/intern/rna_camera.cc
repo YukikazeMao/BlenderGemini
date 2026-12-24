@@ -89,6 +89,63 @@ static void rna_Camera_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *p
   DEG_id_tag_update(&camera->id, 0);
 }
 
+struct BrownConradyPresetVals {
+  float k1, k2, k3, p1, p2, squeeze;
+};
+
+static BrownConradyPresetVals rna_camera_brown_conrady_preset_vals(const int preset)
+{
+  switch (preset) {
+    case 1: /* ARRI Master Anamorphic 40mm */
+      return {-0.10f, 0.022f, 0.0f, 0.0f, 0.0f, 1.35f};
+    case 2: /* Cooke S4/i 18mm Wide Barrel */
+      return {-0.18f, 0.035f, -0.005f, 0.0f, 0.0f, 1.0f};
+    case 3: /* GoPro SuperView Action Fisheye */
+      return {-0.38f, 0.12f, -0.018f, 0.0f, 0.0f, 1.0f};
+    case 4: /* Vintage 85mm Telephoto Pincushion */
+      return {0.15f, -0.025f, 0.0f, 0.0f, 0.0f, 1.0f};
+    case 5: /* Architectural Tilt-Shift Tangential */
+      return {-0.04f, 0.0f, 0.0f, 0.065f, -0.035f, 1.0f};
+    default:
+      return {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+  }
+}
+
+static void rna_Camera_brown_conrady_preset_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  Camera *cam = id_cast<Camera *>(ptr->owner_id);
+  if (cam->brown_conrady_preset != 0) {
+    const BrownConradyPresetVals v = rna_camera_brown_conrady_preset_vals(cam->brown_conrady_preset);
+    cam->brown_conrady_k1 = v.k1;
+    cam->brown_conrady_k2 = v.k2;
+    cam->brown_conrady_k3 = v.k3;
+    cam->brown_conrady_p1 = v.p1;
+    cam->brown_conrady_p2 = v.p2;
+    cam->brown_conrady_squeeze = v.squeeze;
+    cam->brown_conrady_strength = 1.0f;
+  }
+  rna_Camera_update(bmain, scene, ptr);
+}
+
+static void rna_Camera_brown_conrady_param_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  Camera *cam = id_cast<Camera *>(ptr->owner_id);
+  if (cam->brown_conrady_preset != 0) {
+    const BrownConradyPresetVals v = rna_camera_brown_conrady_preset_vals(cam->brown_conrady_preset);
+    const bool matches = (std::abs(cam->brown_conrady_k1 - v.k1) < 1e-4f) &&
+                         (std::abs(cam->brown_conrady_k2 - v.k2) < 1e-4f) &&
+                         (std::abs(cam->brown_conrady_k3 - v.k3) < 1e-4f) &&
+                         (std::abs(cam->brown_conrady_p1 - v.p1) < 1e-4f) &&
+                         (std::abs(cam->brown_conrady_p2 - v.p2) < 1e-4f) &&
+                         (std::abs(cam->brown_conrady_squeeze - v.squeeze) < 1e-4f) &&
+                         (std::abs(cam->brown_conrady_strength - 1.0f) < 1e-4f);
+    if (!matches) {
+      cam->brown_conrady_preset = 0;
+    }
+  }
+  rna_Camera_update(bmain, scene, ptr);
+}
+
 static void rna_Camera_dependency_update(Main *bmain, Scene * /*scene*/, PointerRNA *ptr)
 {
   Camera *camera = id_cast<Camera *>(ptr->owner_id);
@@ -275,6 +332,99 @@ static void rna_Camera_dof_update(Main *bmain, Scene *scene, PointerRNA * /*ptr*
 {
   seq::relations_invalidate_scene_strips(bmain, scene);
   WM_main_add_notifier(NC_SCENE | ND_SEQUENCER, scene);
+}
+
+static void rna_CameraDOF_bokeh_preset_update(Main *bmain, Scene *scene, PointerRNA *ptr)
+{
+  CameraDOFSettings *dof = static_cast<CameraDOFSettings *>(ptr->data);
+  if (dof != nullptr && dof->bokeh_preset != 0) {
+    /* Reset stylized bokeh fields to neutral defaults before applying preset. */
+    dof->aperture_blades = 0;
+    dof->aperture_rotation = 0.0f;
+    dof->aperture_ratio = 1.0f;
+    dof->bokeh_bubble = 0.0f;
+    dof->bokeh_bubble_invert_fg = 0;
+    dof->bokeh_cats_eye = 0.0f;
+    dof->bokeh_cats_eye_asymmetry = 0.0f;
+    dof->bokeh_cats_eye_invert_fg = 0;
+    dof->bokeh_cats_eye_rim_mode = 0;
+    dof->bokeh_hood_cut = 0.0f;
+    dof->bokeh_swirl = 0.0f;
+    dof->bokeh_astigmatism = 0.0f;
+    dof->bokeh_coma = 0.0f;
+    dof->bokeh_field_curvature = 0.0f;
+    dof->bokeh_blade_curvature = 0.0f;
+    dof->bokeh_donut_radius = 0.0f;
+    dof->bokeh_donut_eccentricity = 0.4f;
+    dof->bokeh_donut_spider = 0.0f;
+    dof->bokeh_outline_strength = 0.0f;
+    dof->bokeh_dispersion_mode = 0;
+    dof->bokeh_dispersion_strength = 0.0f;
+    dof->bokeh_dispersion_invert_fg = 1;
+    dof->bokeh_anamorphic_flip_fg = 0;
+    dof->bokeh_preserve_energy = 1;
+    dof->bokeh_bloom = 0.0f;
+    dof->bokeh_bloom_radius = 1.0f;
+    dof->bokeh_gamma = 1.0f;
+
+    switch (dof->bokeh_preset) {
+      case 1: /* BUBBLE - Trioplan 100mm */
+        dof->bokeh_bubble = 0.85f;
+        dof->bokeh_bubble_invert_fg = 1;
+        dof->bokeh_cats_eye = 0.15f;
+        dof->bokeh_outline_strength = 0.30f;
+        dof->bokeh_bloom = 0.08f;
+        break;
+      case 2: /* SWIRL - Helios 44-2 */
+        dof->bokeh_swirl = 0.85f;
+        dof->bokeh_cats_eye = 0.65f;
+        dof->bokeh_cats_eye_asymmetry = 0.25f;
+        dof->bokeh_field_curvature = 0.35f;
+        dof->bokeh_astigmatism = 0.25f;
+        break;
+      case 3: /* ANAMORPHIC - 2x Cinema Anamorphic */
+        dof->aperture_ratio = 2.0f;
+        dof->bokeh_anamorphic_flip_fg = 1;
+        dof->bokeh_cats_eye = 0.55f;
+        dof->bokeh_cats_eye_asymmetry = 0.20f;
+        dof->bokeh_hood_cut = 0.12f;
+        dof->bokeh_dispersion_mode = 2; /* LATERAL */
+        dof->bokeh_dispersion_strength = 0.35f;
+        break;
+      case 4: /* DONUT - Reflex Mirror Lens */
+        dof->bokeh_donut_radius = 0.52f;
+        dof->bokeh_donut_eccentricity = 0.45f;
+        dof->bokeh_donut_spider = 0.35f;
+        dof->bokeh_cats_eye = 0.20f;
+        break;
+      case 5: /* CATS_EYE - Fast Prime Optical Vignetting */
+        dof->bokeh_cats_eye = 0.80f;
+        dof->bokeh_cats_eye_asymmetry = 0.35f;
+        dof->bokeh_cats_eye_invert_fg = 1;
+        dof->bokeh_hood_cut = 0.15f;
+        dof->bokeh_outline_strength = 0.25f;
+        break;
+      case 6: /* CREAMY - Leica / Cooke Smooth Portrait */
+        dof->aperture_blades = 9;
+        dof->bokeh_blade_curvature = 0.65f;
+        dof->bokeh_bubble = -0.75f;
+        dof->bokeh_cats_eye = 0.25f;
+        dof->bokeh_bloom = 0.12f;
+        break;
+      case 7: /* NINJA_STAR - Vintage Contax Planar */
+        dof->aperture_blades = 6;
+        dof->bokeh_blade_curvature = -0.80f;
+        dof->bokeh_cats_eye = 0.35f;
+        dof->bokeh_coma = 0.30f;
+        break;
+      default:
+        break;
+    }
+  }
+  if (ptr->owner_id != nullptr) {
+    DEG_id_tag_update(ptr->owner_id, ID_RECALC_PARAMETERS);
+  }
+  rna_Camera_dof_update(bmain, scene, ptr);
 }
 
 std::optional<std::string> rna_CameraDOFSettings_path(const PointerRNA *ptr)
@@ -656,6 +806,286 @@ static void rna_def_camera_dof_settings_data(BlenderRNA *brna)
   RNA_def_property_ui_range(prop, 0.01f, 2.0f, 0.1, 3);
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
 
+  prop = RNA_def_property(srna, "bokeh_image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_pointer_sdna(prop, nullptr, "bokeh_image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop,
+      "散景图像 (Bokeh Image)",
+      "用于塑造并着色离焦散景光斑的自定义 RGB 图像核（EEVEE）");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dependency_update");
+
+  prop = RNA_def_property(srna, "bokeh_bubble", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "球面像差 (奶油 ↔ 泡泡)",
+      "负值为中心柔和羽化的奶油散景（欠校正球差），正值为边缘提亮的肥皂泡散景（过校正球差）");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_cats_eye", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "猫眼散景",
+      "向画面边缘裁剪散景光斑的光学暗角效应");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_swirl", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "旋涡散景",
+      "模拟 Petzval 镜头像散的切向散景压缩效果");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_field_curvature", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "像场弯曲",
+      "焦平面在画面边缘向镜头方向或远离镜头方向的弯曲程度");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_bloom", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop, "散景辉光", "高亮离焦高光周围柔和辉光光晕的强度");
+  RNA_def_property_range(prop, 0.0f, 5.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 1, 2);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_bloom_radius", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop, "辉光半径", "高亮散景光斑周围光晕的相对扩散半径");
+  RNA_def_property_range(prop, 0.1f, 4.0f);
+  RNA_def_property_ui_range(prop, 0.25f, 3.0f, 1, 2);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_gamma", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_ui_text(
+      prop,
+      "散景 Gamma",
+      "应用于超过散射阈值高光亮度的幂曲线（大于 1 可使亮部散景更突出）");
+  RNA_def_property_range(prop, 0.1f, 4.0f);
+  RNA_def_property_ui_range(prop, 0.25f, 3.0f, 1, 2);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  static const EnumPropertyItem bokeh_dirt_shape_items[] = {
+      {0, "DUST", 0, "灰尘", "分布在镜头光圈上的细小灰尘颗粒与斑点"},
+      {1, "STREAK", 0, "擦痕条纹", "方向性的细微划痕与擦拭条纹"},
+      {2, "MOTTLED", 0, "水渍斑驳", "自然的水渍与污迹圆环"},
+      {3, "ONION", 0, "洋葱圈", "非球面镜片研磨产生的同心圆环纹理"},
+      {4,
+       "SCRATCHES",
+       0,
+       "镜面划痕",
+       "产生明亮镜面耀斑条纹与暗色凹槽的镜头表面划痕"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem bokeh_cats_eye_rim_items[] = {
+      {0, "BOTH", 0, "双侧", "高亮整个散景轮廓的外边缘"},
+      {1, "SINGLE_OUTER", 0, "单侧（主光圈弧）", "仅高亮主光圈一侧的弧线"},
+      {2, "SINGLE_INNER", 0, "单侧（暗角裁剪弧）", "仅高亮猫眼暗角裁剪一侧的弧线"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem bokeh_dispersion_mode_items[] = {
+      {0, "NONE", 0, "无", "不启用散景色散"},
+      {1, "RED_BLUE", 0, "红 / 蓝", "红与蓝通道之间的色散分离"},
+      {2, "RED_GREEN", 0, "红 / 绿", "红与绿通道之间的色散分离"},
+      {3, "YELLOW_GREEN", 0, "黄 / 绿", "黄与绿通道之间的色散分离"},
+      {4, "YELLOW_BLUE", 0, "黄 / 蓝", "黄与蓝通道之间的色散分离"},
+      {5, "BLUE_GREEN", 0, "蓝 / 绿", "蓝与绿通道之间的色散分离"},
+      {6, "RGB", 0, "RGB 全光谱", "完整的红、绿、蓝三通道色散"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "bokeh_dirt_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop, "镜头脏迹", "散景光斑内部程序化灰尘与污迹瑕疵的强度");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_dirt_shape", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, bokeh_dirt_shape_items);
+  RNA_def_property_ui_text(prop, "脏迹形态", "散景内部镜头瑕疵的纹理样式");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_dirt_seed", PROP_INT, PROP_NONE);
+  RNA_def_property_ui_text(prop, "脏迹随机种子", "镜头脏迹图案的随机种子");
+  RNA_def_property_range(prop, 0, 10000);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_outline_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop, "外轮廓亮边", "散景光斑外缘亮边的强度");
+  RNA_def_property_range(prop, 0.0f, 3.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 2.0f, 1, 2);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_cats_eye_rim_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, bokeh_cats_eye_rim_items);
+  RNA_def_property_ui_text(
+      prop,
+      "亮边位置",
+      "猫眼散景中哪一侧边缘接收外轮廓亮边高光");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_dispersion_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, bokeh_dispersion_mode_items);
+  RNA_def_property_ui_text(prop, "色散模式", "色差 / 色散的颜色分离模式");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_dispersion_strength", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop, "色散强度", "散景中色差 / 色散的强度");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_dirt_rotation", PROP_FLOAT, PROP_ANGLE);
+  RNA_def_property_ui_text(
+      prop, "脏迹旋转", "旋转散景光瞳内部的镜头脏迹与擦拭条纹");
+  RNA_def_property_range(prop, -M_PI * 2.0, M_PI * 2.0);
+  RNA_def_property_ui_range(prop, -M_PI, M_PI, 10, 2);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_dirt_diffraction", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "脏迹衍射",
+      "灰尘颗粒周围细微明亮衍射光晕的强度");
+  RNA_def_property_range(prop, 0.0f, 2.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 1, 2);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_dispersion_invert_fg", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "bokeh_dispersion_invert_fg", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "反转前景轴向色散",
+      "翻转前景与背景之间的轴向色散颜色顺序 (LoCA)");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_preserve_energy", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "bokeh_preserve_energy", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "保持能量守恒",
+      "当外轮廓亮边、镜头脏迹或折返甜甜圈较强时自动补偿曝光");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_cats_eye_asymmetry", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "口径蚀非对称",
+      "前后镜筒半径差异导致的猫眼内外弧非对称曲率");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_hood_cut", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "遮光罩平切口",
+      "模拟电影遮光罩或反光镜箱遮挡产生的散景平直切边");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_cats_eye_invert_fg", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "bokeh_cats_eye_invert_fg", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "反转前景口径蚀",
+      "在焦前与焦后之间反转口径蚀非对称曲率与单侧亮边方向");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_bubble_invert_fg", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "bokeh_bubble_invert_fg", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "反转前景球面像差",
+      "在前景与背景之间翻转奶油/泡泡球差极性（真实镜头常呈焦后奶油、焦前硬边）");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_blade_curvature", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "叶片曲率 (忍者镖 ↔ 弧形)",
+      "正值为圆润的弧形光圈叶片，负值为老蔡司风格的凹边忍者镖/手里剑散景（需叶片数 >= 3）");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_donut_radius", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "折返甜甜圈半径",
+      "折返/反射镜头副镜造成的散景中央空心遮挡半径");
+  RNA_def_property_range(prop, 0.0f, 0.85f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_donut_eccentricity", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "甜甜圈离轴偏心",
+      "画面边缘折返甜甜圈内环相对外环的偏心位移程度（形成月牙环）");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_donut_spider", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "副镜十字支架",
+      "反射镜头固定副镜的十字支架在散景环上留下的细微暗条阴影");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_astigmatism", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "像散 (Astigmatism)",
+      "离轴子午与弧矢焦面分离：焦前与焦后分别呈放射状与切向椭圆拉伸");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_coma", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(
+      prop,
+      "慧差 (Coma)",
+      "画面边缘高光点拖出的光学海鸥翼 / 彗星状尾翼（正值向外，负值向内）");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_anamorphic_flip_fg", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "bokeh_anamorphic_flip_fg", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "变形前景轴向反转",
+      "当光圈比率不为 1 时，自动将前景散景的横竖椭圆轴向与背景反转（真实变形宽银幕特性）");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  static const EnumPropertyItem dof_bokeh_preset_items[] = {
+      {0, "CUSTOM", 0, "自定义", "暴露全部风格化光学散景参数以进行精细微调"},
+      {1, "BUBBLE", 0, "泡泡焦 (Trioplan 100mm)", "经典肥皂泡二线性散景预设，仅保留核心调节项"},
+      {2, "SWIRL", 0, "旋焦 (Helios 44-2)", "八羽怪螺旋焦外与像场弯曲预设，仅保留核心调节项"},
+      {3, "ANAMORPHIC", 0, "变形宽银幕镜头 (Anamorphic 2x)", "2x 变形椭圆散景、前景轴向反转与边缘色散预设"},
+      {4, "DONUT", 0, "折返甜甜圈镜头 (Reflex Mirror)", "折返副镜空心圆环、离轴月牙与十字支架预设"},
+      {5, "CATS_EYE", 0, "大光圈猫眼口径蚀 (Cat's Eye)", "强非对称口径蚀与遮光罩切口预设"},
+      {6, "CREAMY", 0, "奶油人像柔焦 (Leica / Cooke)", "欠校正球差奶油化焦外与圆润光圈预设"},
+      {7, "NINJA_STAR", 0, "老蔡司忍者镖 (Contax Ninja Star)", "六叶片凹边手里剑光圈与离轴慧差预设"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "bokeh_preset", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "bokeh_preset");
+  RNA_def_property_enum_items(prop, dof_bokeh_preset_items);
+  RNA_def_property_ui_text(
+      prop,
+      "散景预设",
+      "选择预设的风格化镜头散景档案（选“自定义”可展开全部完整参数）");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_CameraDOF_bokeh_preset_update");
+
   RNA_define_lib_overridable(false);
 }
 
@@ -734,6 +1164,36 @@ void RNA_def_camera(BlenderRNA *brna)
   static const EnumPropertyItem custom_mode_items[] = {
       {CAM_CUSTOM_SHADER_INTERNAL, "INTERNAL", 0, "Internal", "Use internal text data-block"},
       {CAM_CUSTOM_SHADER_EXTERNAL, "EXTERNAL", 0, "External", "Use external file"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem brown_conrady_preset_items[] = {
+      {0, "CUSTOM", 0, "自定义", "手动调节 k1, k2, k3, p1, p2 与变形挤压比参数"},
+      {1,
+       "ARRI_MASTER_ANAMORPHIC_40",
+       0,
+       "ARRI Master Anamorphic 40mm",
+       "变形宽银幕桶形畸变与水平挤压呼吸感"},
+      {2,
+       "COOKE_S4_18MM",
+       0,
+       "Cooke S4/i 18mm 广角桶形",
+       "电影广角定焦镜头桶形畸变标定参数"},
+      {3,
+       "GOPRO_SUPERVIEW_FISHEYE",
+       0,
+       "GoPro SuperView 运动鱼眼",
+       "大曲率超广角运动相机鱼眼桶形畸变"},
+      {4,
+       "VINTAGE_85MM_PINCUSHION",
+       0,
+       "复古 85mm 长焦枕形",
+       "经典长焦镜头向内枕形畸变"},
+      {5,
+       "ARCHITECTURAL_TILTSHIFT",
+       0,
+       "建筑移轴切向畸变",
+       "带切向离心系数 p1/p2 的移轴镜透视畸变"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -1072,6 +1532,78 @@ void RNA_def_camera(BlenderRNA *brna)
   RNA_def_property_range(prop, 0.00001f, FLT_MAX);
   RNA_def_property_ui_range(prop, 0.00001f, 10.0f, 0.1f, 3);
   RNA_def_property_ui_text(prop, "Cylinder Radius", "Radius of the virtual cylinder");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_update");
+
+  /* Brown-Conrady 5-parameter real-time lens distortion settings. */
+  prop = RNA_def_property(srna, "brown_conrady_enable", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "brown_conrady_enable", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "Brown-Conrady 镜头畸变",
+      "在 EEVEE 实时管线中启用 Brown-Conrady 5 参数 (k1, k2, k3, p1, p2) 物理镜头畸变");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_preset", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "brown_conrady_preset");
+  RNA_def_property_enum_items(prop, brown_conrady_preset_items);
+  RNA_def_property_ui_text(prop, "镜头畸变预设", "真实电影相机光学畸变标定预设");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_preset_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_strength", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "brown_conrady_strength");
+  RNA_def_property_range(prop, -2.0f, 2.0f);
+  RNA_def_property_ui_range(prop, -2.0f, 2.0f, 1.0f, 3);
+  RNA_def_property_ui_text(prop, "畸变总强度", "Brown-Conrady 畸变系数全局倍率");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_param_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_k1", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "brown_conrady_k1");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_range(prop, -1.0f, 1.0f, 0.5f, 4);
+  RNA_def_property_ui_text(prop, "径向 K1 (r^2)", "二次径向畸变系数 k1");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_param_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_k2", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "brown_conrady_k2");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_range(prop, -1.0f, 1.0f, 0.5f, 4);
+  RNA_def_property_ui_text(prop, "径向 K2 (r^4)", "四次径向畸变系数 k2");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_param_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_k3", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "brown_conrady_k3");
+  RNA_def_property_range(prop, -1.0f, 1.0f);
+  RNA_def_property_ui_range(prop, -1.0f, 1.0f, 0.5f, 4);
+  RNA_def_property_ui_text(prop, "径向 K3 (r^6)", "六次径向畸变系数 k3");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_param_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_p1", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "brown_conrady_p1");
+  RNA_def_property_range(prop, -0.5f, 0.5f);
+  RNA_def_property_ui_range(prop, -0.5f, 0.5f, 0.2f, 4);
+  RNA_def_property_ui_text(prop, "切向 P1 (Y)", "第一切向离心畸变系数 p1");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_param_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_p2", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "brown_conrady_p2");
+  RNA_def_property_range(prop, -0.5f, 0.5f);
+  RNA_def_property_ui_range(prop, -0.5f, 0.5f, 0.2f, 4);
+  RNA_def_property_ui_text(prop, "切向 P2 (X)", "第二切向离心畸变系数 p2");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_param_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_squeeze", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_sdna(prop, nullptr, "brown_conrady_squeeze");
+  RNA_def_property_range(prop, 0.5f, 2.5f);
+  RNA_def_property_ui_range(prop, 0.5f, 2.5f, 1.0f, 3);
+  RNA_def_property_ui_text(prop, "变形挤压比", "水平变形宽银幕呼吸挤压比");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_brown_conrady_param_update");
+
+  prop = RNA_def_property(srna, "brown_conrady_autofit", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "brown_conrady_autofit", 1);
+  RNA_def_property_ui_text(
+      prop,
+      "自动适配画面边界",
+      "缩放畸变胶片坐标以适配画幅（关闭时 EEVEE 自动启用 3D 过扫描填充真实边缘几何）");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_update");
 
   /* Custom camera. */

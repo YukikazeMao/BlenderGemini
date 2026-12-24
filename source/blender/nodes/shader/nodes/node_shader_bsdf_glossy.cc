@@ -57,10 +57,20 @@ static int node_shader_gpu_bsdf_glossy(GPUMaterial *mat,
   if (!in[4].link) {
     GPU_link(mat, "world_normals_get", GPU_shading_data(), &in[4].link);
   }
+  if (!in[5].link && in[2].socket_not_zero()) {
+    GPUNodeLink *orco = GPU_attribute(mat, CD_ORCO, "");
+    GPU_link(mat, "tangent_orco_z", orco, &in[5].link);
+    GPU_link(mat,
+             "node_tangent",
+             in[5].link,
+             GPU_kernel_globals(),
+             GPU_shading_data(),
+             &in[5].link);
+  }
 
   GPU_material_flag_set(mat, GPU_MATFLAG_GLOSSY);
 
-  if (in[0].might_be_tinted()) {
+  if (in[0].might_be_tinted() || in[2].socket_not_zero()) {
     GPU_material_flag_set(mat, GPU_MATFLAG_REFLECTION_MAYBE_COLORED);
   }
 

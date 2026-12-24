@@ -2675,8 +2675,38 @@ enum eSceneEEVEE_Flag : int {
   SCE_EEVEE_SHADOW_JITTERED_VIEWPORT = (1 << 26),
   SCE_EEVEE_VOLUME_CUSTOM_RANGE = (1 << 27),
   SCE_EEVEE_FAST_GI_ENABLED = (1 << 28),
+  SCE_EEVEE_OUTLINE_ENABLED = (1 << 29),
 };
 ENUM_OPERATORS(eSceneEEVEE_Flag)
+
+enum eSceneEEVEE_DDGIFlag : int {
+  SCE_EEVEE_DDGI_ENABLED = (1 << 0),
+  SCE_EEVEE_DDGI_DEBUG_PROBES = (1 << 1),
+};
+ENUM_OPERATORS(eSceneEEVEE_DDGIFlag)
+
+enum eSceneEEVEE_VBAOFlag : int {
+  SCE_EEVEE_VBAO_ENABLED = (1 << 0),
+  SCE_EEVEE_VBAO_DENOISE = (1 << 1),
+};
+ENUM_OPERATORS(eSceneEEVEE_VBAOFlag)
+
+enum eSceneEEVEE_RTThicknessFlag : int {
+  SCE_EEVEE_RT_THICKNESS_ENABLED = (1 << 0),
+  SCE_EEVEE_RT_THICKNESS_DENOISE = (1 << 1),
+  SCE_EEVEE_RT_THICKNESS_DEBUG = (1 << 2),
+};
+ENUM_OPERATORS(eSceneEEVEE_RTThicknessFlag)
+
+enum eSceneEEVEE_RTThicknessResolution : int {
+  SCE_EEVEE_RT_THICKNESS_RES_FULL = 1,
+  SCE_EEVEE_RT_THICKNESS_RES_HALF = 2,
+};
+
+enum eSceneEEVEE_RTThicknessOverrideMode : int {
+  SCE_EEVEE_RT_THICKNESS_OVERRIDE_AUTO = 0,
+  SCE_EEVEE_RT_THICKNESS_OVERRIDE_FORCE = 1,
+};
 
 enum FastGI_Method : char {
   FAST_GI_FULL = 0,
@@ -2755,7 +2785,35 @@ struct SceneEEVEE {
   float light_threshold = 0.01f;
 
   float time_limit = 0.0f;
-  char _pad2[12] = {};
+  int portal_max_bounces = 1;
+
+  /** DDGI (Dynamic Diffuse Global Illumination) settings. */
+  eSceneEEVEE_DDGIFlag ddgi_flags = eSceneEEVEE_DDGIFlag(0);
+  int ddgi_rays_per_probe = 128;
+  float ddgi_intensity = 1.0f;
+  float ddgi_hysteresis = 0.95f;
+  float ddgi_max_ray_distance = 50.0f;
+  float ddgi_bounce_energy = 0.85f;
+  float ddgi_normal_bias = 0.15f;
+  float ddgi_view_bias = 0.25f;
+
+  /** VBAO (Visibility Bitmask Ambient Occlusion) settings. */
+  eSceneEEVEE_VBAOFlag vbao_flags = SCE_EEVEE_VBAO_DENOISE;
+  int vbao_slices = 4;
+  int vbao_steps = 6;
+  int vbao_resolution_scale = 2;
+  float vbao_intensity = 1.0f;
+  float vbao_radius = 0.5f;
+  float vbao_thickness = 0.25f;
+  float vbao_ddgi_weight = 0.65f;
+
+  /** Hardware Ray-Traced Subsurface Thickness Estimation settings (Vulkan). */
+  eSceneEEVEE_RTThicknessFlag rt_thickness_flags = SCE_EEVEE_RT_THICKNESS_DENOISE;
+  int rt_thickness_samples = 1;
+  int rt_thickness_resolution = SCE_EEVEE_RT_THICKNESS_RES_HALF;
+  int rt_thickness_override_mode = SCE_EEVEE_RT_THICKNESS_OVERRIDE_AUTO;
+  float rt_thickness_max_distance = 0.5f;
+  int _pad_rt_thickness = 0;
 };
 
 struct SceneGpencil {
@@ -2999,6 +3057,14 @@ struct Scene {
   struct SceneEEVEE eevee;
   struct SceneGpencil grease_pencil_settings;
   struct SceneHydra hydra;
+
+  /* Global top-level NPR Lit & Shadow parameters shared across GLSL_NPR nodes. */
+  int npr_global_use = 0;
+  float npr_global_shadow_strength = 0.72f;
+  float npr_global_shadow_threshold = 0.56f;
+  float npr_global_shadow_feather = 0.10f;
+  float npr_global_lit_tint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float npr_global_shadow_color[4] = {0.48f, 0.48f, 0.54f, 1.0f};
 
   bke::SceneRuntime *runtime = nullptr;
 #ifdef __cplusplus

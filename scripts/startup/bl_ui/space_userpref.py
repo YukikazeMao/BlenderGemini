@@ -918,6 +918,18 @@ class USERPREF_PT_system_video_sequencer(SystemPanel, CenterAlignMixIn, Panel):
             row.prop(system, "video_decoding_device")
 
 
+class USERPREF_PT_system_gemini_compat(SystemPanel, CenterAlignMixIn, Panel):
+    bl_label = "BlenderGemini5.3 兼容性"
+
+    def draw_centered(self, context, layout):
+        system = context.preferences.system
+        col = layout.column()
+        col.label(text="可单独禁用以下扩展功能以提升兼容性：")
+        col.prop(system, "use_gemini_probe_rt")
+        col.prop(system, "use_gemini_light_projection")
+        col.prop(system, "use_gemini_bokeh_fx")
+
+
 # -----------------------------------------------------------------------------
 # Viewport Panels
 
@@ -3155,6 +3167,7 @@ classes = (
     USERPREF_PT_system_network,
     USERPREF_PT_system_memory,
     USERPREF_PT_system_video_sequencer,
+    USERPREF_PT_system_gemini_compat,
     USERPREF_PT_system_sound,
 
     USERPREF_MT_interface_theme_presets,

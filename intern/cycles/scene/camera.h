@@ -77,6 +77,9 @@ class Camera : public Node {
   NODE_SOCKET_API(uint, blades)
   NODE_SOCKET_API(float, bladesrotation)
 
+  /* Ignore Cycles native ray-traced DOF and hand off to EEVEE DepthOfField pipeline. */
+  NODE_SOCKET_API(bool, use_ignore_dof)
+
   /* type */
   NODE_SOCKET_API(CameraType, camera_type)
   NODE_SOCKET_API(float, fov)
