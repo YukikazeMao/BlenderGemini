@@ -1,6 +1,6 @@
 # BlenderGemini 5.3 定制版用户手册
 
-> **适用版本**：Blender 5.3.0（BlenderGemini 定制分支）  
+> **版本号**：`gemini-5.3.v0.14`（基于 Blender 5.3.0）  
 > **文档范围**：完整覆盖当前工作区所有已实装且生效的定制模块（合成器、EEVEE 着色器/NPR 实验性系统、景深/畸变/描边/传送门/灯光、Cycles DLSS 与探针烘焙、Custom LUT 色彩管理及工作流工具）
 
 ---

@@ -1,5 +1,6 @@
 # BlenderGemini 5.3 开发者技术文档
 
+> **版本号**：`gemini-5.3.v0.14`（基于 Blender 5.3.0 `02f0899d78e`）  
 > **代码库根目录**：`D:\Blender_EEVEE_OIDN\blender`  
 > **Release 构建与安装目录**：`D:\Blender_EEVEE_OIDN\build_windows_x64_vc17_Release`（可执行文件位于 `bin\Release\blender.exe`）  
 > **基准提交**：基于 Blender 5.3.0 (`02f0899d78e` `Release: Bump to 5.3 release`)  
