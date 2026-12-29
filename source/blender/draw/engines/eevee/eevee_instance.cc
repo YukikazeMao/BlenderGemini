@@ -724,9 +724,18 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 
   DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_frame");
 
-  /* TODO: Break on RE_engine_test_break(engine) */
   double start_time = BLI_time_now_seconds();
   while (!sampling.finished()) {
+    /* The stop button sets the job-local flag. Esc also sets the global flag.
+     * The still-render pipeline uses the latter for its cancel callback. Never
+     * signal a global cancellation from a material preview. Finish all submitted
+     * GPU work normally, but do not transfer a partial image to the result. */
+    if (RE_engine_test_break(engine)) {
+      if ((engine->flag & RE_ENGINE_PREVIEW) == 0) {
+        G.is_break = true;
+      }
+      return;
+    }
     samples_in_flight->begin_work();
     this->render_sample();
 
@@ -737,6 +746,9 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       std::string re_info = "Rendering " + std::to_string(sampling.sample_index()) + " / " +
                             std::to_string(sampling.sample_count()) + " samples";
       RE_engine_update_stats(engine, nullptr, re_info.c_str());
+      RE_engine_update_progress(engine,
+                                float(sampling.sample_index()) /
+                                    float(sampling.sample_count()));
     }
 
     samples_in_flight->end_work();
@@ -744,8 +756,6 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
     sampling.update_time();
 
 #if 0
-    /* TODO(fclem) print progression. */
-    RE_engine_update_progress(engine, float(sampling.sample_index()) / float(sampling.sample_count()));
     /* TODO(fclem): Does not currently work. But would be better to just display to 2D view like
      * cycles does. */
     if (G.background == false && first_read) {
