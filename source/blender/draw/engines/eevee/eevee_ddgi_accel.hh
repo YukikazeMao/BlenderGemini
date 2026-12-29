@@ -67,7 +67,8 @@ class RTSceneModule {
  private:
   struct TextureCache;
   std::unique_ptr<TextureCache> textures_;
-  void sync_textures(bool mesh_dirty);
+  void sync_textures(bool mesh_dirty, bool incremental, Span<int2> ranges);
+  bool plan_payload_update(Vector<int2> &ranges);
   void prepare_textures();
   Instance &inst_;
   Consumers consumers_{};
@@ -104,6 +105,7 @@ class RTSceneModule {
     uint64_t pos_hash = 0;
     uint64_t version = 0;
     int tri_offset = -1;
+    bool payload_dirty = false;
   };
 
   struct PendingMeshInfo {

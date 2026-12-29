@@ -802,6 +802,116 @@ void RTSceneModule::sync_light_object(const Object *ob,
   pending_lights_.append({ob, key, object_to_world});
 }
 
+/** Reuse addresses for all surviving meshes. Only new/replaced BLAS entries
+ * need ranges. Empty holes become available on the next sync. Compact if the
+ * payload would be too sparse, would grow its storage, or has many new pieces. */
+bool RTSceneModule::plan_payload_update(Vector<int2> &ranges)
+{
+  const int64_t previous_size = tri_normal_buf_.size();
+  if (!inst_.is_hwrt_engine || previous_size <= 1 ||
+      tri_normal_buf_.as_span().size() > int64_t(UINT32_MAX) / int64_t(sizeof(uint4)))
+  {
+    return false;
+  }
+  Vector<int2> occupied;
+  int64_t dirty = 0;
+  int64_t active = 0;
+  int parts = 0;
+  for (const auto &ptr : blas_cache_.values()) {
+    if (!ptr) {
+      continue;
+    }
+    MeshBLASCache &cache = *ptr;
+    cache.payload_dirty = cache.tri_offset < 0;
+    active += cache.tri_count;
+    if (cache.payload_dirty) {
+      dirty += cache.tri_count;
+      parts++;
+    }
+    else {
+      occupied.append(int2(cache.tri_offset, cache.tri_count));
+    }
+  }
+  if (occupied.is_empty() || dirty * 2 > active || parts > 128 ||
+      active > tri_normal_buf_.as_span().size() || previous_size > active + active / 3 + 4096)
+  {
+    return false;
+  }
+  std::sort(occupied.begin(), occupied.end(), [](int2 a, int2 b) { return a.x < b.x; });
+  Vector<int2> gaps;
+  int end = 0;
+  for (const int2 block : occupied) {
+    if (block.x < end || block.x + block.y > previous_size) {
+      return false;
+    }
+    if (block.x > end) {
+      gaps.append(int2(end, block.x - end));
+    }
+    end = block.x + block.y;
+  }
+  gaps.append(int2(end, int(tri_normal_buf_.as_span().size()) - end));
+  for (const auto &ptr : blas_cache_.values()) {
+    if (!ptr || !ptr->payload_dirty) {
+      continue;
+    }
+    int2 *best = nullptr;
+    for (int2 &gap : gaps) {
+      if (gap.y >= ptr->tri_count && (!best || gap.y < best->y)) {
+        best = &gap;
+      }
+    }
+    if (!best) {
+      return false;
+    }
+    ptr->tri_offset = best->x;
+    ranges.append(int2(best->x, ptr->tri_count));
+    best->x += ptr->tri_count;
+    best->y -= ptr->tri_count;
+    end = std::max(end, best->x);
+  }
+  if (end > active + active / 3 + 4096) {
+    return false;
+  }
+  while (tri_normal_buf_.size() < end) {
+    tri_normal_buf_.append(uint4(0u));
+  }
+  return true;
+}
+
+/** Stage one compact upload. Copy into the live SSBO through the public GPU API.
+ * The Vulkan graph tracks the copy and subsequent shader reads of the same resource. */
+static int64_t patch_triangle_table(gpu::StorageBuf *dst,
+                                    Span<uint4> table,
+                                    Span<int2> ranges)
+{
+  int count = 0;
+  for (const int2 range : ranges) {
+    count += range.y;
+  }
+  if (count == 0) {
+    return 0;
+  }
+  static const GPUVertFormat format = GPU_vertformat_from_attribute(
+      "payload", gpu::VertAttrType::UINT_32_32_32_32);
+  gpu::VertBufPtr staging(GPU_vertbuf_create_with_format(format));
+  GPU_vertbuf_data_alloc(*staging, count);
+  MutableSpan<uint4> payload = staging->data<uint4>();
+  int src = 0;
+  for (const int2 range : ranges) {
+    payload.slice(src, range.y).copy_from(table.slice(range.x, range.y));
+    src += range.y;
+  }
+  GPU_vertbuf_use(staging.get());
+  uint start = 0;
+  for (const int2 range : ranges) {
+    const uint bytes = uint(range.y) * uint(sizeof(uint4));
+    GPU_storagebuf_copy_sub_from_vertbuf(
+        dst, staging.get(), uint(range.x) * uint(sizeof(uint4)), start, bytes);
+    start += bytes;
+  }
+  return start;
+}
+
 RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
 {
   if (!enabled_) {
@@ -1053,22 +1163,27 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
   }
 
   /* Instance transforms and ordering only affect TLAS and the instance table. */
+  Vector<int2> dirty_ranges;
+  const bool incremental = mesh_data_dirty && plan_payload_update(dirty_ranges);
+  int64_t normal_bytes = 0;
   if (mesh_data_dirty) {
-    tri_normal_buf_.clear();
-    /* Reserve once before packing. Incremental growth copies the entire buffer and
-     * recreates a GPU storage buffer for each power of two. */
-    int64_t triangle_count = 0;
-    for (const auto &entry : blas_cache_.values()) {
-      if (entry) {
-        triangle_count += entry->tri_count;
+    if (!incremental) {
+      tri_normal_buf_.clear();
+      /* Reserve once before packing. Incremental growth copies the entire buffer and
+       * recreates a GPU storage buffer for each power of two. */
+      int64_t triangle_count = 0;
+      for (const auto &entry : blas_cache_.values()) {
+        if (entry) {
+          triangle_count += entry->tri_count;
+        }
       }
-    }
-    if (triangle_count > 0) {
-      tri_normal_buf_.get_or_resize(triangle_count - 1);
-    }
-    for (auto item : blas_cache_.items()) {
-      if (item.value) {
-        item.value->tri_offset = -1;
+      if (triangle_count > 0) {
+        tri_normal_buf_.get_or_resize(triangle_count - 1);
+      }
+      for (auto item : blas_cache_.items()) {
+        if (item.value) {
+          item.value->tri_offset = -1;
+        }
       }
     }
     for (const MeshKey &key : pending_meshes_.keys()) {
@@ -1078,10 +1193,17 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
         continue;
       }
       MeshBLASCache &cache = *(*cache_ptr);
-      if (cache.tri_offset >= 0) {
-        continue;
+      if (incremental) {
+        if (!cache.payload_dirty) {
+          continue;
+        }
       }
-      cache.tri_offset = int(tri_normal_buf_.size());
+      else {
+        if (cache.tri_offset >= 0) {
+          continue;
+        }
+        cache.tri_offset = int(tri_normal_buf_.size());
+      }
       const Span<int> tri_faces = mesh->corner_tri_faces();
       const VArray<int> material_indices = *mesh->attributes().lookup_or_default<int>(
           "material_index", bke::AttrDomain::Face, 0);
@@ -1122,17 +1244,30 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
                                 corner_verts[normal_indices.z]);
         }
         const uint material = uint(std::clamp(material_indices[face], 0, MAXMAT));
-        tri_normal_buf_.append(uint4(packed_normals[normal_indices.x],
-                                     packed_normals[normal_indices.y],
-                                     packed_normals[normal_indices.z],
-                                     (cache.geometric_normals[i] << 16u) | material));
+        const uint4 packed(packed_normals[normal_indices.x],
+                           packed_normals[normal_indices.y],
+                           packed_normals[normal_indices.z],
+                           (cache.geometric_normals[i] << 16u) | material);
+        if (incremental) {
+          tri_normal_buf_[cache.tri_offset + i] = packed;
+        }
+        else {
+          tri_normal_buf_.append(packed);
+        }
       }
     }
 
     if (tri_normal_buf_.is_empty()) {
       tri_normal_buf_.append(uint4(0u));
     }
-    tri_normal_buf_.push_update();
+    if (incremental) {
+      normal_bytes = patch_triangle_table(
+          tri_normal_buf_, tri_normal_buf_.as_span(), dirty_ranges);
+    }
+    else {
+      tri_normal_buf_.push_update();
+      normal_bytes = int64_t(sizeof(uint4)) * tri_normal_buf_.as_span().size();
+    }
   }
 
   if (tlas_dirty) {
@@ -1162,6 +1297,12 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
 
   static const bool trace_sync = BLI_getenv("BLENDER_EEVEE_RT_STATS") != nullptr;
   if (trace_sync) {
+    int64_t active_triangles = 0;
+    for (const auto &ptr : blas_cache_.values()) {
+      if (ptr) {
+        active_triangles += ptr->tri_count;
+      }
+    }
     std::fprintf(
         stderr,
         "RTScene instances=%d variants=%lld rebuilt=%llu tlas=%d triangles=%lld "
@@ -1170,11 +1311,19 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
         static_cast<long long>(blas_cache_.size()),
         static_cast<unsigned long long>(next_blas_version_ - first_new_version),
         int(tlas_dirty && tlas_valid_),
-        static_cast<long long>(tri_normal_buf_.size()),
-        static_cast<long long>(mesh_data_dirty ? tri_normal_buf_.size() * sizeof(uint4) : 0),
+        static_cast<long long>(active_triangles),
+        static_cast<long long>(normal_bytes),
         light_count_,
         proc_gobo_count_,
         int(is_valid()));
+  }
+
+  if (trace_sync && inst_.is_hwrt_engine) {
+    std::fprintf(stderr,
+                 "HWRTRanges incremental=%d patches=%lld length=%lld\n",
+                 int(incremental),
+                 static_cast<long long>(incremental ? dirty_ranges.size() : 0),
+                 static_cast<long long>(tri_normal_buf_.size()));
   }
 
   instance_buf_.clear();
@@ -1238,7 +1387,7 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
   const bool reuse = inst_.is_hwrt_engine;
   const int64_t instance_bytes = upload_table(instance_buf_, last_instance_data_, reuse);
   const int64_t override_bytes = upload_table(inst_override_mask_buf_, last_override_data_, reuse);
-  sync_textures(mesh_data_dirty);
+  sync_textures(mesh_data_dirty, incremental, dirty_ranges);
   const int64_t material_bytes = upload_table(material_buf_, last_material_data_, reuse);
   if (trace_sync && reuse) {
     std::fprintf(stderr,
@@ -1293,7 +1442,9 @@ static uint4 pack_hit_uv(float2 a, float2 b, float2 c, float3 p, float3 q, float
   return packed;
 }
 
-void RTSceneModule::sync_textures(bool mesh_dirty)
+void RTSceneModule::sync_textures(bool mesh_dirty,
+                                  bool incremental,
+                                  Span<int2> ranges)
 {
   if (!textures_ || !textures_->enabled) {
     return;
@@ -1362,7 +1513,7 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
     if (inst_.is_hwrt_engine) {
       std::fprintf(stderr,
                    "HWRTFallback no_uv_slots=%d surface=%d channel=%d overflow=%d unavailable=%d "
-                   "uv_bytes=%lld material_payload=%lld\n",
+                   "uv_payload=%lld material_payload=%lld\n",
                    no_uv, unsupported_surface, t.rejected - t.overflow - t.unavailable,
                    t.overflow, t.unavailable,
                    static_cast<long long>((mesh_dirty || !t.has_uv) && !t.layers.is_empty() ?
@@ -1382,7 +1533,14 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
     std::fprintf(stderr, "HWRTParams bytes=%lld\n", static_cast<long long>(bytes));
   }
   if (mesh_dirty || !t.has_uv) {
-    t.uv_buf.resize(count);
+    const bool patch = incremental && t.has_uv && t.uv_buf.size() >= count;
+    if (!patch) {
+      const int64_t allocation = inst_.is_hwrt_engine ?
+                                     std::min(limit, ((count + 16383) / 16384) * 16384) :
+                                     count;
+      t.uv_buf.resize(allocation);
+      t.uv_buf.as_span().fill(uint4(0u));
+    }
     for (const MeshKey &key : pending_meshes_.keys()) {
       const auto *entry = blas_cache_.lookup_ptr(key);
       if (!entry || !*entry || (*entry)->tri_offset < 0) {
@@ -1390,6 +1548,9 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
       }
       const MeshBLASCache &cache = **entry;
       const Mesh &mesh = *key.mesh;
+      if (patch && !cache.payload_dirty) {
+        continue;
+      }
       const char *name = mesh.default_uv_map_name().c_str();
       const Span<int3> tris = mesh.corner_tris();
       const Span<int> verts = mesh.corner_verts();
@@ -1406,7 +1567,20 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
         }
       });
     }
-    t.uv_buf.push_update();
+    int64_t uv_bytes = 0;
+    if (patch) {
+      uv_bytes = patch_triangle_table(t.uv_buf, t.uv_buf.as_span(), ranges);
+    }
+    else {
+      t.uv_buf.push_update();
+      uv_bytes = t.uv_buf.size() * int64_t(sizeof(uint4));
+    }
+    if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+      std::fprintf(stderr,
+                   "HWRTUV patch=%d bytes=%lld\n",
+                   int(patch),
+                   static_cast<long long>(uv_bytes));
+    }
     t.has_uv = true;
   }
   const int size = TextureCache::resolution;
