@@ -688,6 +688,7 @@ void ShadowModule::begin_sync()
   jittered_transparent_casters_.clear();
   has_box_requests_ = false;
   update_casters_ = true;
+  hwrt_caster_view_ = nullptr;
 
   if (box_batch_ == nullptr) {
     box_batch_ = GPU_batch_unit_cube();
@@ -1348,6 +1349,7 @@ void ShadowModule::ShadowView::compute_visibility(ObjectBoundsBuf &bounds,
 void ShadowModule::set_view(View &view, int2 extent)
 {
   data_.film_pixel_radius = view.screen_pixel_radius(extent);
+  hwrt_caster_view_ = nullptr;
 }
 
 void ShadowModule::render(View &view,
@@ -1360,11 +1362,26 @@ void ShadowModule::render(View &view,
     return;
   }
 
+  /* Shadow transparent alpha depends on the EEVEE sample (and the light),
+   * not on the lighting layer receiving it. Mark all potentially affected
+   * pages once per view sample. Keep the per-layer receiver pass because
+   * newly visible transmission and forward receivers can need more pages. */
+  const bool tracked = inst_.wants_hwrt_shadows() && (receiver_header || skip_hwrt_opaque) &&
+                       !BLI_getenv("BLENDER_HWRT_REPEAT_CASTERS");
+  const uint64_t sample = inst_.sampling.sample_index();
+  const bool reuse_casters = tracked && !update_casters_ && hwrt_caster_view_ == &view &&
+                             hwrt_caster_sample_ == sample;
+  hwrt_caster_view_ = tracked ? &view : nullptr;
+  hwrt_caster_sample_ = sample;
   input_depth_extent_ = extent;
   /* The unsigned atlas is a valid dummy. Only modes 2 and 3 read a header. */
   receiver_header_tx_ = receiver_header ? receiver_header : atlas_tx_.gpu_texture();
   skip_hwrt_opaque_ = receiver_header ? (skip_hwrt_opaque ? 2 : 3) : int(skip_hwrt_opaque);
   if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr,
+                 "HWRTPages reuse=%d sample=%llu jitter=%d layers=%d\n",
+                 int(reuse_casters), (unsigned long long)sample,
+                 int(jittered_transparent_casters_.size()), int(tilemap_pool.tilemaps_data.size()));
     std::fprintf(stderr,
                  "HWRTMaps skip_opaque=%d boxes=%d volume=%d traced=%d\n",
                  skip_hwrt_opaque_, int(has_box_requests_),
@@ -1411,8 +1428,10 @@ void ShadowModule::render(View &view,
            * test casters only against the static tile-maps instead of all of them. */
           inst_.manager->submit(caster_update_ps_, view);
         }
-        inst_.manager->submit(jittered_transparent_caster_update_ps_, view);
-        inst_.manager->submit(update_propagate_ps_, view);
+        if (!reuse_casters) {
+          inst_.manager->submit(jittered_transparent_caster_update_ps_, view);
+          inst_.manager->submit(update_propagate_ps_, view);
+        }
         inst_.manager->submit(tilemap_usage_ps_, view);
       }
       inst_.manager->submit(tilemap_update_ps_, view);
