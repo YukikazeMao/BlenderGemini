@@ -510,6 +510,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_hwrt_trace";
     case HWRT_REFLECTION:
       return "eevee_hwrt_reflection";
+    case HWRT_OBSERVE:
+      return "eevee_hwrt_observe";
     case RAY_TRACE_SCREEN:
       return "eevee_ray_trace_screen";
     case RAY_TILE_CLASSIFY:

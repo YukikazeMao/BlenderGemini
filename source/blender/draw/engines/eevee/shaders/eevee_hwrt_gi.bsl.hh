@@ -92,6 +92,7 @@ void gi_trace([[resource_table]] DiffuseTrace &srt,
     footprint *= z;
   }
   float4 light = float4(0.0f);
+  uint ignored = 0u;
   int count = clamp(srt.gi_count, 1, 64);
   for (int i = 0; i < count; i++) {
     uint seq = uint(srt.gi_sequence);
@@ -99,7 +100,7 @@ void gi_trace([[resource_table]] DiffuseTrace &srt,
     float3 L = cosine_direction(N, u);
     uint3 seed = uint3(uint2(cell), seq * 65537u + uint(i) * 19u);
     light += gather_diffuse(scene, srt.maps, spheres, srt.gi_lights, srt.gi_textured, P, N,
-                            L, srt.gi_distance, srt.gi_clamp, footprint, seed);
+                            L, srt.gi_distance, srt.gi_clamp, footprint, seed, ignored);
   }
   light /= float(count);
   light.a /= max(srt.gi_distance, 0.01f);

@@ -131,8 +131,12 @@ float4 gather_diffuse(const ddgi::RayTrace &scene,
                       float max_distance,
                       float max_value,
                       float footprint,
-                      uint3 seed)
+                      uint3 seed,
+                      uint &events)
 {
+  /* The diagnostic specialization reads 8 bits each for paths, opaque hits and
+   * direct evaluations. At most 64 samples. Other specializations discard it. */
+  events += 1u;
   float bias = max(0.00012f, reduce_max(abs(point)) * 1.5e-6f);
   float3 origin = point + normal * bias + direction * (bias * 0.25f);
   rayQuery q;
@@ -143,6 +147,7 @@ float4 gather_diffuse(const ddgi::RayTrace &scene,
   float distance = max_distance;
   float3 result;
   if (rayQueryGetIntersectionType(q, true) != gpu_RayQueryCommittedIntersectionNone) {
+    events += 256u;
     distance = rayQueryGetIntersectionT(q, true);
     uint inst_id = rayQueryGetIntersectionInstanceId(q, true);
     uint prim_id = rayQueryGetIntersectionPrimitiveIndex(q, true);
@@ -178,6 +183,7 @@ float4 gather_diffuse(const ddgi::RayTrace &scene,
     if (any(greaterThan(diff, float3(1e-6f)))) {
       /* Evaluate every light on this reference path. Shared cookies, blocker and
        * override data are already synchronized by RTScene. */
+      events += 65536u;
       result += ddgi::eval_direct_lights_impl(scene, light_count, inst_id, P, N, Ng, V, diff,
                                                float4(0.0f), mat.diffuse_and_roughness.w,
                                                seed, 0, true);

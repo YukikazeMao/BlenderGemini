@@ -73,8 +73,41 @@ struct Trace {
   [[image(2, read_write, RAYTRACE_RADIANCE_FORMAT)]] image2D ray_radiance_img;
 };
 
-template<typename VolumeT>
+/* Only a diagnostic pipeline writes these. Exactly one invocation for each
+ * active pixel per dispatch, independent buffers per closure and bounce. */
+struct ObservePaths {
+  [[storage(6, write)]] uint4 (&path_observations)[];
+
+  void state(uint pixel, uint status)
+  {
+    path_observations[pixel * 4u] = uint4(status, 0u, 0u, 0u);
+  }
+
+  void diffuse_path(uint pixel, uint3 surface, float3 P, float distance,
+                    float3 N, float3 Ng, float roughness, float cone,
+                    float3 value, uint events)
+  {
+    uint base = pixel * 4u;
+    path_observations[base] = uint4(3u, surface);
+    path_observations[base + 1u] = uint4(floatBitsToUint(P), floatBitsToUint(distance));
+    path_observations[base + 2u] = uint4(packSnorm2x16(ddgi::oct_encode(N)),
+                                         packSnorm2x16(ddgi::oct_encode(Ng)),
+                                         floatBitsToUint(roughness), floatBitsToUint(cone));
+    path_observations[base + 3u] = uint4(floatBitsToUint(value), events);
+  }
+};
+
+struct NoObservation {
+  bool unused;
+  void state(uint pixel, uint status) {}
+  void diffuse_path(uint pixel, uint3 surface, float3 P, float distance,
+                    float3 N, float3 Ng, float roughness, float cone,
+                    float3 value, uint events) {}
+};
+
+template<typename VolumeT, typename ObserverT>
 void trace_impl(Trace &srt,
+           ObserverT &observer,
            const ddgi::RayTrace &scene,
            const VolumeT &gi,
            const LightprobeRenderData &probes,
@@ -136,6 +169,7 @@ void trace_impl(Trace &srt,
     origin += cl.N * bias;
   }
 
+  uint path_pixel = uint(px.y * size.x + px.x);
   rayQuery q;
   rayQueryInitialize(q, scene.scene_as, gpu_RayFlagsOpaque, 0xFFu, origin, 0.0005f,
                      direction, rt.hwrt_max_distance);
@@ -145,6 +179,7 @@ void trace_impl(Trace &srt,
   float distance_out = 10000.0f;
   float3 radiance = float3(0.0f);
   if (!hit) {
+    observer.state(path_pixel, 1u);
     LightProbeSample sky = probes.load(float2(px), origin, direction, -direction);
     radiance = probes.eval_direction(sky, origin, direction, roughness);
   }
@@ -204,6 +239,7 @@ void trace_impl(Trace &srt,
         /* A reflected point may be off camera. Do not reuse a primary screen-space
          * value or the radiance of a baked irradiance volume for this intersection. */
         indirect = float3(0.0f);
+        uint events = 0u;
         int count = clamp(rt.hwrt_diffuse_samples, 1, 64);
         uint2 pixel = uint2(px) + uint2(1013u, 991u);
         for (int j = 0; j < count; j++) {
@@ -214,16 +250,21 @@ void trace_impl(Trace &srt,
             indirect += gather_diffuse(scene, srt.maps, probes.spheres, rt.hwrt_lights,
                                         (rt.hwrt_options & 128) != 0, P, Ng, L,
                                         rt.hwrt_diffuse_distance, rt.hwrt_diffuse_clamp,
-                                        max(cone, 0.001f), bounce_seed).rgb;
+                                        max(cone, 0.001f), bounce_seed, events).rgb;
           }
         }
         indirect /= float(count);
+        observer.diffuse_path(path_pixel, uint3(inst_id, prim_id, tri.w & 65535u), P,
+                              distance_out, N, Ng, roughness, cone, indirect, events);
       }
       else if (gi.is_enabled()) {
         indirect += gi.sample_radiance(P, N, V, N, true, false).diffuse *
                     gi.intensity();
       }
       radiance += diff * indirect;
+    }
+    else {
+      observer.state(path_pixel, 2u);
     }
     float3 R = bxdf_ggx_dominant_direction_reflection(N, V, r);
     bool queued = false;
@@ -267,8 +308,9 @@ void trace_impl(Trace &srt,
   imageStoreFast(srt.ray_radiance_img, px, float4(radiance, 0.0f));
 }
 
-template void trace_impl<eevee::ddgi::DDGIResources>(
+template void trace_impl<eevee::ddgi::DDGIResources, NoObservation>(
     Trace &,
+    NoObservation &,
     const ddgi::RayTrace &,
     const eevee::ddgi::DDGIResources &,
     const LightprobeRenderData &,
@@ -277,8 +319,21 @@ template void trace_impl<eevee::ddgi::DDGIResources>(
     const gbuffer::Reader &,
     const uint3,
     const uint);
-template void trace_impl<eevee::ddgi::NoVolume>(
+template void trace_impl<eevee::ddgi::NoVolume, NoObservation>(
     Trace &,
+    NoObservation &,
+    const ddgi::RayTrace &,
+    const eevee::ddgi::NoVolume &,
+    const LightprobeRenderData &,
+    const Uniform &,
+    const draw::View &,
+    const gbuffer::Reader &,
+    const uint3,
+    const uint);
+
+template void trace_impl<eevee::ddgi::NoVolume, ObservePaths>(
+    Trace &,
+    ObservePaths &,
     const ddgi::RayTrace &,
     const eevee::ddgi::NoVolume &,
     const LightprobeRenderData &,
@@ -299,7 +354,8 @@ void trace([[resource_table]] Trace &srt,
            [[work_group_id]] const uint3 group_id,
            [[local_invocation_index]] const uint lane)
 {
-  trace_impl(srt, scene, gi, probes, uni, views, reader, group_id, lane);
+  NoObservation empty = {false};
+  trace_impl(srt, empty, scene, gi, probes, uni, views, reader, group_id, lane);
 }
 
 [[compute, local_size(64, 1, 1)]]
@@ -313,7 +369,23 @@ void trace_surface([[resource_table]] Trace &srt,
            [[local_invocation_index]] const uint lane)
 {
   const eevee::ddgi::NoVolume gi = {false};
-  trace_impl(srt, scene, gi, probes, uni, views, reader, group_id, lane);
+  NoObservation empty = {false};
+  trace_impl(srt, empty, scene, gi, probes, uni, views, reader, group_id, lane);
+}
+
+[[compute, local_size(64, 1, 1)]]
+void trace_observe([[resource_table]] Trace &srt,
+           [[resource_table]] ObservePaths &paths,
+           [[resource_table]] const ddgi::RayTrace &scene,
+           [[resource_table]] const LightprobeRenderData &probes,
+           [[resource_table]] const Uniform &uni,
+           [[resource_table]] const draw::View &views,
+           [[resource_table]] const gbuffer::Reader &reader,
+           [[work_group_id]] const uint3 group_id,
+           [[local_invocation_index]] const uint lane)
+{
+  const eevee::ddgi::NoVolume gi = {false};
+  trace_impl(srt, paths, scene, gi, probes, uni, views, reader, group_id, lane);
 }
 
 }  // namespace eevee::hwrt
@@ -322,3 +394,4 @@ PipelineCompute eevee_hwrt_compact(eevee::hwrt::compact);
 PipelineCompute eevee_hwrt_trace(eevee::hwrt::trace);
 
 PipelineCompute eevee_hwrt_reflection(eevee::hwrt::trace_surface);
+PipelineCompute eevee_hwrt_observe(eevee::hwrt::trace_observe);
