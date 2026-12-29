@@ -8547,6 +8547,27 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
   RNA_def_property_flag(prop, PROP_NEVER_NULL);
   RNA_def_property_ui_text(prop, "Raster", "Independent EEVEE settings for HWRT");
 
+  static const EnumPropertyItem hwrt_shadow_modes[] = {
+      {0, "OFF", 0, "Shadow Maps", "Use the raster shadow path for all lights"},
+      {1,
+       "SUN",
+       0,
+       "Primary Sun",
+       "Use a hardware visibility ray for one eligible sun, with the preferred sun first"},
+      {2, "ALL", 0, "All Eligible", "Trace eligible lights. Other lights keep their shadow maps"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "shadow_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, hwrt_shadow_modes);
+  RNA_def_property_ui_text(prop, "Direct Shadows", "Visibility for the opaque deferred surface");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "shadow_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 64);
+  RNA_def_property_ui_range(prop, 1, 8, 1, 0);
+  RNA_def_property_ui_text(prop, "Shadow Samples", "Visibility samples per soft emitter");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "sun_origin", PROP_FLOAT, PROP_TRANSLATION);
   RNA_def_property_ui_text(prop, "Sun Projection Origin", "World-space center for sun cookies");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);

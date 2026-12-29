@@ -150,6 +150,7 @@ class LightModule {
 
   /** Map of light objects data. Converted to flat array each frame. */
   Map<ObjectKey, Light> light_map_;
+  int hwrt_shadow_count_ = 0;
   /**
    * In order to treat the world sun lights the same way as regular lights,
    * an #ObjectKey needs to be associated to each of them.
@@ -274,6 +275,11 @@ class LightModule {
 
   /** Zero-radius emitters cast hard shadows. Preserve their exact edge when
    * there is no soft source to denoise in the combined diffuse lighting. */
+  int hwrt_shadow_count() const
+  {
+    return hwrt_shadow_count_;
+  }
+
   bool has_soft_shadows() const
   {
     for (const Light &light : light_map_.values()) {

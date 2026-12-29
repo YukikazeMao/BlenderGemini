@@ -979,9 +979,12 @@ void DeferredLayer::end_sync(bool is_first_pass,
         /* Submit the more costly ones first to avoid long tail in occupancy.
          * See page 78 of "SIGGRAPH 2023: Unreal Engine Substrate" by Hillaire & de Rousiers. */
 
+        const bool trace_shadows = is_first_pass && inst_.wants_hwrt_shadows() &&
+                                   inst_.lights.hwrt_shadow_count() > 0 &&
+                                   inst_.rt_scene.is_valid();
+        const eShaderType light_type = trace_shadows ? HWRT_LIGHT_SINGLE : DEFERRED_LIGHT_SINGLE;
         for (int i = min_ii(3, closure_count_) - 1; i >= 0; i--) {
-          gpu::Shader *sh = inst_.shaders.static_shader_get(
-              eShaderType(DEFERRED_LIGHT_SINGLE + i));
+          gpu::Shader *sh = inst_.shaders.static_shader_get(eShaderType(light_type + i));
           set_specialization_constants(sub, sh, false);
           sub.shader_set(sh);
           sub.bind_image("direct_radiance_imgs", &direct_radiance_txs_);
@@ -996,6 +999,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
           sub.bind_resources(inst_.hiz_buffer.front);
           sub.bind_resources(inst_.sphere_probes);
           sub.bind_resources(inst_.volume_probes);
+          if (trace_shadows) {
+            sub.bind_tlas(0, inst_.rt_scene.tlas());
+          }
           uint8_t compare_mask = uint8_t(StencilBits::CLOSURE_COUNT_0) |
                                  uint8_t(StencilBits::CLOSURE_COUNT_1) |
                                  uint8_t(StencilBits::TRANSMISSION);

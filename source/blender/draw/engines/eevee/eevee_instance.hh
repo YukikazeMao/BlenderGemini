@@ -120,6 +120,7 @@ class Instance : public DrawEngine {
   /** Selected by the owning draw engine, never by an animated, evaluated Scene ID. */
   const bool is_hwrt_engine;
   const SceneEEVEE &settings() const;
+  bool wants_hwrt_shadows() const;
 
   ShaderModule &shaders;
   SyncModule sync;

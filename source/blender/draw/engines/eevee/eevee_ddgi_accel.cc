@@ -789,7 +789,11 @@ void RTSceneModule::sync_mesh_object(const Object *ob, const float4x4 &object_to
                              object_to_world,
                              material_offset,
                              uint32_t(material_count),
-                             neg_scale});
+                             neg_scale,
+                             uint8_t(inst_.is_hwrt_engine &&
+                                             (ob->visibility_flag & OB_HIDE_SHADOW) ?
+                                         0xfd :
+                                         0xff)});
 }
 
 void RTSceneModule::sync_light_object(const Object *ob,
@@ -1278,7 +1282,7 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
       tlas_.reset(GPU_ray_tracing_tlas_alloc("EEVEE_Scene_TLAS"));
       if (tlas_) {
         for (const InstanceRecord &rec : pending_instances_) {
-          if (tlas_->add_instance(*rec.blas_cache->blas, rec.transform, 0xFF).id < 0) {
+          if (tlas_->add_instance(*rec.blas_cache->blas, rec.transform, rec.ray_mask).id < 0) {
             tlas_.reset();
             break;
           }

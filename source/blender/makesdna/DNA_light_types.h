@@ -79,6 +79,10 @@ enum eLight_Mode : int {
   LA_USE_TEMPERATURE = 1 << 24,
   LA_UNNORMALIZED = 1 << 25,
   LA_USE_CUSTOM_FALLOFF = 1 << 26,
+  /** Opt out for this emitter in EEVEE HWRT. Does not alter EEVEE shadow projection. */
+  LA_HWRT_USE_SHADOW_MAP = 1 << 27,
+  /** Prefer this emitter when tracing a single directional source. */
+  LA_HWRT_PRIMARY_SUN = 1 << 28,
 };
 ENUM_OPERATORS(eLight_Mode)
 

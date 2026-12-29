@@ -10,6 +10,10 @@
 
 #include "draw_debug.hh"
 
+#include "BLI_path_utils.hh"
+#include <cstdio>
+#include <cstring>
+
 #include "eevee_instance.hh"
 
 #include "eevee_light.hh"
@@ -971,6 +975,38 @@ void LightModule::end_sync()
   Vector<const blender::Collection *> active_override_collections;
   uint64_t blocker_sig = 0x517cc1b727220a95ULL;
 
+  hwrt_shadow_count_ = 0;
+  /* Resolve a single sun by name, independent of culling order and world sun extraction.
+   * A blocker collection needs caster membership during the visibility query. Preserve
+   * its existing per-light VSM until the ray path can represent the entire policy. */
+  const Light *primary = nullptr;
+  bool preferred = false;
+  const bool trace = inst_.wants_hwrt_shadows();
+  const bool trace_stats = trace && BLI_getenv("BLENDER_EEVEE_RT_STATS");
+  if (trace) {
+    for (const Light &candidate : light_map_.values()) {
+      const Object *ob = candidate.emitter_object;
+      if (!candidate.used || !candidate.directional || ob == nullptr) {
+        continue;
+      }
+      const auto &lamp = DRW_object_get_data_for_drawing<const blender::Light>(*ob);
+      if (!(lamp.mode & LA_SHADOW) || (lamp.mode & LA_HWRT_USE_SHADOW_MAP) ||
+          (ob->light_linking && ob->light_linking->blocker_collection))
+      {
+        if (trace_stats) {
+          std::fprintf(stderr, "HWRTShadow name=%s route=vsm_or_disabled\n", ob->id.name + 2);
+        }
+        continue;
+      }
+      const bool prefer = (lamp.mode & LA_HWRT_PRIMARY_SUN) != 0;
+      if (primary == nullptr || (prefer && !preferred) ||
+          (prefer == preferred && std::strcmp(ob->id.name, primary->emitter_object->id.name) < 0))
+      {
+        primary = &candidate;
+        preferred = prefer;
+      }
+    }
+  }
   auto it_end = light_map_.items().end();
   for (auto it = light_map_.items().begin(); it != it_end; ++it) {
     Light &light = (*it).value;
@@ -1170,6 +1206,17 @@ void LightModule::end_sync()
     int dst_idx = is_sun_light(light.type) ? sun_lights_idx++ : local_lights_idx++;
     /* Put all light data into global data SSBO. */
     light_buf_[dst_idx] = light;
+    if (&light == primary) {
+      LightData &gpu_light = light_buf_[dst_idx];
+      gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SHADOW);
+      hwrt_shadow_count_++;
+      if (trace_stats) {
+        std::fprintf(stderr,
+                     "HWRTShadow name=%s slot=%d route=primary_sun vsm_other=1\n",
+                     light.emitter_object->id.name + 2,
+                     dst_idx);
+      }
+    }
     /* Volume state is final only now. Override the GPU copy so removing fog restores the
      * original light immediately, even when the light data itself has not been edited. */
     if (inst_.volume.enabled() && light.directional && light.emitter_object) {

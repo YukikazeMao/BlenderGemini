@@ -439,6 +439,20 @@ static void rna_def_light(BlenderRNA *brna)
       prop, "World Space", "Project pattern in world coordinates instead of light local coordinates");
   RNA_def_property_update(prop, 0, "rna_Light_draw_update");
 
+  prop = RNA_def_property(srna, "use_hwrt_shadow", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "mode", LA_HWRT_USE_SHADOW_MAP);
+  RNA_def_property_ui_text(prop,
+                           "Allow Ray-Traced Shadow",
+                           "Allow EEVEE HWRT to replace shadow map visibility on opaque surfaces");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+  prop = RNA_def_property(srna, "hwrt_primary_sun", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "mode", LA_HWRT_PRIMARY_SUN);
+  RNA_def_property_ui_text(prop,
+                           "Prefer This Sun",
+                           "Prefer this sun for single-sun tracing. Ties use object name order");
+  RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
   prop = RNA_def_property(srna, "use_shadow", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "mode", LA_SHADOW);
   RNA_def_property_update(prop, 0, "rna_Light_draw_update");

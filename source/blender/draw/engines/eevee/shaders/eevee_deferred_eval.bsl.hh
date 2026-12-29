@@ -111,19 +111,76 @@ struct LightEval {
 
 /* Deferred direct light evaluation function.
  * Load all BSDFs closures and evaluate LTC for each selected lights. */
-[[fragment, early_fragment_tests]]
-void light_eval_frag([[resource_table]] LightEval &srt,
-                     [[resource_table]] LightEvalIterator &lights,
-                     [[resource_table]] const draw::View &views,
-                     [[resource_table]] const draw::Infos &infos,
-                     [[resource_table]] const Uniform &uni,
-                     [[resource_table]] const LightprobeRenderData &lightprobes,
-                     [[resource_table]] const HiZ &hiz,
-                     [[resource_table]] const UtilityTexture &util_tx,
-                     [[resource_table]] const gbuffer::Reader &reader,
-                     [[resource_table]] RenderPassOutput &render_passes,
-                     [[frag_coord]] const float4 frag_co,
-                     [[in]] const VertOut v_out)
+/** Native closures, attenuation, linking, cookies and passes. A negative visibility
+ * asks the common evaluator to resolve the existing shadow maps. */
+struct RayLightIterator {
+  [[resource_table]] LightEvalData inner;
+  [[resource_table]] LightRenderData light_data;
+  [[acceleration_structure(0)]] const accelerationStructure shadow_as;
+
+  float hard_visibility(float3 P, float3 Ng, float3 L) const
+  {
+    const float bias = max(0.00012f, reduce_max(abs(P)) * 0.0000015f);
+    const float3 face = dot(Ng, L) >= 0.0f ? Ng : -Ng;
+    const float3 origin = P + face * bias + L * (bias * 0.25f);
+    rayQuery q;
+    rayQueryInitialize(q,
+                       shadow_as,
+                       gpu_RayFlagsTerminateOnFirstHit | gpu_RayFlagsOpaque,
+                       0x02u,
+                       origin,
+                       bias * 0.25f,
+                       L,
+                       1.0e16f);
+    while (rayQueryProceed(q)) {
+    }
+    return rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone ?
+               1.0f :
+               0.0f;
+  }
+
+  void eval_reflection(light::EvalCtx<false> &ctx, float vPz)
+  {
+    ctx.hard_sun_full = float3(0.0f);
+    ctx.hard_sun_lit = float3(0.0f);
+    if (inner.constants.light_closure_eval_count_reflect > 0) [[static_branch]] {
+      light::VisibleLightIterator it;
+      it.init(light_data, ctx.texel, vPz, uint(ctx.receiver_light_set));
+      while (it.next(light_data)) {
+        LightData emitter = light_data.light_buf[it.index_get()];
+        const bool sun = it.is_directional();
+        float visibility = -1.0f;
+        if (sun && (emitter.flags & LIGHT_HWRT_SHADOW) != 0 &&
+            light::light_linking_affects_receiver(emitter.light_set_membership, ctx.receiver_light_set))
+        {
+          visibility = hard_visibility(ctx.P, ctx.Ng, emitter.sun.direction);
+        }
+        ctx.light_eval_single(inner, emitter, sun, visibility);
+      }
+    }
+  }
+
+  void eval_transmission(light::EvalCtx<true> &ctx, float vPz)
+  {
+    if (inner.constants.light_closure_eval_count_transmit > 0) [[static_branch]] {
+      light::foreach_visible(light_data, ctx.texel, vPz, ctx, inner);
+    }
+  }
+};
+
+template<typename IteratorT>
+void light_eval_impl(LightEval &srt,
+                     IteratorT &lights,
+                     const draw::View &views,
+                     const draw::Infos &infos,
+                     const Uniform &uni,
+                     const LightprobeRenderData &lightprobes,
+                     const HiZ &hiz,
+                     const UtilityTexture &util_tx,
+                     const gbuffer::Reader &reader,
+                     RenderPassOutput &render_passes,
+                     const float4 frag_co,
+                     const VertOut v_out)
 {
   [[resource_table]] LightEvalData &lrt = lights.inner;
 
@@ -282,6 +339,69 @@ void light_eval_frag([[resource_table]] LightEval &srt,
       }
     }
   }
+}
+
+template void light_eval_impl<LightEvalIterator>(
+    LightEval &,
+    LightEvalIterator &,
+    const draw::View &,
+    const draw::Infos &,
+    const Uniform &,
+    const LightprobeRenderData &,
+    const HiZ &,
+    const UtilityTexture &,
+    const gbuffer::Reader &,
+    RenderPassOutput &,
+    const float4,
+    const VertOut);
+template void light_eval_impl<RayLightIterator>(
+    LightEval &,
+    RayLightIterator &,
+    const draw::View &,
+    const draw::Infos &,
+    const Uniform &,
+    const LightprobeRenderData &,
+    const HiZ &,
+    const UtilityTexture &,
+    const gbuffer::Reader &,
+    RenderPassOutput &,
+    const float4,
+    const VertOut);
+
+[[fragment, early_fragment_tests]]
+void light_eval_frag([[resource_table]] LightEval &srt,
+                     [[resource_table]] LightEvalIterator &lights,
+                     [[resource_table]] const draw::View &views,
+                     [[resource_table]] const draw::Infos &infos,
+                     [[resource_table]] const Uniform &uni,
+                     [[resource_table]] const LightprobeRenderData &lightprobes,
+                     [[resource_table]] const HiZ &hiz,
+                     [[resource_table]] const UtilityTexture &util_tx,
+                     [[resource_table]] const gbuffer::Reader &reader,
+                     [[resource_table]] RenderPassOutput &render_passes,
+                     [[frag_coord]] const float4 frag_co,
+                     [[in]] const VertOut v_out)
+{
+  light_eval_impl(srt, lights, views, infos, uni, lightprobes, hiz, util_tx, reader,
+                  render_passes, frag_co, v_out);
+}
+
+[[fragment, early_fragment_tests]]
+void hwrt_light_eval_frag([[resource_table]] LightEval &srt,
+                     [[resource_table]] RayLightIterator &lights,
+                     [[resource_table]] const draw::View &views,
+                     [[resource_table]] const draw::Infos &infos,
+                     [[resource_table]] const Uniform &uni,
+                     [[resource_table]] const LightprobeRenderData &lightprobes,
+                     [[resource_table]] const HiZ &hiz,
+                     [[resource_table]] const UtilityTexture &util_tx,
+                     [[resource_table]] const gbuffer::Reader &reader,
+                     [[resource_table]] RenderPassOutput &render_passes,
+                     [[frag_coord]] const float4 frag_co,
+                     [[in]] const VertOut v_out)
+{
+  light_eval_impl(srt, lights, views, infos, uni, lightprobes, hiz, util_tx, reader,
+                  render_passes, frag_co, v_out);
 }
 
 /** \} */
@@ -773,6 +893,42 @@ PipelineGraphic light_double(fullscreen_vert,
                              });
 PipelineGraphic light_triple(fullscreen_vert,
                              light_eval_frag,
+                             LightEvalConstants{
+                                 .light_closure_eval_count_reflect = 3,
+                                 .light_closure_eval_count_transmit = 1,
+                                 .light_closure_count_reflect = 3,
+                                 .light_closure_count_transmit = 1,
+                             },
+                             ShadowRenderConstants{
+                                 .shadow_random = true,
+                                 .shadow_static_noise = false,
+                             });
+PipelineGraphic hwrt_light_single(fullscreen_vert,
+                             hwrt_light_eval_frag,
+                             LightEvalConstants{
+                                 .light_closure_eval_count_reflect = 1,
+                                 .light_closure_eval_count_transmit = 1,
+                                 .light_closure_count_reflect = 1,
+                                 .light_closure_count_transmit = 1,
+                             },
+                             ShadowRenderConstants{
+                                 .shadow_random = true,
+                                 .shadow_static_noise = false,
+                             });
+PipelineGraphic hwrt_light_double(fullscreen_vert,
+                             hwrt_light_eval_frag,
+                             LightEvalConstants{
+                                 .light_closure_eval_count_reflect = 2,
+                                 .light_closure_eval_count_transmit = 1,
+                                 .light_closure_count_reflect = 2,
+                                 .light_closure_count_transmit = 1,
+                             },
+                             ShadowRenderConstants{
+                                 .shadow_random = true,
+                                 .shadow_static_noise = false,
+                             });
+PipelineGraphic hwrt_light_triple(fullscreen_vert,
+                             hwrt_light_eval_frag,
                              LightEvalConstants{
                                  .light_closure_eval_count_reflect = 3,
                                  .light_closure_eval_count_transmit = 1,

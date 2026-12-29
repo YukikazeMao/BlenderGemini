@@ -87,7 +87,10 @@ template<bool is_transmission> struct EvalCtx {
   float3 hard_sun_full;
   float3 hard_sun_lit;
 
-  void light_eval_single(LightEvalData &srt, LightData light, const bool is_directional)
+  void light_eval_single(LightEvalData &srt,
+                         LightData light,
+                         const bool is_directional,
+                         const float ray_visibility)
   {
     if (!light_linking_affects_receiver(light.light_set_membership, receiver_light_set)) {
       return;
@@ -112,7 +115,10 @@ template<bool is_transmission> struct EvalCtx {
     attenuation *= blocker_override_fac;
 
     float shadow = 1.0f;
-    if (light.tilemap_index != LIGHT_NO_SHADOW) {
+    if (ray_visibility >= 0.0f) {
+      shadow = ray_visibility;
+    }
+    else if (light.tilemap_index != LIGHT_NO_SHADOW) {
       /* The world sun can be allocated even when GPU extraction yields no energy. */
       float radius = is_directional ? light.sun.shadow_angle : light.spot.local.shadow_radius;
       if (radius > 0.0f && reduce_max(light.color) > 0.0f &&
@@ -160,7 +166,8 @@ template<bool is_transmission> struct EvalCtx {
           float3 prev_lit = stack.cl[i].light_shadowed;
           eval_single_closure(
               util_tx, light, lv, shape, stack.cl[i], style_tint, attenuation, shadow);
-          if (is_directional && (light.flags & LIGHT_HARD_SUN_IN_VOLUME) != 0 &&
+          if (is_directional &&
+              (ray_visibility >= 0.0f || (light.flags & LIGHT_HARD_SUN_IN_VOLUME) != 0) &&
               stack.cl[i].type == LIGHT_DIFFUSE)
           {
             hard_sun_full += stack.cl[i].light_unshadowed - prev_full;
@@ -173,12 +180,12 @@ template<bool is_transmission> struct EvalCtx {
 
   void eval_directional(LightEvalData &srt, uint /*l_idx*/, LightData light)
   {
-    light_eval_single(srt, light, true);
+    light_eval_single(srt, light, true, -1.0f);
   }
 
   void eval_local(LightEvalData &srt, uint /*l_idx*/, LightData light)
   {
-    light_eval_single(srt, light, false);
+    light_eval_single(srt, light, false, -1.0f);
   }
 };
 

@@ -68,6 +68,13 @@ const SceneEEVEE &Instance::settings() const
   return is_hwrt_engine ? scene->hwrt.raster : scene->eevee;
 }
 
+bool Instance::wants_hwrt_shadows() const
+{
+  return is_hwrt_engine && scene->hwrt.shadow_mode != 0 &&
+         (settings().flag & SCE_EEVEE_SHADOW_ENABLED) && use_scene_lights() &&
+         !is_baking() && !camera.is_panoramic();
+}
+
 void Instance::init()
 {
   this->draw_ctx = DRW_context_get();
@@ -420,6 +427,7 @@ void Instance::begin_sync()
   RTSceneModule::Consumers consumers{};
   consumers.probes = ddgi && ddgi->wants_rt_scene();
   consumers.reflections = raytracing.wants_hwrt();
+  consumers.shadows = wants_hwrt_shadows();
   rt_scene.begin_sync(consumers);
   rt_thickness.begin_sync();
   outline.begin_sync();

@@ -84,6 +84,12 @@ class RENDER_PT_hwrt(bpy.types.Panel):
         layout.operator("render.hwrt_copy_settings", icon='COPYDOWN')
         layout.label(text="DDGI volumes are inactive", icon='INFO')
         layout.use_property_split = True
+        scene = context.scene
+        row = layout.row()
+        row.active = scene.hwrt.raster.use_shadows
+        row.prop(scene.hwrt, "shadow_mode")
+        if scene.hwrt.shadow_mode != 'OFF':
+            layout.label(text="Opaque surfaces only. Other paths use shadow maps", icon='INFO')
         layout.prop(context.scene.hwrt, "sun_origin")
         layout.prop(context.scene.hwrt, "sun_size")
 

@@ -121,11 +121,13 @@ class RTSceneModule {
     uint32_t material_offset = 0;
     uint32_t material_count = 1;
     uint32_t neg_scale = 0;
+    /* All bits for camera/secondary visibility. Bit 1 specifically for shadow rays. */
+    uint8_t ray_mask = 0xff;
 
     bool geometry_matches(const InstanceRecord &other) const
     {
       return blas_version == other.blas_version && transform == other.transform &&
-             neg_scale == other.neg_scale;
+             neg_scale == other.neg_scale && ray_mask == other.ray_mask;
     }
   };
 
