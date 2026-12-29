@@ -7,7 +7,7 @@ from bl_ui.properties_animviz import (
     MotionPathButtonsPanel_display,
 )
 import bpy
-from bpy.types import Panel, Menu
+from bpy.types import Panel, Menu, UIList
 from rna_prop_ui import PropertyPanel
 from bl_ui.space_properties import PropertiesAnimationMixin
 
@@ -509,6 +509,32 @@ class OBJECT_PT_shading(ObjectButtonsPanel, Panel):
         pass
 
 
+class OBJECT_UL_light_blockers(UIList):
+    def draw_item(
+        self, _context, layout, _data, item, _icon, _active_data, _active_propname, _index
+    ):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        name = item.object.name if item.object else "未指定 Mesh"
+        row.label(text=name, icon='MESH_CUBE')
+        sub = row.row(align=True)
+        sub.scale_x = 0.65
+        sub.prop(item, "intensity", text="")
+
+
+class OBJECT_UL_light_collection_overrides(UIList):
+    def draw_item(
+        self, _context, layout, _data, item, _icon, _active_data, _active_propname, _index
+    ):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        name = item.collection.name if item.collection else "未指定集合"
+        row.label(text=name, icon='OUTLINER_COLLECTION')
+        sub = row.row(align=True)
+        sub.scale_x = 0.65
+        sub.prop(item, "intensity", text="")
+
+
 class OBJECT_MT_light_linking_context_menu(Menu):
     bl_label = "Light Linking Specials"
 
@@ -538,20 +564,76 @@ class OBJECT_PT_light_linking(ObjectButtonsPanel, Panel):
             new="object.light_linking_receiver_collection_new",
         )
 
-        if not light_linking.receiver_collection:
-            return
+        if light_linking.receiver_collection:
+            row = layout.row()
+            col = row.column()
+            col.template_light_linking_collection(row, light_linking, "receiver_collection")
 
-        row = layout.row()
-        col = row.column()
-        col.template_light_linking_collection(row, light_linking, "receiver_collection")
+            col = row.column()
+            sub = col.column(align=True)
+            prop = sub.operator("object.light_linking_receivers_link", icon='ADD', text="")
+            prop.link_state = 'INCLUDE'
+            sub.operator("object.light_linking_unlink_from_collection", icon='REMOVE', text="")
+            sub = col.column()
+            sub.menu("OBJECT_MT_light_linking_context_menu", icon='DOWNARROW_HLT', text="")
 
-        col = row.column()
-        sub = col.column(align=True)
-        prop = sub.operator("object.light_linking_receivers_link", icon='ADD', text="")
-        prop.link_state = 'INCLUDE'
-        sub.operator("object.light_linking_unlink_from_collection", icon='REMOVE', text="")
-        sub = col.column()
-        sub.menu("OBJECT_MT_light_linking_context_menu", icon='DOWNARROW_HLT', text="")
+        if object.type == 'LIGHT':
+            layout.separator()
+            box = layout.box()
+            box.label(text="Light Blocker (Mesh 区域强度)", icon='MOD_BOOLEAN')
+            row = box.row()
+            row.template_list(
+                "OBJECT_UL_light_blockers",
+                "",
+                light_linking,
+                "light_blockers",
+                light_linking,
+                "active_blocker_index",
+                rows=2,
+            )
+            col = row.column(align=True)
+            col.operator("object.light_blocker_add", icon='ADD', text="")
+            col.operator("object.light_blocker_remove", icon='REMOVE', text="")
+            col.separator()
+            col.operator("object.light_blocker_new_mesh", icon='CUBE', text="")
+
+            if (
+                len(light_linking.light_blockers) > 0
+                and 0 <= light_linking.active_blocker_index < len(light_linking.light_blockers)
+            ):
+                active_b = light_linking.light_blockers[light_linking.active_blocker_index]
+                bcol = box.column(align=True)
+                bcol.prop(active_b, "object", text="区域 Mesh")
+                bcol.prop(active_b, "shape", text="体积形状")
+                bcol.prop(active_b, "intensity", text="灯光强度 (0-100)")
+                bcol.prop(active_b, "softness", text="边缘羽化")
+                bcol.prop(active_b, "invert", text="反转区域")
+
+            layout.separator()
+            box_ov = layout.box()
+            box_ov.label(text="集合独立灯光强度", icon='OUTLINER_COLLECTION')
+            row = box_ov.row()
+            row.template_list(
+                "OBJECT_UL_light_collection_overrides",
+                "",
+                light_linking,
+                "collection_overrides",
+                light_linking,
+                "active_override_index",
+                rows=2,
+            )
+            col = row.column(align=True)
+            col.operator("object.light_collection_override_add", icon='ADD', text="")
+            col.operator("object.light_collection_override_remove", icon='REMOVE', text="")
+
+            if (
+                len(light_linking.collection_overrides) > 0
+                and 0 <= light_linking.active_override_index < len(light_linking.collection_overrides)
+            ):
+                active_ov = light_linking.collection_overrides[light_linking.active_override_index]
+                ocol = box_ov.column(align=True)
+                ocol.prop(active_ov, "collection", text="目标集合")
+                ocol.prop(active_ov, "intensity", text="灯光强度 (0-100)")
 
 
 class OBJECT_MT_shadow_linking_context_menu(Menu):
@@ -680,6 +762,8 @@ classes = (
     OBJECT_PT_motion_paths_display,
     OBJECT_PT_display,
     OBJECT_PT_shading,
+    OBJECT_UL_light_blockers,
+    OBJECT_UL_light_collection_overrides,
     OBJECT_MT_light_linking_context_menu,
     OBJECT_PT_light_linking,
     OBJECT_MT_shadow_linking_context_menu,

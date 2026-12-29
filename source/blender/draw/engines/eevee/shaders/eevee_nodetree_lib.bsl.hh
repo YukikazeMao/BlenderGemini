@@ -300,6 +300,7 @@ Closure closure_eval(KernelGlobals &kg, ShadingData &sd, ClosureSubsurface subsu
     ClosureUndetermined cl;
     closure_base_copy(cl, subsurface);
     cl.data.rgb = subsurface.sss_radius;
+    cl.data.w = subsurface.rt_thickness_mode;
     /* Transmission Closures are always in first bin. */
     closure_select(sd.closure_bins[0], cl);
   }

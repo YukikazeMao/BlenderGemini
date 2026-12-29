@@ -9,6 +9,7 @@
 #pragma once
 
 #include "eevee_defines.hh"
+#include "eevee_gbuffer_read.bsl.hh"
 #include "eevee_rt_thickness_shared.hh"
 #include "gpu_shader_fullscreen.bsl.hh"
 #include "gpu_shader_math_base.bsl.hh"
@@ -17,7 +18,6 @@ namespace eevee::rt_thickness {
 
 struct DebugResources {
   [[uniform(RT_THICKNESS_BUF_SLOT)]] const RTThicknessData &rt_data;
-  [[sampler(0)]] const sampler2D rt_thickness_history_tx;
 };
 
 struct DebugVertOut {
@@ -59,16 +59,23 @@ float3 thickness_heatmap(float t)
 
 [[fragment]]
 void debug_frag([[resource_table]] DebugResources &srt,
+                [[resource_table]] const gbuffer::Reader &reader,
                 [[in]] const DebugVertOut & /*v_out*/,
                 [[frag_coord]] const float4 frag_co,
                 [[out]] DebugFragOut &frag_out)
 {
   int2 texel = int2(frag_co.xy);
-  float thickness = texelFetch(srt.rt_thickness_history_tx, texel, 0).r;
-  if (thickness < 0.0f) {
+  const gbuffer::Header header = reader.read_header(texel);
+  if (!header.has_subsurface()) {
     gpu_discard_fragment();
     return;
   }
+  const float encoded = reader.fetch_additional_data(texel).y;
+  if (encoded <= 0.0f) {
+    gpu_discard_fragment();
+    return;
+  }
+  const float thickness = gbuffer::thickness_unpack(encoded).value();
 
   float norm = saturate(thickness / max(srt.rt_data.params1.x, 1e-4f));
   /* Sqrt compression makes thin features (ears, fingers, eyelids) clearly distinguishable. */

@@ -42,6 +42,9 @@ void defrag([[resource_table]] PageAllocator &allocator,
   allocator.defrag();
 
   /* Stats. */
+  /* Keep the peak so offline rendering can report overflow once after all samples. */
+  stats.statistics_buf.peak_page_used_count = max(stats.statistics_buf.peak_page_used_count,
+                                                  stats.statistics_buf.page_used_count);
   stats.statistics_buf.page_used_count = 0;
   stats.statistics_buf.page_update_count = 0;
   stats.statistics_buf.page_allocated_count = 0;

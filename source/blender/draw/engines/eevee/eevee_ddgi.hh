@@ -36,10 +36,19 @@ using DDGIVolumeDataBuf = draw::UniformBuffer<DDGIVolumeData>;
 
 class DDGIModule {
  private:
+  struct VolumeCandidate {
+    float4x4 volume_to_world = float4x4::identity();
+    float4x4 world_to_volume = float4x4::identity();
+    int3 probe_counts = int3(16, 8, 16);
+    float intensity_scale = 1.0f;
+    bool use_relocation = true;
+    bool use_classification = true;
+  };
+
   Instance &inst_;
-  DDGIRayTraceBackend accel_;
 
   DDGIVolumeDataBuf volume_buf_ = {"DDGIVolumeDataBuf"};
+  Vector<VolumeCandidate> volume_candidates_;
 
   bool enabled_ = false;
   bool has_active_volume_ = false;
@@ -47,13 +56,17 @@ class DDGIModule {
   bool debug_probes_ = false;
   bool use_relocation_ = true;
   bool use_classification_ = true;
+  bool is_first_frame_ = true;
+  bool irradiance_warmup_needed_ = false;
+  bool has_last_scene_time_ = false;
+  float last_scene_time_ = 0.0f;
+  int light_adapt_frames_ = 0;
 
   int3 probe_counts_ = int3(16, 8, 16);
   int rays_per_probe_ = 128;
   float volume_intensity_scale_ = 1.0f;
   float4x4 volume_to_world_ = float4x4::identity();
   float4x4 world_to_volume_ = float4x4::identity();
-  float best_volume_dist_sq_ = FLT_MAX;
 
   int frame_index_ = 0;
 
@@ -74,6 +87,8 @@ class DDGIModule {
 
   void ensure_dummy_textures();
   bool ensure_atlas_textures();
+  void reset_history_textures(const DDGIVolumeData &data);
+  void dispatch_update_iteration(View &view, bool first_frame, float hysteresis_override);
   DDGIVolumeData volume_data() const;
   static float4 random_unit_quaternion(int frame_index);
 
@@ -83,15 +98,23 @@ class DDGIModule {
   void init();
   void begin_sync();
   void sync_object(const ObjectRef &ob_ref);
-  void end_sync();
+  bool select_closest_volume();
+  void end_sync(const RTSceneModule::Changes &changes);
+
+  bool wants_rt_scene() const
+  {
+    return enabled_;
+  }
+
+  const float4x4 *active_volume_transform() const
+  {
+    return has_active_volume_ ? &volume_to_world_ : nullptr;
+  }
 
   void update(View &view);
   void draw_debug(View &view, Framebuffer &fb);
 
-  bool is_active() const
-  {
-    return enabled_ && has_active_volume_ && accel_.is_valid() && atlas_ready_;
-  }
+  bool is_active() const;
 
   bool debug_enabled() const
   {

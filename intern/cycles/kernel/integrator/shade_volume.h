@@ -2495,6 +2495,14 @@ ccl_device_forceinline void integrate_volume_direct_light(
   const bool is_constant_light_shader = light_sample_shader_eval_nee_constant(
       kg, ls.shader, ls.prim, ls.type != LIGHT_TRIANGLE, light_shader_eval);
 
+  if (ls.type != LIGHT_TRIANGLE && ls.type != LIGHT_BACKGROUND) {
+    const float blocker_fac = light_blocker_and_override_eval(kg, ls.prim, P, sd->object);
+    if (blocker_fac <= 0.0f) {
+      return;
+    }
+    light_shader_eval *= blocker_fac;
+  }
+
   /* Evaluate BSDF. */
   BsdfEval phase_eval ccl_optional_struct_init;
   const float phase_pdf = volume_shader_phase_eval(

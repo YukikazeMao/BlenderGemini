@@ -324,6 +324,16 @@ class DATA_PT_camera_dof(CameraButtonsPanel, Panel):
             text="",
         ).prop_data_path = "scene.camera.data.dof.focus_distance"
 
+        if context.engine == 'BLENDER_EEVEE':
+            col.prop(dof, "use_focus_range")
+            sub = col.column()
+            sub.active = dof.use_focus_range
+            sub.prop(dof, "focus_range")
+            col.prop(dof, "show_focus_range")
+            if dof.show_focus_range:
+                col.label(text="蓝 · 近景焦外    绿 · 清晰    红 · 远景焦外")
+                col.label(text="调试色会出现在最终渲染中", icon='INFO')
+
 
 class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
     bl_label = "Aperture"
@@ -364,12 +374,6 @@ class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
             sub.prop(dof, "bokeh_anamorphic_flip_fg")
 
             col = flow.column()
-            col.prop(dof, "bokeh_bubble")
-            sub = col.column()
-            sub.active = abs(dof.bokeh_bubble) > 1e-4
-            sub.prop(dof, "bokeh_bubble_invert_fg")
-
-            col.separator()
             col.prop(dof, "bokeh_cats_eye")
             sub = col.column()
             sub.active = dof.bokeh_cats_eye > 0.0
@@ -389,12 +393,6 @@ class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
             sub.active = dof.bokeh_donut_radius > 0.0
             sub.prop(dof, "bokeh_donut_eccentricity")
             sub.prop(dof, "bokeh_donut_spider")
-
-            col.separator()
-            col.prop(dof, "bokeh_outline_strength")
-            sub = col.column()
-            sub.active = dof.bokeh_outline_strength > 0.0 and dof.bokeh_cats_eye > 0.0
-            sub.prop(dof, "bokeh_cats_eye_rim_mode")
 
             col.separator()
             col.prop(dof, "bokeh_dirt_strength")
@@ -419,13 +417,8 @@ class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
             sub = col.column()
             sub.active = dof.bokeh_bloom > 0.0
             sub.prop(dof, "bokeh_bloom_radius")
-            col.prop(dof, "bokeh_gamma")
-            col.template_ID(dof, "bokeh_image", open="image.open")
         elif preset == 'BUBBLE':
             col = flow.column()
-            col.prop(dof, "bokeh_bubble")
-            col.prop(dof, "bokeh_bubble_invert_fg")
-            col.prop(dof, "bokeh_outline_strength")
             col.prop(dof, "bokeh_cats_eye")
             col.prop(dof, "bokeh_bloom")
             col.prop(dof, "bokeh_preserve_energy")
@@ -457,10 +450,8 @@ class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
             col.prop(dof, "bokeh_cats_eye_asymmetry")
             col.prop(dof, "bokeh_cats_eye_invert_fg")
             col.prop(dof, "bokeh_hood_cut")
-            col.prop(dof, "bokeh_outline_strength")
         elif preset == 'CREAMY':
             col = flow.column()
-            col.prop(dof, "bokeh_bubble")
             col.prop(dof, "bokeh_cats_eye")
             col.prop(dof, "bokeh_bloom")
             col.prop(dof, "bokeh_preserve_energy")
@@ -471,6 +462,22 @@ class DATA_PT_camera_dof_aperture(CameraButtonsPanel, Panel):
             col.prop(dof, "aperture_rotation")
             col.prop(dof, "bokeh_cats_eye")
             col.prop(dof, "bokeh_coma")
+
+        col.separator()
+        col.prop(dof, "bokeh_gamma")
+        col.prop(dof, "bokeh_bubble")
+        sub = col.column()
+        sub.active = abs(dof.bokeh_bubble) > 1e-4
+        sub.prop(dof, "bokeh_bubble_invert_fg")
+        sub.prop(dof, "bokeh_bubble_width")
+        col.prop(dof, "bokeh_outline_strength")
+        sub = col.column()
+        sub.active = dof.bokeh_outline_strength > 0.0
+        sub.prop(dof, "bokeh_rim_width")
+        if dof.bokeh_cats_eye > 0.0:
+            sub.prop(dof, "bokeh_cats_eye_rim_mode")
+        if preset == 'CUSTOM':
+            col.template_ID(dof, "bokeh_image", open="image.open")
 
 
 class DATA_PT_camera_background_image(CameraButtonsPanel, Panel):

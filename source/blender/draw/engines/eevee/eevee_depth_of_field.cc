@@ -66,10 +66,19 @@ void DepthOfField::init()
   }
   /* Reminder: These are parameters not interpolated by motion blur. */
   int sce_flag = sce_eevee.flag;
-  do_jitter_ = (sce_flag & SCE_EEVEE_DOF_JITTER) != 0;
+  data_.focus_half_range = (camera->dof.flag & CAM_DOF_USE_FOCUS_RANGE) != 0 ?
+                               0.5f * camera->dof.focus_range : -1.0f;
+  data_.show_focus_range = (camera->dof.flag & CAM_DOF_DEBUG_FOCUS_RANGE) != 0;
+  /* A jittered camera can keep just one depth in perfect focus. */
+  do_jitter_ = (sce_flag & SCE_EEVEE_DOF_JITTER) != 0 && data_.focus_half_range < 0.0f &&
+               !data_.show_focus_range;
   user_overblur_ = sce_eevee.bokeh_overblur / 100.0f;
   fx_max_coc_ = sce_eevee.bokeh_max_size;
   data_.scatter_color_threshold = sce_eevee.bokeh_threshold;
+  data_.bokeh_edge_sharpness = sce_eevee.bokeh_edge_sharpness;
+  data_.use_bokeh_full_resolution = sce_eevee.use_bokeh_full_resolution;
+  data_.bokeh_rim_width = camera->dof.bokeh_rim_width;
+  data_.bokeh_bubble_width = camera->dof.bokeh_bubble_width;
   data_.scatter_neighbor_max_color = sce_eevee.bokeh_neighbor_max;
   data_.bokeh_blades = float(camera->dof.aperture_blades);
   data_.bokeh_bubble = clamp_f(camera->dof.bokeh_bubble, -1.0f, 1.0f);
@@ -120,6 +129,20 @@ void DepthOfField::init()
     data_.bokeh_astigmatism = 0.0f;
     data_.bokeh_coma = 0.0f;
     data_.bokeh_anamorphic_flip_fg = 0;
+  }
+  /* Integrate r(theta)^2 over one half blade by symmetry. The iris is
+   * inscribed in the unit circle, so dividing by pi alone loses flux. */
+  data_.bokeh_inv_area = 1.0f / EEVEE_PI;
+  if (data_.use_bokeh_full_resolution && data_.bokeh_preserve_energy && data_.bokeh_blades >= 3.0f) {
+    constexpr int steps = 64;
+    float sum = 0.0f;
+    for (int i = 0; i < steps; i++) {
+      const float theta = (float(i) + 0.5f) * EEVEE_PI / (steps * data_.bokeh_blades);
+      const float radius = circle_to_curved_polygon_radius(
+          data_.bokeh_blades, theta, data_.bokeh_blade_curvature);
+      sum += radius * radius;
+    }
+    data_.bokeh_inv_area = float(steps) / (EEVEE_PI * sum);
   }
   if (data_.bokeh_bubble != 0.0f || data_.bokeh_cats_eye > 0.0f || data_.bokeh_swirl > 0.0f ||
       data_.bokeh_field_curvature != 0.0f || data_.bokeh_bloom > 0.0f ||
@@ -210,7 +233,7 @@ void DepthOfField::sync()
   }
 
   /* Disable post fx if result wouldn't be noticeable. */
-  if (fx_max_coc_ <= 0.5f) {
+  if (fx_max_coc_ <= 0.5f && !data_.show_focus_range) {
     fx_radius = 0.0f;
   }
 
@@ -480,6 +503,8 @@ void DepthOfField::reduce_pass_sync()
   reduce_ps_.shader_set(inst_.shaders.static_shader_get(DOF_REDUCE));
   reduce_ps_.bind_ubo("dof_buf", data_);
   reduce_ps_.bind_texture("downsample_tx", &downsample_tx_, no_filter);
+  reduce_ps_.bind_texture("hdr_color_tx", &input_color_tx_, no_filter);
+  reduce_ps_.bind_texture("hdr_depth_tx", &input_depth_tx_, no_filter);
   reduce_ps_.bind_ssbo("scatter_fg_list_buf", scatter_fg_list_buf_);
   reduce_ps_.bind_ssbo("scatter_bg_list_buf", scatter_bg_list_buf_);
   reduce_ps_.bind_ssbo("scatter_fg_indirect_buf", scatter_fg_indirect_buf_);
@@ -651,6 +676,8 @@ void DepthOfField::resolve_pass_sync()
   resolve_ps_.bind_texture("color_tx", &input_color_tx_, no_filter);
   resolve_ps_.bind_texture("stable_color_tx", &resolve_stable_color_tx_, no_filter);
   resolve_ps_.bind_texture("color_bg_tx", &color_bg_tx_.current(), with_filter);
+  resolve_ps_.bind_texture("scatter_bg_tx", &scatter_bg_tx_, no_filter);
+  resolve_ps_.bind_texture("scatter_fg_tx", &scatter_fg_tx_, no_filter);
   resolve_ps_.bind_texture("color_fg_tx", &color_fg_tx_.current(), with_filter);
   resolve_ps_.bind_image("in_tiles_fg_img", &tiles_fg_tx_.current());
   resolve_ps_.bind_image("in_tiles_bg_img", &tiles_bg_tx_.current());
@@ -785,7 +812,7 @@ void DepthOfField::render_internal(View &view,
     if (data_.camera_type != CAMERA_ORTHO) {
       /* Background is at infinity so maximum CoC is the limit of coc_radius_from_camera_depth
        * at -inf. We only do this for perspective camera since orthographic coc limit is inf. */
-      max_bg_coc = data_.coc_bias;
+      max_bg_coc = data_.coc_bias + (data_.focus_half_range >= 0.0f ? 0.5f : 0.0f);
     }
     /* Clamp with user defined max. */
     data_.coc_abs_max = min_ff(max_ff(fabsf(min_fg_coc), fabsf(max_bg_coc)), fx_max_coc_);
@@ -1000,7 +1027,14 @@ void DepthOfField::render_internal(View &view,
 
     GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER);
 
-    scatter_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(color_tx.current()));
+    /* Pad odd dimensions to match the half-resolution sprite coordinate system. */
+    TextureFromPool &highlights = is_background ? scatter_bg_tx_ : scatter_fg_tx_;
+    const bool full_res = data_.use_bokeh_full_resolution != 0;
+    highlights.acquire_2d(full_res ? half_res * 2 : int2(1),
+                          gpu::TextureFormat::SFLOAT_16_16_16_16,
+                          usage_readwrite_attach);
+    TextureFromPool &target = full_res ? highlights : color_tx.current();
+    scatter_fb.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(target));
 
     if (GPU_type_matches_ex(
             GPU_DEVICE_ATI, GPU_OS_UNIX, GPU_DRIVER_OPENSOURCE, GPU_BACKEND_OPENGL))
@@ -1011,6 +1045,9 @@ void DepthOfField::render_internal(View &view,
     }
 
     GPU_framebuffer_bind(scatter_fb);
+    if (full_res) {
+      GPU_framebuffer_clear_color(scatter_fb, double4(0.0));
+    }
     drw.submit(scatter_ps, view);
 
     /* Used by scatter pass. */
@@ -1043,6 +1080,8 @@ void DepthOfField::render_internal(View &view,
     resolve_stable_color_tx_ = dof_buffer.stabilize_history_tx_;
 
     drw.submit(resolve_ps_, view);
+    scatter_fg_tx_.release();
+    scatter_bg_tx_.release();
 
     color_bg_tx_.current().release();
     color_fg_tx_.current().release();

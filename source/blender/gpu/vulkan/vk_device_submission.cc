@@ -151,18 +151,26 @@ void VKDevice::submission_runner(VKDevice *device)
   VkCommandBuffer vk_command_buffer = VK_NULL_HANDLE;
   std::optional<render_graph::VKCommandBufferWrapper> command_buffer;
   uint64_t previous_gc_timeline = 0;
+  uint64_t last_submitted_timeline = 0;
   uint64_t num_nodes = 0;
 
   CLOG_TRACE(&LOG, "Submission runner initialized");
   while (!device->submission_thread_should_exit_) {
     VKRenderGraphSubmitTask *submit_task = static_cast<VKRenderGraphSubmitTask *>(
         BLI_thread_queue_pop_timeout(device->submitted_render_graphs_, 1));
-    if (submit_task == nullptr) {
+    /* A frame can end with a large discard batch and no further work until the next
+     * frame has allocated its targets. Collect completed batches during this gap.
+     * Stop polling as soon as the last actual submission has completed. */
+    if (submit_task == nullptr && previous_gc_timeline == last_submitted_timeline) {
       continue;
     }
     uint64_t current_timeline = device->submission_finished_timeline_get();
     if (assign_if_different(previous_gc_timeline, current_timeline)) {
       device->orphaned_data.destroy_discarded_resources(*device, current_timeline);
+    }
+
+    if (submit_task == nullptr) {
+      continue;
     }
 
     if (!command_buffer.has_value()) {
@@ -245,6 +253,7 @@ void VKDevice::submission_runner(VKDevice *device)
         device->functions.vkQueueSubmit(
             device->vk_queue_, 1, &vk_submit_info, submit_task->signal_fence);
       }
+      last_submitted_timeline = submit_task->timeline;
       command_buffers_in_use.append_timeline(submit_task->timeline, vk_command_buffer);
       vk_command_buffer = VK_NULL_HANDLE;
       command_buffer.reset();

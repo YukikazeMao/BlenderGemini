@@ -222,6 +222,8 @@ class DATA_PT_EEVEE_light_shadow(DataButtonsPanel, Panel):
         sub.prop(light, "shadow_jitter_overblur", text="Overblur")
 
         col = layout.column()
+        if light.type != 'SUN':
+            col.prop(light, "use_shadow_projection_jitter", text="亚纹素抖动")
         col.prop(light, "shadow_filter_radius", text="Filter")
 
         sub = col.column(align=True)
@@ -229,6 +231,30 @@ class DATA_PT_EEVEE_light_shadow(DataButtonsPanel, Panel):
         row.prop(light, "shadow_maximum_resolution", text="Resolution Limit")
         if light.type != 'SUN':
             row.prop(light, "use_absolute_resolution", text="", icon='DRIVER_DISTANCE')
+
+
+class DATA_PT_EEVEE_light_shadow_focus(DataButtonsPanel, Panel):
+    bl_label = "局部高精度投影"
+    bl_parent_id = "DATA_PT_EEVEE_light_shadow"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and context.light.type != 'SUN'
+
+    def draw_header(self, context):
+        self.layout.prop(context.light, "use_shadow_focus", text="")
+
+    def draw(self, context):
+        light = context.light
+        layout = self.layout
+        layout.use_property_split = True
+        layout.active = context.scene.eevee.use_shadows and light.use_shadow and light.use_shadow_focus
+        layout.prop(light, "shadow_focus_collection", text="目标集合")
+        layout.prop(light, "shadow_focus_margin", text="额外边距")
+        if light.shadow_focus_collection is None:
+            layout.label(text="请选择包含目标物体的集合", icon='INFO')
 
 
 class DATA_PT_EEVEE_light_influence(DataButtonsPanel, Panel):
@@ -260,6 +286,7 @@ class DATA_PT_EEVEE_light_influence(DataButtonsPanel, Panel):
         sub = col.column(align=True)
         sub.active = ob is None or ob.visible_volume_scatter
         sub.prop(light, "volume_factor", text="Volume Scatter", text_ctxt=i18n_contexts.id_id)
+        sub.prop(light, "volume_contrast", text="体积对比度")
 
         col.separator()
         col.prop(light, "indirect_factor", text="间接光")
@@ -336,6 +363,7 @@ classes = (
     DATA_PT_EEVEE_light,
     DATA_PT_spot,
     DATA_PT_EEVEE_light_shadow,
+    DATA_PT_EEVEE_light_shadow_focus,
     DATA_PT_EEVEE_light_influence,
     DATA_PT_EEVEE_light_distance,
     DATA_PT_EEVEE_light_falloff,

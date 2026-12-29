@@ -2604,6 +2604,10 @@ struct SceneDisplay {
 enum RaytraceEEVEE_Flag : int {
   RAYTRACE_EEVEE_USE_DENOISE = (1 << 0),
   RAYTRACE_EEVEE_USE_BACKFACE = (1 << 1),
+  RAYTRACE_EEVEE_HWRT_COMPACT = (1 << 2),
+  RAYTRACE_EEVEE_HWRT_DEBUG = (1 << 3),
+  RAYTRACE_EEVEE_HWRT_FILTER = (1 << 4),
+  RAYTRACE_EEVEE_HWRT_TEXTURES = (1 << 5),
 };
 ENUM_OPERATORS(RaytraceEEVEE_Flag)
 
@@ -2618,8 +2622,8 @@ enum RaytraceEEVEE_Method : int {
   /* NOTE: Each method contains the previous one. */
   RAYTRACE_EEVEE_METHOD_PROBE = 0,
   RAYTRACE_EEVEE_METHOD_SCREEN = 1,
-  /* TODO(fclem): Hardware ray-tracing. */
-  // RAYTRACE_EEVEE_METHOD_HARDWARE = 2,
+  RAYTRACE_EEVEE_METHOD_HYBRID = 2,
+  RAYTRACE_EEVEE_METHOD_HARDWARE = 3,
 };
 
 /**
@@ -2640,6 +2644,10 @@ struct RaytraceEEVEE {
                                                RAYTRACE_EEVEE_DENOISE_BILATERAL;
   /** Allow to scale radiance contribution for backface hits. */
   float backface_radiance_scale = 0.25f;
+  float hwrt_max_roughness = 0.5f;
+  float hwrt_max_distance = 50.0f;
+  int hwrt_bounces = 1;
+  int hwrt_shadow_samples = 0;
 
   char _pad[4] = {};
 };
@@ -2676,6 +2684,7 @@ enum eSceneEEVEE_Flag : int {
   SCE_EEVEE_VOLUME_CUSTOM_RANGE = (1 << 27),
   SCE_EEVEE_FAST_GI_ENABLED = (1 << 28),
   SCE_EEVEE_OUTLINE_ENABLED = (1 << 29),
+  SCE_EEVEE_DLAA_ENABLED = (1 << 30),
 };
 ENUM_OPERATORS(eSceneEEVEE_Flag)
 
@@ -2713,6 +2722,18 @@ enum FastGI_Method : char {
   FAST_GI_AO_ONLY = 1,
 };
 
+enum eSceneEEVEE_OIDNFlag : int {
+  SCE_EEVEE_OIDN_VIEWPORT = (1 << 0),
+  SCE_EEVEE_OIDN_RENDER = (1 << 1),
+};
+
+enum eSceneEEVEE_ShadowFilterFlag : int {
+  SCE_EEVEE_SHADOW_POISSON = (1 << 0),
+  SCE_EEVEE_SHADOW_BILATERAL = (1 << 1),
+  SCE_EEVEE_SHADOW_TEMPORAL = (1 << 2),
+  SCE_EEVEE_SHADOW_ATROUS = (1 << 3),
+};
+
 struct SceneEEVEE {
   DNA_DEFINE_CXX_METHODS(SceneEEVEE)
 
@@ -2722,7 +2743,7 @@ struct SceneEEVEE {
   int gi_visibility_resolution = 32;
   float gi_glossy_clamp = 0;
   int gi_irradiance_pool_size = 16;
-  char _pad0[4] = {};
+  int oidn_flags = 0;
 
   int taa_samples = 16;
   int taa_render_samples = 64;
@@ -2753,6 +2774,8 @@ struct SceneEEVEE {
   float bokeh_max_size = 100.0f;
   float bokeh_threshold = 1.0f;
   float bokeh_neighbor_max = 10.0f;
+  float bokeh_edge_sharpness = 0.0f;
+  int use_bokeh_full_resolution = 0;
 
   DNA_DEPRECATED int motion_blur_samples = 0;
   int motion_blur_max = 32;
@@ -2813,7 +2836,8 @@ struct SceneEEVEE {
   int rt_thickness_resolution = SCE_EEVEE_RT_THICKNESS_RES_HALF;
   int rt_thickness_override_mode = SCE_EEVEE_RT_THICKNESS_OVERRIDE_AUTO;
   float rt_thickness_max_distance = 0.5f;
-  int _pad_rt_thickness = 0;
+  /** Optional shadow sampling and screen-space reconstruction. */
+  int shadow_filter_flags = 0;
 };
 
 struct SceneGpencil {

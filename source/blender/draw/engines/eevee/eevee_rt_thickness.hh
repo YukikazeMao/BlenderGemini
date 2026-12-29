@@ -44,14 +44,30 @@ class RTThicknessModule {
     gpu::BottomLevelASPtr blas;
     int vert_count = 0;
     int tri_count = 0;
-    uint64_t pos_hash = 0;
-    bool used_this_frame = false;
+    uint64_t version = 0;
+  };
+
+  struct InstanceRecord {
+    const Mesh *mesh = nullptr;
+    uint64_t blas_version = 0;
+    float4x4 transform = float4x4::identity();
+    uint32_t custom_index = 0;
+
+    bool operator==(const InstanceRecord &other) const
+    {
+      return mesh == other.mesh && blas_version == other.blas_version &&
+             transform == other.transform && custom_index == other.custom_index;
+    }
   };
 
   Instance &inst_;
 
   Map<const Mesh *, std::unique_ptr<MeshBLASCache>> blas_cache_;
+  Map<const Mesh *, bool> pending_meshes_;
   gpu::TopLevelASPtr tlas_;
+  uint64_t next_blas_version_ = 1;
+  Vector<InstanceRecord> pending_instances_;
+  Vector<InstanceRecord> prev_instances_;
   int instance_count_ = 0;
   bool tlas_valid_ = false;
 
@@ -65,23 +81,27 @@ class RTThicknessModule {
   float max_distance_ = 0.5f;
 
   int frame_index_ = 0;
-  bool history_valid_ = false;
-  int history_index_ = 0;
-  int2 last_full_extent_ = int2(0);
-  float4x4 prev_persmat_ = float4x4::identity();
+  struct History {
+    /* RG32UI: packed half-float thickness and log2 depth, plus drawing resource ID. */
+    Texture textures[2] = {{"RTThickness.History0"}, {"RTThickness.History1"}};
+    float4x4 viewmat = float4x4::identity();
+    float4x4 persmat = float4x4::identity();
+    int2 extent = int2(0);
+    int index = 0;
+    bool valid = false;
+  };
+  History histories_[2];
 
   RTThicknessDataBuf data_buf_ = {"RTThicknessDataBuf"};
 
   Texture raw_thickness_tx_ = {"rt_thickness_raw_tx"};
-  /* RG16F: .r = filtered thickness (or -1.0 sentinel), .g = NDC depth. */
-  Texture history_tx_[2] = {{"rt_thickness_history_tx_0"}, {"rt_thickness_history_tx_1"}};
 
   PassSimple eval_ps_ = {"RTThickness.Eval"};
   PassSimple filter_ps_ = {"RTThickness.Filter"};
   PassSimple debug_ps_ = {"RTThickness.Debug"};
 
-  static uint64_t compute_position_fingerprint(Span<float3> positions);
-  MeshBLASCache *get_or_build_blas(const Mesh *mesh);
+  void invalidate_history();
+  MeshBLASCache *get_or_build_blas(const Mesh &mesh, bool geometry_dirty);
 
  public:
   RTThicknessModule(Instance &inst) : inst_(inst) {}
@@ -97,7 +117,7 @@ class RTThicknessModule {
    * Evaluate RT thickness after G-Buffer pass and write filtered Slab thickness directly into
    * G-Buffer additional data layer before Deferred Lighting evaluates transmission.
    */
-  void render(View &view, int2 extent);
+  void render(View &view, int2 extent, bool refraction_layer);
 
   /** Optional heatmap visualization overlay onto the combined radiance buffer. */
   void draw_debug(View &view, Framebuffer &combined_fb, int2 extent);

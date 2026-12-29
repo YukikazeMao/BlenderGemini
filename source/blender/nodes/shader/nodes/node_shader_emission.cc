@@ -23,6 +23,12 @@ static void node_declare(NodeDeclarationBuilder &b)
       .min(0.0f)
       .max(1000000.0f)
       .translation_context(BLT_I18NCONTEXT_AMOUNT);
+  b.add_input<decl::Float>("贡献光照强度"_ustr, "Indirect Strength"_ustr)
+      .default_value(1.0f)
+      .min(0.0f)
+      .max(10.0f)
+      .subtype(PROP_FACTOR)
+      .description("调整自发光对环境光照（DDGI 与间接光探针）的贡献倍率；0 为不照亮环境，1 为默认强度");
   b.add_input<decl::Float>("Weight"_ustr).available(is_gpu_internal);
   b.add_output<decl::Shader>("Emission"_ustr);
 }

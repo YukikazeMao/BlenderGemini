@@ -125,6 +125,19 @@ float dof_coc_from_depth([[resource_table]] const draw::View &views,
     depth -= dof_data.bokeh_field_curvature * dof_data.focus_distance * 0.35f * r2;
     depth = min(depth, -1e-4f);
   }
+  if (dof_data.focus_half_range >= 0.0f) {
+    /* A few screen-depth ULPs can span many view-space ULPs, especially
+     * with a small near clip. Estimate the uncertainty at the boundary,
+     * not at the pixel, so distant background cannot enter the band. */
+    float offset = -depth - dof_data.focus_distance;
+    float boundary = dof_data.focus_distance + sign(offset) * dof_data.focus_half_range;
+    float scale = view.is_perspective() ?
+                      square(max(boundary, 0.0f)) / abs(view.winmat[3][2]) :
+                      1.0f / abs(view.winmat[2][2]);
+    if (abs(offset) <= dof_data.focus_half_range + 4.8e-7f * scale) {
+      return 0.0f;
+    }
+  }
   return coc_radius_from_camera_depth(dof_data, depth);
 }
 
@@ -177,6 +190,7 @@ float dof_stylized_coc_fade(float signed_coc_px)
 float dof_stylized_energy_compensation(int dirt_shape,
                                        float dirt_strength,
                                        float outline_strength,
+                                       float rim_width,
                                        float cats_eye,
                                        int rim_mode,
                                        float donut_radius,
@@ -187,9 +201,10 @@ float dof_stylized_energy_compensation(int dirt_shape,
   }
   float scale = 1.0f;
   if (outline_strength > 0.0f) {
-    /* Integral of (1 - (1-r)/w)^2 over unit disk rim annulus w=0.22 is ~0.078 of disk area. */
+    /* Area mean of the quadratic rim on a unit disk. */
+    float rim_mean = rim_width * (4.0f - rim_width) / 6.0f;
     float side_mul = (cats_eye > 0.0f && rim_mode != 0) ? 0.55f : 1.0f;
-    scale += outline_strength * 2.5f * 0.078f * side_mul;
+    scale += outline_strength * 2.5f * rim_mean * side_mul;
   }
   if (dirt_strength > 0.0f) {
     float avg_trans = (dirt_shape == 0) ? 0.82f :
@@ -585,21 +600,16 @@ float2 dof_dispersion_channel_uv(float2 k_uv,
   return (k_uv - shift * loca_sign) * scale;
 }
 
-/* Energy-conserving bidirectional spherical aberration weight (unit disk integral == 1.0):
- * bubble > 0: over-corrected soap-bubble rim ring;
- * bubble < 0: under-corrected creamy Leica/Cooke soft-feathered bokeh. */
-float dof_bubble_weight(float r_norm, float bubble, bool is_fg, int invert_fg)
+/* The signed aperture distance follows blade curvature as well as round pupils.
+ * Normalize the quadratic ring and its complement by their disk area means. */
+float dof_bubble_weight(float sdf, float bubble, float width, bool is_fg, int invert_fg)
 {
   float b = (is_fg && invert_fg != 0) ? -bubble : bubble;
-  if (b == 0.0f) {
-    return 1.0f;
-  }
-  float r2 = r_norm * r_norm;
-  if (b > 0.0f) {
-    return mix(1.0f, 0.12f + 2.64f * r2 * r2, b);
-  }
-  float one_minus_r2 = max(1.0f - r2, 0.0f);
-  return mix(1.0f, 3.0f * one_minus_r2 * one_minus_r2, -b);
+  float t = saturate(1.0f + sdf / width);
+  float mean = width * (4.0f - width) / 6.0f;
+  float profile = (b > 0.0f) ? (0.12f + 0.88f * t * t / mean) :
+                               ((1.0f - t * t) / (1.0f - mean));
+  return mix(1.0f, profile, abs(b));
 }
 
 /* Transform normalized bokeh coordinates by Petzval radial compression (forward for scatter,

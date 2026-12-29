@@ -196,6 +196,19 @@ struct Reader {
     return AdditionalInfo::unpack(data_packed).thickness;
   }
 
+  Thickness read_sss_thickness(Header header, int2 texel) const
+  {
+    if (!header.has_additional_data()) {
+      return Thickness::zero();
+    }
+    const float2 data_packed = fetch_additional_data(texel).rg;
+    const Thickness material_thickness = thickness_unpack(data_packed.x);
+    /* Keep the material's native transmission shape and use RT for the distance. */
+    return data_packed.y > 0.0f ?
+               Thickness::from(thickness_unpack(data_packed.y).value(), material_thickness.mode()) :
+               material_thickness;
+  }
+
   /* Returns the first world normal stored in the gbuffer. Assume gbuffer header is non-null. */
   float3 read_normal(int2 texel) const
   {

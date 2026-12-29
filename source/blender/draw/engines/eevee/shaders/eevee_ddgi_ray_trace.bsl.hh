@@ -2,135 +2,18 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-/**
- * DDGI Probe Ray Tracing Compute Shader.
- * - Uses hardware rayQuery against scene TLAS.
- * - Miss returns float4(0, 0, 0, max_ray_dist): NEVER samples World environment lighting.
- * - Backface hit writes negative distance (-hit_t) for classification & relocation.
- * - Hit evaluates diffuse and glossy lighting from scene lights (with shadow rayQuery)
- *   plus emission and the previous probe update's lighting.
- */
-
 #pragma once
-
-#include "eevee_bxdf_microfacet.bsl.hh"
-#include "eevee_ddgi_lib.bsl.hh"
+#include "eevee_rt_shading_lib.bsl.hh"
 
 namespace eevee::ddgi {
 
-struct RayTrace {
-  [[acceleration_structure(0)]] const accelerationStructure scene_as;
-  /* Per instance: triangle offset, material offset, material slot count. */
-  [[storage(0, read)]] const uint4 (&instance_buf)[];
-  [[storage(1, read)]] const float4 (&tri_normal_buf)[];
-  [[storage(2, read)]] const DDGILight (&light_buf)[];
-  [[storage(3, read)]] const DDGIMaterial (&material_buf)[];
+struct ProbeOutput {
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D ddgi_ray_hit_img;
 };
 
-bool trace_shadow_ray(const accelerationStructure scene_as,
-                      float3 origin,
-                      float3 dir,
-                      float max_dist)
-{
-  rayQuery q;
-  rayQueryInitialize(q,
-                     scene_as,
-                     gpu_RayFlagsTerminateOnFirstHit | gpu_RayFlagsOpaque,
-                     0xFFu,
-                     origin,
-                     0.01f,
-                     dir,
-                     max(max_dist - 0.02f, 0.01f));
-  while (rayQueryProceed(q)) {
-  }
-  return rayQueryGetIntersectionType(q, true) != gpu_RayQueryCommittedIntersectionNone;
-}
-
-float3 reflection_fresnel(float4 specular, float cos_angle)
-{
-  float x = 1.0f - saturate(cos_angle);
-  float x2 = x * x;
-  return mix(specular.rgb, float3(specular.w), x2 * x2 * x);
-}
-
-float3 eval_direct_lights(const RayTrace &srt,
-                          int light_count,
-                          float3 P_hit,
-                          float3 N_hit,
-                          float3 V_hit,
-                          float3 diffuse,
-                          float4 specular,
-                          float roughness)
-{
-  const float NV = max(dot(N_hit, V_hit), 1e-4f);
-  const float3 diffuse_brdf = diffuse * M_1_PI;
-  const bool use_glossy = specular.w > 0.0f;
-  float3 direct = float3(0.0f);
-  float3 shadow_origin = P_hit + N_hit * 0.015f;
-
-  for (int i = 0; i < light_count; i++) {
-    DDGILight l = srt.light_buf[i];
-    int light_type = int(l.position_and_type.w + 0.5f);
-    float3 L;
-    float dist = 1000.0f;
-    float attenuation = 1.0f;
-
-    if (light_type == DDGI_LIGHT_TYPE_SUN) {
-      L = normalize(-l.direction_and_spot_outer.xyz);
-      dist = 1000.0f;
-    }
-    else {
-      float3 to_light = l.position_and_type.xyz - P_hit;
-      float dist_sq = dot(to_light, to_light);
-      dist = sqrt(max(dist_sq, 1e-6f));
-      L = to_light / dist;
-      attenuation = 1.0f / max(dist_sq, max(l.extra.y, 0.01f));
-
-      if (light_type == DDGI_LIGHT_TYPE_SPOT) {
-        float cos_theta = dot(-L, normalize(l.direction_and_spot_outer.xyz));
-        float cos_outer = l.direction_and_spot_outer.w;
-        float cos_inner = l.extra.x;
-        attenuation *= smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4f), cos_theta);
-      }
-      else if (light_type == DDGI_LIGHT_TYPE_AREA) {
-        float facing = max(dot(-L, normalize(l.direction_and_spot_outer.xyz)), 0.0f);
-        attenuation *= facing;
-      }
-    }
-
-    float n_dot_l = dot(N_hit, L);
-    if (n_dot_l <= 0.0f || attenuation <= 1e-6f) {
-      continue;
-    }
-
-    if (l.extra.w > 0.5f) {
-      if (trace_shadow_ray(srt.scene_as, shadow_origin, L, dist)) {
-        continue;
-      }
-    }
-
-    float3 reflected = diffuse_brdf * (n_dot_l * l.color_and_diffuse.w);
-    if (use_glossy && l.extra.z > 0.0f) {
-      float3 H = safe_normalize(L + V_hit);
-      float NH = saturate(dot(N_hit, H));
-      /* Broaden sub-probe highlights and account for the apparent emitter size. */
-      const float radius = sqrt(l.extra.y);
-      float alpha = max(square(roughness), 0.09f);
-      alpha = max(alpha, radius / max(dist + radius, 0.01f));
-      float a2 = square(alpha);
-      float throughput = bxdf_ggx_D(NH, a2) * bxdf_ggx_smith_G1(NV, a2) *
-                         bxdf_ggx_smith_G1(n_dot_l, a2) / (4.0f * NV);
-      reflected += reflection_fresnel(specular, dot(V_hit, H)) * (throughput * l.extra.z);
-    }
-    direct += l.color_and_diffuse.rgb * reflected * attenuation;
-  }
-
-  return direct;
-}
-
 [[compute, local_size(32, 1, 1)]]
 void ray_trace_main([[global_invocation_id]] const uint3 global_id,
+                    [[resource_table]] ProbeOutput &out_probe,
                     [[resource_table]] RayTrace &srt,
                     [[resource_table]] const DDGIResources &ddgi)
 {
@@ -151,7 +34,7 @@ void ray_trace_main([[global_invocation_id]] const uint3 global_id,
 
   /* Inactive probes only trace a minimal subset for reactivation checks. */
   if (probe_meta.w > 0.5f && ray_idx >= 32) {
-    imageStore(srt.ddgi_ray_hit_img, int2(ray_idx, probe_idx), float4(0.0f, 0.0f, 0.0f, max_ray_dist));
+    imageStore(out_probe.ddgi_ray_hit_img, int2(ray_idx, probe_idx), float4(0.0f, 0.0f, 0.0f, max_ray_dist));
     return;
   }
 
@@ -168,7 +51,7 @@ void ray_trace_main([[global_invocation_id]] const uint3 global_id,
   if (rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone) {
     /* Miss: NEVER sample World environment lighting; write 0 radiance + max_ray_dist. */
     imageStore(
-        srt.ddgi_ray_hit_img, int2(ray_idx, probe_idx), float4(0.0f, 0.0f, 0.0f, max_ray_dist));
+        out_probe.ddgi_ray_hit_img, int2(ray_idx, probe_idx), float4(0.0f, 0.0f, 0.0f, max_ray_dist));
     return;
   }
 
@@ -181,30 +64,47 @@ void ray_trace_main([[global_invocation_id]] const uint3 global_id,
   inst_id = min(inst_id, instance_count - 1u);
 
   uint4 instance = srt.instance_buf[inst_id];
-  float4 triangle = srt.tri_normal_buf[instance.x + prim_id];
-  DDGIMaterial mat = srt.material_buf[instance.y + min(uint(triangle.w), instance.z - 1u)];
+  /* Negatively scaled (mirrored) instances flip triangle winding in world space. */
+  if (instance.w != 0u) {
+    front_face = !front_face;
+  }
+  uint4 triangle = srt.tri_normal_buf[instance.x + prim_id];
+  DDGIMaterial mat = srt.material_buf[instance.y + min(triangle.w & 0xffffu, instance.z - 1u)];
   float roughness = mat.diffuse_and_roughness.w;
   float4 specular = mat.specular_f0_and_f90;
 
-  /* Transform the geometric normal with the inverse transpose for scaled instances. */
+  float3 geometric_normal = oct_decode(unpackSnorm4x8(triangle.w).zw);
+  float3 shading_normal = oct_decode(unpackSnorm2x16(triangle.x));
+  if (triangle.x != triangle.y || triangle.x != triangle.z) {
+    const float2 bary = rayQueryGetIntersectionBarycentrics(q, true);
+    const float3 n1 = oct_decode(unpackSnorm2x16(triangle.y));
+    const float3 n2 = oct_decode(unpackSnorm2x16(triangle.z));
+    shading_normal = (1.0f - bary.x - bary.y) * shading_normal + bary.x * n1 + bary.y * n2;
+  }
+
+  /* The inverse transpose preserves both normals under non-uniform instance scale. */
   float4x3 world_to_object = rayQueryGetIntersectionWorldToObject(q, true);
-  float3 world_normal = safe_normalize(float3(dot(world_to_object[0], triangle.xyz),
-                                              dot(world_to_object[1], triangle.xyz),
-                                              dot(world_to_object[2], triangle.xyz)));
-  /* Blender EEVEE materials are double-sided by default: always shade facing the incoming ray. */
-  if (dot(world_normal, ray_dir) > 0.0f) {
-    world_normal = -world_normal;
+  float3x3 normal_to_world = transpose(
+      float3x3(world_to_object[0], world_to_object[1], world_to_object[2]));
+  float3 Ng_hit = safe_normalize(normal_to_world * geometric_normal);
+  float3 N_hit = safe_normalize(normal_to_world * shading_normal);
+  /* Orient both normals to the face side seen by the incoming ray. */
+  if (dot(Ng_hit, ray_dir) > 0.0f) {
+    Ng_hit = -Ng_hit;
+    N_hit = -N_hit;
   }
 
   float3 P_hit = ray_origin + ray_dir * hit_t;
   float3 V_hit = -ray_dir;
+  N_hit = safe_normalize(N_hit + max(1e-4f - dot(N_hit, V_hit), 0.0f) * V_hit);
   int light_count = ddgi.ddgi_data.flags_and_frame.z;
-  float3 F = reflection_fresnel(specular, dot(world_normal, V_hit));
+  float3 F = reflection_fresnel(specular, dot(N_hit, V_hit));
   float3 diffuse = mat.diffuse_and_roughness.rgb * (1.0f - F);
 
   /* 1. Direct lighting from all scene lights (screen-independent) with shadow rayQuery. */
+  uint3 sample_seed = uint3(global_id.xy, uint(ddgi.ddgi_data.flags_and_frame.y) * 2u);
   float3 radiance = eval_direct_lights(
-      srt, light_count, P_hit, world_normal, V_hit, diffuse, specular, roughness);
+      srt, light_count, inst_id, P_hit, N_hit, Ng_hit, V_hit, diffuse, specular, roughness, sample_seed, 0);
 
   /* 2. Emissive surface contribution. */
   radiance += max(mat.emissive.rgb, float3(0.0f));
@@ -214,23 +114,32 @@ void ray_trace_main([[global_invocation_id]] const uint3 global_id,
   bool bounce_diffuse = any(greaterThan(diffuse, float3(1e-4f)));
   bool bounce_glossy = any(greaterThan(F, float3(1e-4f)));
   if (bounce_energy > 0.0f && (bounce_diffuse || bounce_glossy)) {
-    float3 reflection = bxdf_ggx_dominant_direction_reflection(world_normal, V_hit, roughness);
+    float3 reflection = bxdf_ggx_dominant_direction_reflection(N_hit, V_hit, roughness);
     ProbeRadiance previous = ddgi.sample_radiance(
-        P_hit, world_normal, V_hit, reflection, bounce_diffuse, bounce_glossy);
+        P_hit, N_hit, V_hit, reflection, bounce_diffuse, bounce_glossy);
     /* The same probe update propagates both lobes on subsequent updates. */
     radiance += (previous.diffuse * diffuse + previous.glossy * F) * bounce_energy;
   }
 
-  /* NaN / Inf guard and soft upper clamp to prevent firefly explosion. */
+  /* NaN / Inf guard and smooth luma soft-knee to suppress glossy sun-ray fireflies. */
   if (any(isnan(radiance)) || any(isinf(radiance))) {
     radiance = float3(0.0f);
   }
-  radiance = min(max(radiance, float3(0.0f)), float3(64.0f));
+  radiance = max(radiance, float3(0.0f));
+  float rad_luma = dot(radiance, float3(0.2126f, 0.7152f, 0.0722f));
+  constexpr float luma_knee = 16.0f;
+  constexpr float luma_max = 32.0f;
+  if (rad_luma > luma_knee) {
+    float compressed = luma_knee + (luma_max - luma_knee) *
+                                       ((rad_luma - luma_knee) /
+                                        ((rad_luma - luma_knee) + (luma_max - luma_knee)));
+    radiance *= (compressed / rad_luma);
+  }
 
   /* Encode backface hits with negative distance so classify/relocation can detect probes
    * trapped inside closed solid geometry while preserving double-sided bounce radiance. */
   float encoded_t = front_face ? hit_t : -hit_t;
-  imageStore(srt.ddgi_ray_hit_img, int2(ray_idx, probe_idx), float4(radiance, encoded_t));
+  imageStore(out_probe.ddgi_ray_hit_img, int2(ray_idx, probe_idx), float4(radiance, encoded_t));
 }
 
 }  // namespace eevee::ddgi

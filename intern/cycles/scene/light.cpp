@@ -481,6 +481,11 @@ void Light::copy_to_kernel(KernelLight *klight,
   klight->max_bounces = max_bounces;
   copy_v3_v3(klight->strength, strength);
   klight->use_caustics = use_caustics;
+  klight->pad = 0;
+  klight->blocker_offset = 0;
+  klight->blocker_count = 0;
+  klight->override_offset = 0;
+  klight->override_count = 0;
 }
 
 /* Light Manager */
@@ -1429,6 +1434,11 @@ void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
   int light_index = 0;
   int portal_index = kintegrator->num_lights;
 
+  vector<KernelLightBlocker> packed_blockers;
+  vector<float> packed_sdfs;
+  vector<KernelLightCollectionOverride> packed_overrides;
+  std::unordered_map<const vector<float> *, int> sdf_offsets;
+
   for (const Object *object : scene->objects) {
     if (!object->get_geometry()->is_light()) {
       continue;
@@ -1440,7 +1450,59 @@ void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
       portal_index++;
     }
     else if (light->is_enabled) {
-      light->copy_to_kernel(klights + light_index, scene, object);
+      KernelLight *klight = klights + light_index;
+      light->copy_to_kernel(klight, scene, object);
+
+      if (!object->light_blockers.empty()) {
+        klight->blocker_offset = int(packed_blockers.size());
+        klight->blocker_count = int(object->light_blockers.size());
+        for (const ObjectLightBlocker &b : object->light_blockers) {
+          KernelLightBlocker kb{};
+          kb.w2n_row0 = b.w2n_row0;
+          kb.w2n_row1 = b.w2n_row1;
+          kb.w2n_row2 = b.w2n_row2;
+          kb.intensity = b.intensity;
+          kb.softness = b.softness;
+          kb.shape = b.shape;
+          kb.flags = b.flags;
+          kb.sdf_offset = -1;
+          kb.sdf_res = 0;
+          kb.pad0 = 0;
+          kb.pad1 = 0;
+
+          if (b.shape == LIGHT_BLOCKER_SHAPE_MESH && b.sdf_data && !b.sdf_data->empty() &&
+              b.sdf_res > 1)
+          {
+            const auto it = sdf_offsets.find(b.sdf_data.get());
+            if (it != sdf_offsets.end()) {
+              kb.sdf_offset = it->second;
+            }
+            else {
+              const int new_offset = int(packed_sdfs.size());
+              sdf_offsets.emplace(b.sdf_data.get(), new_offset);
+              packed_sdfs.insert(packed_sdfs.end(), b.sdf_data->begin(), b.sdf_data->end());
+              kb.sdf_offset = new_offset;
+            }
+            kb.sdf_res = b.sdf_res;
+          }
+
+          packed_blockers.push_back(kb);
+        }
+      }
+
+      if (!object->light_collection_overrides.empty()) {
+        klight->override_offset = int(packed_overrides.size());
+        klight->override_count = int(object->light_collection_overrides.size());
+        for (const ObjectLightOverride &ov : object->light_collection_overrides) {
+          KernelLightCollectionOverride kov{};
+          kov.col_bit = ov.col_bit;
+          kov.intensity = ov.intensity;
+          kov.pad0 = 0;
+          kov.pad1 = 0;
+          packed_overrides.push_back(kov);
+        }
+      }
+
       light_index++;
     }
   }
@@ -1448,6 +1510,25 @@ void LightManager::device_update_lights(DeviceScene *dscene, Scene *scene)
   LOG_INFO << "Number of lights sent to the device: " << kintegrator->num_lights;
 
   dscene->lights.copy_to_device();
+
+  if (!packed_blockers.empty()) {
+    KernelLightBlocker *dst = dscene->light_blockers.alloc(packed_blockers.size());
+    memcpy(dst, packed_blockers.data(), packed_blockers.size() * sizeof(KernelLightBlocker));
+    dscene->light_blockers.copy_to_device();
+  }
+  if (!packed_sdfs.empty()) {
+    float *dst = dscene->light_blocker_sdfs.alloc(packed_sdfs.size());
+    memcpy(dst, packed_sdfs.data(), packed_sdfs.size() * sizeof(float));
+    dscene->light_blocker_sdfs.copy_to_device();
+  }
+  if (!packed_overrides.empty()) {
+    KernelLightCollectionOverride *dst = dscene->light_collection_overrides.alloc(
+        packed_overrides.size());
+    memcpy(dst,
+           packed_overrides.data(),
+           packed_overrides.size() * sizeof(KernelLightCollectionOverride));
+    dscene->light_collection_overrides.copy_to_device();
+  }
 }
 
 void LightManager::device_update(Device *device,
@@ -1513,6 +1594,9 @@ void LightManager::device_free(Device * /*unused*/,
 
   dscene->light_distribution.free();
   dscene->lights.free();
+  dscene->light_blockers.free();
+  dscene->light_blocker_sdfs.free();
+  dscene->light_collection_overrides.free();
   if (free_background) {
     dscene->light_background_marginal_cdf.free();
     dscene->light_background_conditional_cdf.free();

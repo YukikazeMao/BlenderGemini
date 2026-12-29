@@ -52,6 +52,17 @@ struct ShadowRenderData {
     return uintBitsToFloat(texelFetch(shadow_atlas_tx, int3(int2(texel), int(tile.page.z)), 0).r);
   }
 
+  float punctual_depth(LightData light, float3 face_pos, int face_id) const
+  {
+    if (shadow_focus_contains(light, face_pos, face_id)) {
+      float depth = read_depth(shadow_focus_coordinates(light, face_pos));
+      if (depth != -1.0f) {
+        return depth;
+      }
+    }
+    return read_depth(shadow_punctual_coordinates(light, face_pos, face_id));
+  }
+
   float punctual_sample_get(LightData light, float3 P) const
   {
     float3 shadow_position = light.local.local.shadow_position;
@@ -59,9 +70,7 @@ struct ShadowRenderData {
     lP -= shadow_position;
     int face_id = shadow_punctual_face_index_get(lP);
     lP = shadow_punctual_local_position_to_face_local(face_id, lP);
-    ShadowCoordinates coord = shadow_punctual_coordinates(light, lP, face_id);
-
-    float radial_dist = read_depth(coord);
+    float radial_dist = punctual_depth(light, lP, face_id);
     if (radial_dist == -1.0f) {
       return 1e10f;
     }

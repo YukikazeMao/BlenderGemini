@@ -169,7 +169,8 @@ struct [[host_shared]] ShadowStatistics {
   int page_allocated_count;
   int page_rendered_count;
   int view_needed_count;
-  int _pad0;
+  /** Peak across previous updates in this buffer. Offline renders use a fresh buffer per view. */
+  int peak_page_used_count;
   int _pad1;
   int _pad2;
 };

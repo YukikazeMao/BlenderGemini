@@ -33,6 +33,8 @@ struct Resources {
   [[sampler(8)]] sampler2D weight_fg_tx;
   [[sampler(9)]] sampler2D weight_hole_fill_tx;
   [[sampler(10)]] sampler2D stable_color_tx;
+  [[sampler(11)]] sampler2D scatter_bg_tx;
+  [[sampler(12)]] sampler2D scatter_fg_tx;
 
   [[image(2, write, SFLOAT_16_16_16_16)]] image2D out_color_img;
 
@@ -110,6 +112,45 @@ struct Resources {
   }
 };
 
+/* Conservative edge steepening on the isolated linear scatter layer. Each
+ * pair evaluates the same stencil in reverse, so its RGB transfers cancel.
+ * Require a monotone ramp on both sides to leave flat interiors, extrema
+ * and already sharp steps alone. Limit outflow to a quarter per direction. */
+float3 dof_reconstruct_scatter(sampler2D highlights, int2 p, int2 extent, float sharpness)
+{
+  if (any(greaterThanEqual(p, extent))) {
+    return float3(0.0f);
+  }
+  float3 center = texelFetch(highlights, p, 0).rgb;
+  if (sharpness <= 0.0f || reduce_max(center) <= 0.0f) {
+    return center;
+  }
+
+  float3 correction = float3(0.0f);
+  const int2 directions[4] = {int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2)};
+  for (int i = 0; i < 4; i++) {
+    int2 d = directions[i];
+    int2 q = p + d;
+    if (any(lessThan(q, int2(0))) || any(greaterThanEqual(q, extent))) {
+      continue;
+    }
+    float3 other = texelFetch(highlights, q, 0).rgb;
+    float3 delta = center - other;
+    float contrast = reduce_max(abs(delta)) / max(reduce_max(max(center, other)), 1e-6f);
+    if (contrast <= 0.12f) {
+      continue;
+    }
+    float3 outer_p = texelFetch(highlights, clamp(p - d, int2(0), extent - 1), 0).rgb;
+    float3 outer_q = texelFetch(highlights, clamp(q + d, int2(0), extent - 1), 0).rgb;
+    float3 direction = sign(delta);
+    float3 slope = min((outer_p - center) * direction, (other - outer_q) * direction);
+    float3 limit = min(0.24f * min(center, other), 0.5f * abs(delta));
+    float3 transfer = max(float3(0.0f), min(limit, 0.65f * slope));
+    correction += direction * transfer * smoothstep(0.12f, 0.45f, contrast);
+  }
+  return center + sharpness * correction;
+}
+
 [[compute, local_size(DOF_RESOLVE_GROUP_SIZE, DOF_RESOLVE_GROUP_SIZE)]]
 void comp_main([[resource_table]] Resources &srt,
                [[resource_table]] const draw::View &views,
@@ -167,6 +208,12 @@ void comp_main([[resource_table]] Resources &srt,
 
   if (!no_background_pass && prediction.do_background) {
     layer_color = textureLod(srt.color_bg_tx, uv_halfres, 0.0f);
+    if (accum.dof_buf.use_bokeh_full_resolution != 0) {
+      layer_color.rgb += dof_reconstruct_scatter(srt.scatter_bg_tx,
+                                                 int2(global_id.xy),
+                                                 textureSize(srt.color_tx, 0).xy,
+                                                 accum.dof_buf.bokeh_edge_sharpness);
+    }
     layer_weight = textureLod(srt.weight_bg_tx, uv_halfres, 0.0f).r;
     if (srt.do_debug_color) {
       layer_color.rgb *= background_color;
@@ -229,12 +276,28 @@ void comp_main([[resource_table]] Resources &srt,
 
   if (!no_foreground_pass && prediction.do_foreground) {
     layer_color = textureLod(srt.color_fg_tx, uv_halfres, 0.0f);
+    if (accum.dof_buf.use_bokeh_full_resolution != 0) {
+      layer_color.rgb += dof_reconstruct_scatter(srt.scatter_fg_tx,
+                                                 int2(global_id.xy),
+                                                 textureSize(srt.color_tx, 0).xy,
+                                                 accum.dof_buf.bokeh_edge_sharpness);
+    }
     layer_weight = textureLod(srt.weight_fg_tx, uv_halfres, 0.0f).r;
     if (srt.do_debug_color) {
       layer_color.rgb *= foreground_color;
     }
     /* Composite foreground. */
     out_color = out_color * (1.0f - layer_weight) + layer_color;
+  }
+
+  /* A full-res foreground sprite can exist without a half-res gather tile. */
+  if (!no_foreground_pass && !prediction.do_foreground &&
+      accum.dof_buf.use_bokeh_full_resolution != 0)
+  {
+    out_color.rgb += dof_reconstruct_scatter(srt.scatter_fg_tx,
+                                                 int2(global_id.xy),
+                                                 textureSize(srt.color_tx, 0).xy,
+                                                 accum.dof_buf.bokeh_edge_sharpness);
   }
 
   /* Fix float precision issue in alpha compositing. */
@@ -244,6 +307,17 @@ void comp_main([[resource_table]] Resources &srt,
 
   if (debug_resolve_perf && prediction.do_slight_focus) {
     out_color.rgb *= float3(1.0f, 0.1f, 0.1f);
+  }
+
+  /* Tint the resolved scene, retaining premultiplied coverage and the actual blur. */
+  if (accum.dof_buf.show_focus_range != 0) {
+    float raw_depth = reverse_z::read(textureLod(srt.depth_tx, uv, 0.0f).r);
+    float coc = dof_coc_from_depth(views, accum.dof_buf, uv, raw_depth);
+    float3 tint = (abs(coc) <= 0.5f) ? float3(0.0f, 1.0f, 0.0f) :
+                  ((coc < 0.0f) ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f));
+    /* EEVEE stores transmittance until the film pass. */
+    float opacity = saturate(1.0f - out_color.a);
+    out_color.rgb = mix(out_color.rgb, tint * opacity, 0.5f);
   }
 
   imageStore(srt.out_color_img, int2(global_id.xy), out_color);

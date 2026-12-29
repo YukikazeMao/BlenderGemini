@@ -290,6 +290,12 @@ void operatortypes_object()
 
   WM_operatortype_append(OBJECT_OT_light_linking_unlink_from_collection);
 
+  WM_operatortype_append(OBJECT_OT_light_blocker_add);
+  WM_operatortype_append(OBJECT_OT_light_blocker_new_mesh);
+  WM_operatortype_append(OBJECT_OT_light_blocker_remove);
+  WM_operatortype_append(OBJECT_OT_light_collection_override_add);
+  WM_operatortype_append(OBJECT_OT_light_collection_override_remove);
+
   /* Custom cameras. */
   WM_operatortype_append(OBJECT_OT_camera_custom_update);
 

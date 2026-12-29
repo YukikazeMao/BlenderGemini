@@ -120,12 +120,13 @@ class Camera {
   /** Just for tracking camera changes, use Instance::camera_orig_object for data access. */
   Object *last_camera_object_ = nullptr;
   bool camera_changed_ = false;
+  bool has_brown_conrady_ = false;
 
  public:
   Camera(Instance &inst, CameraData &data) : inst_(inst), data_(data) {};
   ~Camera() {};
 
-  void init();
+  void init(const int2 &film_extent = int2(0));
   void sync();
 
   /**
@@ -179,6 +180,10 @@ class Camera {
   bool camera_changed() const
   {
     return camera_changed_;
+  }
+  bool has_brown_conrady() const
+  {
+    return has_brown_conrady_;
   }
 
  private:

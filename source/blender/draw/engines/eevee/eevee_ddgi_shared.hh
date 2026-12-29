@@ -25,11 +25,17 @@ static constexpr int DDGI_FLAG_ENABLED = (1 << 0);
 static constexpr int DDGI_FLAG_RELOCATION = (1 << 1);
 static constexpr int DDGI_FLAG_CLASSIFICATION = (1 << 2);
 static constexpr int DDGI_FLAG_DEBUG_PROBES = (1 << 3);
+static constexpr int DDGI_FLAG_FIRST_FRAME = (1 << 4);
 
 static constexpr int DDGI_LIGHT_TYPE_POINT = 0;
 static constexpr int DDGI_LIGHT_TYPE_SUN = 1;
 static constexpr int DDGI_LIGHT_TYPE_SPOT = 2;
 static constexpr int DDGI_LIGHT_TYPE_AREA = 3;
+
+static constexpr int DDGI_PROC_COOKIE_RES = 256;
+static constexpr int DDGI_PROC_COOKIE_MAX_LAYERS = 16;
+/** Layer indices [0..15] sample EEVEE cookie_atlas_tx_; [16..31] sample DDGI proc_cookie_tx_. */
+static constexpr int DDGI_PROC_COOKIE_LAYER_OFFSET = 16;
 
 struct [[host_shared]] DDGIVolumeData {
   /** World space to DDGI volume local space [-1, 1] or [0, size]. */
@@ -44,9 +50,9 @@ struct [[host_shared]] DDGIVolumeData {
   int4 probe_counts_and_rays;
   /** x: DDGI_FLAG_*, y: frame_index, z: light_count, w: instance_count */
   int4 flags_and_frame;
-  /** x: hysteresis (0.97), y: irradiance_gamma (5.0), z: max_ray_dist, w: backface_threshold (0.25) */
+  /** x: hysteresis, y: irradiance encoding gamma, z: max ray distance, w: backface threshold. */
   float4 params;
-  /** x: global_intensity * volume_scale, y: bounce_energy (0.9), z: volume_half_extent_min, w: 0 */
+  /** x: global_intensity * volume_scale, y: bounce_energy (0.9), z: max_probe_dist, w: min_spacing_world */
   float4 intensity_and_bounce;
   /** Unit random rotation quaternion per frame (xyzw). */
   float4 random_rotation_quat;
@@ -62,13 +68,51 @@ struct [[host_shared]] DDGIMaterial {
 };
 
 struct [[host_shared]] DDGILight {
-  /** xyz: world position (or direction for Sun), w: light_type (DDGI_LIGHT_TYPE_*) */
+  /** xyz: local light world position, w: light type (DDGI_LIGHT_TYPE_*). */
   float4 position_and_type;
   /** xyz: light color times intensity, w: diffuse factor. */
   float4 color_and_diffuse;
   /** xyz: world forward direction (Spot / Area / Sun), w: spot_cos_outer */
   float4 direction_and_spot_outer;
-  /** x: spot cosine inner, y: squared minimum distance, z: specular factor, w: shadow enabled. */
+  /** x: spot inner or Sun half-angle cosine, y: squared minimum distance,
+   * z: specular factor, w: shadow enabled. */
+  float4 extra;
+  /** xyz: normalized light world X axis,
+   * w: spot_tan (Spot) / area.size.x (Area) / sun_half_extent (Sun proc). */
+  float4 x_axis_and_param;
+  /** xyz: normalized light world Y axis, w: area.size.y (Area). */
+  float4 y_axis_and_param;
+  /** x: scale, y: blend_strength, z: softness,
+   * w: cookie_layer (-1=none, 0..15=cookie_tx, 16..31=proc_cookie_tx). */
+  float4 gobo_params0;
+  /** xyz: mapping offset (or xy: sun_origin_xy for Sun proc), w: uintBitsToFloat(style_flag). */
+  float4 gobo_tex_offset;
+  /** xyz: mapping rotation, w: unused. */
+  float4 gobo_tex_rot;
+  /** xyz: mapping scale, w: tc_mode (0=default, 1=Gen, 2=Normal, 3=UV, 4=Object, 7=Refl). */
+  float4 gobo_tex_scale;
+  /** x: blocker_offset, y: blocker_count, z: override_offset, w: override_count. */
+  uint4 blocker_and_override;
+};
+
+struct [[host_shared]] DDGIProcGoboParams {
+  /** xyz: normalized light world X axis, w: light_type (DDGI_LIGHT_TYPE_*). */
+  float4 x_axis_and_type;
+  /** xyz: normalized light world Y axis, w: spot_tan (Spot) / sun_half_extent (Sun). */
+  float4 y_axis_and_param;
+  /** xyz: normalized light world Z axis (= -forward), w: style_mode (LIGHT_STYLE_*). */
+  float4 z_axis_and_mode;
+  /** x: scale, y: blend_strength, z: softness, w: coverage. */
+  float4 style_params0;
+  /** x: phase, y: dispersion, z: uintBitsToFloat(style_flag), w: unused. */
+  float4 style_params1;
+  /** xyz: mapping offset, w: tc_mode. */
+  float4 tex_offset_and_tc;
+  /** xyz: mapping rotation, w: sun_origin.x. */
+  float4 tex_rot_and_sun_x;
+  /** xyz: mapping scale, w: sun_origin.y. */
+  float4 tex_scale_and_sun_y;
+  /** x: sun_origin.z, yzw: unused. */
   float4 extra;
 };
 
@@ -76,5 +120,6 @@ struct [[host_shared]] DDGILight {
 BLI_STATIC_ASSERT_ALIGN(DDGIVolumeData, 16)
 BLI_STATIC_ASSERT_ALIGN(DDGIMaterial, 16)
 BLI_STATIC_ASSERT_ALIGN(DDGILight, 16)
+BLI_STATIC_ASSERT_ALIGN(DDGIProcGoboParams, 16)
 }  // namespace blender::eevee
 #endif

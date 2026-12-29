@@ -716,7 +716,7 @@ static void do_merge_tile(
   }
 }
 
-void render_result_merge(RenderResult *rr, RenderResult *rrpart)
+void render_result_merge(RenderResult *rr, RenderResult *rrpart, bool share_full_frame)
 {
   rcti tile_region;
   BLI_rcti_init(&tile_region,
@@ -733,6 +733,21 @@ void render_result_merge(RenderResult *rr, RenderResult *rrpart)
       for (RenderPass *rpass = rl.passes.first(), *rpassp = rlp->passes.first(); rpass && rpassp;
            rpass = rpass->next)
       {
+        if (share_full_frame && rpassp->ibuf && rpassp->ibuf->float_data() &&
+            rpassp->ibuf->float_buffer.sharing_info && rpassp->channels == rpass->channels &&
+            STREQ(rpassp->fullname, rpass->fullname))
+        {
+          ImBuf *dst = RE_RenderPassEnsureImBuf(rpass);
+          copy_v2_v2_db(dst->ppm, rr->ppm);
+          dst->float_buffer = rpassp->ibuf->float_buffer;
+          IMB_partial_update_mark_full(dst);
+          rpassp = rpassp->next;
+          continue;
+        }
+        if (share_full_frame && rpassp->ibuf && rpassp->ibuf->float_data() &&
+            STREQ(rpassp->fullname, rpass->fullname)) {
+          render_layer_allocate_pass(rr, rpass);
+        }
         /* For save buffers, skip any passes that are only saved to disk. */
         if (rpass->ibuf == nullptr || rpassp->ibuf == nullptr) {
           continue;

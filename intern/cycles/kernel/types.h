@@ -1519,6 +1519,9 @@ struct KernelObject {
   uint receiver_light_set;
   uint64_t shadow_set_membership;
   uint blocker_shadow_set;
+  uint64_t light_override_collection_mask;
+  uint pad_override0;
+  uint pad_override1;
 };
 static_assert_align(KernelObject, 16);
 
@@ -1573,6 +1576,41 @@ struct KernelSunLight {
   float pad[3];
 };
 
+enum LightBlockerShapeType {
+  LIGHT_BLOCKER_SHAPE_MESH = 0,
+  LIGHT_BLOCKER_SHAPE_BOX = 1,
+  LIGHT_BLOCKER_SHAPE_SPHERE = 2,
+  LIGHT_BLOCKER_SHAPE_CYLINDER = 3,
+};
+
+enum LightBlockerFlagType {
+  LIGHT_BLOCKER_FLAG_INVERT = (1 << 0),
+};
+
+struct KernelLightBlocker {
+  /* Row-major 3x4 world-to-normalized-bounds affine transform (maps AABB to [-1, 1]^3). */
+  float4 w2n_row0;
+  float4 w2n_row1;
+  float4 w2n_row2;
+  float intensity;
+  float softness;
+  int shape;
+  int flags;
+  int sdf_offset;
+  int sdf_res;
+  int pad0;
+  int pad1;
+};
+static_assert_align(KernelLightBlocker, 16);
+
+struct KernelLightCollectionOverride {
+  uint col_bit;
+  float intensity;
+  uint pad0;
+  uint pad1;
+};
+static_assert_align(KernelLightCollectionOverride, 16);
+
 struct KernelLight {
   int type;
   packed_float3 co;
@@ -1582,6 +1620,10 @@ struct KernelLight {
   float strength[3];
   int use_caustics;
   int pad;
+  int blocker_offset;
+  int blocker_count;
+  int override_offset;
+  int override_count;
   union {
     KernelSpotLight spot;
     KernelAreaLight area;

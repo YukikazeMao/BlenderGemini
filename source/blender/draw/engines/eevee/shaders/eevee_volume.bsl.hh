@@ -12,6 +12,7 @@
 #include "eevee_light_eval.bsl.hh" /* IWYU pragma: export */
 #include "eevee_light_lib.bsl.hh"
 #include "eevee_light_shared.hh"
+#include "eevee_light_blocker_lib.bsl.hh"
 #include "eevee_light_style_lib.bsl.hh"
 #include "eevee_lightprobe_volume.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
@@ -117,6 +118,7 @@ struct Scatter {
   [[resource_table]] LightRenderData light_data;
   [[resource_table]] ShadowRenderData shadow_data;
   [[resource_table]] LightprobeVolumeRenderData lightprobe_volume_data;
+  [[resource_table]] eevee::light::LightBlockerVolumeResources light_blocker_data;
 
   [[sampler(0)]] sampler3D scattering_history_tx;
   [[sampler(1)]] sampler3D extinction_history_tx;
@@ -166,6 +168,27 @@ struct LightEvalCtx {
       return float3(0);
     }
 
+    float blocker_fac = srt.light_blocker_data.eval_blocker_list(
+        light.blocker_and_override.x, light.blocker_and_override.y, P);
+    if (blocker_fac <= 1e-6f) {
+      return float3(0);
+    }
+    attenuation *= blocker_fac;
+
+    float vol_contrast = clamp(light.volume_contrast(), 0.0f, 4.0f);
+    if (vol_contrast > 1e-4f) {
+      /* Trim dim peripheral cone/blocker haze while keeping core shafts bright.
+       * When a cookie/gobo style is active, keep cone shaping gentler so off-axis shafts survive. */
+      float cone_scale = (light.style_mode != LIGHT_STYLE_NONE) ? 0.5f : 1.0f;
+      float cone_cut = clamp(vol_contrast * 0.25f * cone_scale, 0.0f, 0.75f);
+      float cone_gamma = 1.0f + vol_contrast * 1.4f * cone_scale;
+      float atten_norm = max(saturate(attenuation) - cone_cut, 0.0f) / max(1.0f - cone_cut, 0.08f);
+      attenuation = pow(atten_norm, cone_gamma);
+      if (attenuation < LIGHT_ATTENUATION_THRESHOLD) {
+        return float3(0);
+      }
+    }
+
     float visibility = attenuation;
     if (light.tilemap_index != LIGHT_NO_SHADOW) {
       float delta = srd.shadow_sample(is_directional, light, P);
@@ -178,12 +201,32 @@ struct LightEvalCtx {
       return float3(0);
     }
 
-    float3 Li = volume_light(light, is_directional, lv) *
-                eevee::light::light_style_color(light, P, lv, srt.cookie_tx) * visibility;
+    float3 style_col = eevee::light::light_style_color(light, P, lv, srt.cookie_tx);
+    if (vol_contrast > 1e-4f && light.style_mode != LIGHT_STYLE_NONE) {
+      /* Carve crisp Godray shafts out of projected Gobo / cookie / light-shader patterns by
+       * cutting low-luminance haze to zero while boosting surviving peak shafts to stay vivid. */
+      float style_luma = dot(style_col, float3(0.2126f, 0.7152f, 0.0722f));
+      if (style_luma <= 1e-5f) {
+        return float3(0);
+      }
+      float cut = clamp(vol_contrast * 0.62f, 0.0f, 0.92f);
+      float gamma = 1.0f + vol_contrast * 3.5f;
+      float peak_boost = 1.0f + min(vol_contrast, 2.0f);
+      float luma_unit = saturate(style_luma);
+      float norm = max(luma_unit - cut, 0.0f) / max(1.0f - cut, 0.05f);
+      float shaped_unit = pow(norm, gamma) * peak_boost;
+      style_col *= (shaped_unit / max(luma_unit, 1e-5f));
+    }
+
+    float3 Li = volume_light(light, is_directional, lv) * style_col * visibility;
 
     if (srt.constants.use_volume_light) [[static_branch]] {
       if (light.tilemap_index != LIGHT_NO_SHADOW) {
-        Li *= volume_shadow(uni, views.get(0), light, is_directional, P, lv, srt.extinction_tx);
+        float3 vshadow = volume_shadow(uni, views.get(0), light, is_directional, P, lv, srt.extinction_tx);
+        if (vol_contrast > 1e-4f) {
+          vshadow = pow(saturate(vshadow), float3(1.0f + vol_contrast * 0.75f));
+        }
+        Li *= vshadow;
       }
     }
 

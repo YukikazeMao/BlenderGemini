@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "BLI_math_vector.hh"
@@ -100,7 +101,29 @@ class Film {
   /** Denoising depth accumulation texture. Separated because using a different format. */
   Texture denoising_depth_tx_;
 
+  /* OIDN outputs are presentation-only. Never write them back to Film history. */
+  struct OIDNState;
+  std::shared_ptr<OIDNState> oidn_;
+  Texture oidn_filtered_tx_;
+  Texture oidn_combined_tx_;
+  bool oidn_output_valid_ = false;
+  gpu::Texture *pre_dlaa_tx_ = nullptr;
+  bool denoise_lighting(View &view, uint64_t samples);
+
+  /** NVIDIA DLAA native-resolution temporal anti-aliasing textures and session handle. */
+  Texture dlaa_color_tx_;
+  Texture dlaa_depth_tx_;
+  Texture dlaa_mv_tx_;
+  Texture dlaa_output_tx_;
+  void *dlaa_handle_ = nullptr;
+  bool use_dlaa_ = false;
+  bool dlaa_history_valid_ = false;
+  bool dlaa_output_valid_ = false;
+  gpu::Texture *display_combined_tx_ = nullptr;
+
   PassSimple accumulate_ps_ = {"Film.Accumulate"};
+  PassSimple dlaa_prep_ps_ = {"Film.DLAA.Prep"};
+  PassSimple dlaa_resolve_ps_ = {"Film.DLAA.Resolve"};
   PassSimple copy_ps_ = {"Film.Copy"};
   PassSimple cryptomatte_post_ps_ = {"Film.Cryptomatte.Post"};
 
@@ -120,7 +143,14 @@ class Film {
 
  public:
   Film(Instance &inst, FilmData &data) : inst_(inst), data_(data) {};
-  ~Film() {};
+  ~Film();
+
+  static void free_oidn_cache();
+
+  bool oidn_enabled() const
+  {
+    return data_.oidn_id >= 0;
+  }
 
   void init(const int2 &full_extent, const rcti *output_rect);
 
@@ -130,6 +160,9 @@ class Film {
   void invalidate_history()
   {
     data_.use_history = false;
+    oidn_output_valid_ = false;
+    dlaa_history_valid_ = false;
+    dlaa_output_valid_ = false;
   }
 
   const FilmData &get_data()

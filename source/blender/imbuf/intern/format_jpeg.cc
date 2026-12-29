@@ -687,7 +687,11 @@ static void write_jpeg(jpeg_compress_struct *cinfo, ImBuf *ibuf)
   /* Write ICC profile if there is one associated with the colorspace.
    * Our profiles are only valid for RGB channels. */
   const ColorSpace *colorspace = ibuf->byte_buffer.colorspace;
-  if (colorspace && cinfo->in_color_space == JCS_RGB) {
+  bool is_rgb = cinfo->in_color_space == JCS_RGB;
+#ifdef JCS_EXTENSIONS
+  is_rgb |= cinfo->in_color_space == JCS_EXT_RGBX;
+#endif
+  if (colorspace && is_rgb) {
     Vector<char> icc_profile = IMB_colormanagement_space_to_icc_profile(colorspace);
     if (!icc_profile.is_empty()) {
       icc_profile.prepend({'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', 0, 0, 1});
@@ -697,6 +701,18 @@ static void write_jpeg(jpeg_compress_struct *cinfo, ImBuf *ibuf)
                         icc_profile.size());
     }
   }
+
+#ifdef JCS_EXTENSIONS
+  /* libjpeg-turbo can consume the native four-byte pixels and ignore alpha. */
+  if (cinfo->in_color_space == JCS_EXT_RGBX) {
+    for (int row = ibuf->y - 1; row >= 0; row--) {
+      JSAMPROW pixels = const_cast<JSAMPROW>(ibuf->byte_data() + size_t(row) * ibuf->x * 4);
+      jpeg_write_scanlines(cinfo, &pixels, 1);
+    }
+    jpeg_finish_compress(cinfo);
+    return;
+  }
+#endif
 
   row_pointer[0] = MEM_new_array_uninitialized<std::remove_pointer_t<JSAMPROW>>(
       size_t(cinfo->input_components) * size_t(cinfo->image_width), "jpeg row_pointer");
@@ -795,6 +811,12 @@ static int init_jpeg(FILE *outfile, jpeg_compress_struct *cinfo, ImBuf *ibuf)
       /* do nothing */
       break;
   }
+#ifdef JCS_EXTENSIONS
+  if (cinfo->in_color_space == JCS_RGB) {
+    cinfo->in_color_space = JCS_EXT_RGBX;
+    cinfo->input_components = 4;
+  }
+#endif
   jpeg_set_defaults(cinfo);
 
   /* own settings */

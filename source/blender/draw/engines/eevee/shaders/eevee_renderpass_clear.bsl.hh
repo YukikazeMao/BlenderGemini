@@ -38,6 +38,11 @@ void renderpass_clear_frag([[resource_table]] CryptomatteOutput &cryptomatte,
   /* Clear Render Buffers. */
   render_passes.clear_aovs(uni, texel);
   float4 clear_color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  int oidn_id = uni.uniform_buf.render_pass.oidn_id;
+  if (oidn_id >= 0) {
+    render_passes.store_color(texel, oidn_id, float4(0.0f));
+    render_passes.store_color(texel, oidn_id + 1, float4(0.0f));
+  }
   render_passes.store_color(texel, uni.uniform_buf.render_pass.environment_id, clear_color);
   render_passes.store_color(texel, uni.uniform_buf.render_pass.normal_id, clear_color);
   render_passes.store_color(texel, uni.uniform_buf.render_pass.position_id, clear_color);

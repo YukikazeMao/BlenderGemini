@@ -115,6 +115,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
      * other shaders compilation. */
     const eShaderType shader_list[] = {
         DEFERRED_LIGHT_TRIPLE,
+        DEFERRED_SHADOW_FILTER,
         DEFERRED_LIGHT_SINGLE,
         DEFERRED_LIGHT_DOUBLE,
         DEFERRED_COMBINE,
@@ -132,6 +133,9 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        FILM_COMP,
                                        FILM_COMP_PANORAMIC,
                                        FILM_CRYPTOMATTE_POST,
+                                       FILM_OIDN_COMBINE,
+                                       FILM_DLAA_PREP,
+                                       FILM_DLAA_RESOLVE,
                                        FILM_FRAG,
                                        FILM_PASS_CONVERT_COMBINED,
                                        FILM_PASS_CONVERT_DEPTH,
@@ -344,6 +348,12 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_film_comp_panoramic";
     case FILM_CRYPTOMATTE_POST:
       return "eevee_film_cryptomatte_post";
+    case FILM_OIDN_COMBINE:
+      return "eevee_film_oidn_combine";
+    case FILM_DLAA_PREP:
+      return "eevee_film_dlaa_prep";
+    case FILM_DLAA_RESOLVE:
+      return "eevee_film_dlaa_resolve";
     case FILM_FRAG:
       return "eevee_film_frag";
     case FILM_PASS_CONVERT_COMBINED:
@@ -362,6 +372,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_deferred_light_single";
     case DEFERRED_LIGHT_DOUBLE:
       return "eevee_deferred_light_double";
+    case DEFERRED_SHADOW_FILTER:
+      return "eevee_deferred_shadow_filter";
     case DEFERRED_LIGHT_TRIPLE:
       return "eevee_deferred_light_triple";
     case DEFERRED_AOV_CLEAR:
@@ -478,6 +490,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_trace_fallback";
     case RAY_TRACE_PLANAR:
       return "eevee_ray_trace_planar";
+    case RAY_HWRT_COMPACT:
+      return "eevee_hwrt_compact";
+    case RAY_HWRT_TRACE:
+      return "eevee_hwrt_trace";
     case RAY_TRACE_SCREEN:
       return "eevee_ray_trace_screen";
     case RAY_TILE_CLASSIFY:
@@ -504,6 +520,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_vbao_temporal";
     case VBAO_RESOLVE:
       return "eevee_vbao_resolve";
+    case DDGI_GOBO_BAKE:
+      return "eevee_ddgi_gobo_bake";
     case DDGI_RAY_TRACE:
       return "eevee_ddgi_ray_trace";
     case DDGI_CLASSIFY:
@@ -1167,8 +1185,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
                               "gbuffer_has_subsurface",
                               GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE));
     info.compilation_constant(gpu::shader::Type::bool_t,
-                              "gbuffer_use_rt_thickness",
-                              GPU_material_flag_get(gpumat, GPU_MATFLAG_SUBSURFACE_RT_THICKNESS));
+                              "gbuffer_explicit_thickness",
+                              !codegen.thickness.empty());
     info.compilation_constant(gpu::shader::Type::bool_t,
                               "gbuffer_has_translucent",
                               GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSLUCENT));

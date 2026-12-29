@@ -124,6 +124,7 @@ class Instance : public DrawEngine {
   ShadowModule shadows;
   LightModule lights;
   AmbientOcclusion ambient_occlusion;
+  RTSceneModule rt_scene;
   DDGIModule ddgi;
   RTThicknessModule rt_thickness;
   VBAOModule vbao;
@@ -217,6 +218,7 @@ class Instance : public DrawEngine {
         shadows(*this, uniform_data.data.shadow),
         lights(*this),
         ambient_occlusion(*this, uniform_data.data.ao),
+        rt_scene(*this),
         ddgi(*this),
         rt_thickness(*this),
         vbao(*this),

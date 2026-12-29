@@ -164,7 +164,111 @@ static float panoramic_front_face_extent_get(const CameraData &cam)
   }
 }
 
+struct BrownConradyPointEval {
+  float out_x;
+  float out_y;
+  float radial;
+  float dxd_dx;
+  float dyd_dy;
+  float det;
+};
+
+static inline BrownConradyPointEval brown_conrady_eval_point(const float px,
+                                                             const float py,
+                                                             const float aspect_over_squeeze,
+                                                             const float inv_aspect_over_squeeze,
+                                                             const float k1,
+                                                             const float k2,
+                                                             const float k3,
+                                                             const float p1,
+                                                             const float p2)
+{
+  const float x = px * aspect_over_squeeze;
+  const float y = py;
+  const float x2 = x * x;
+  const float y2 = y * y;
+  const float r2 = x2 + y2;
+  const float r4 = r2 * r2;
+  const float r6 = r4 * r2;
+
+  const float radial = 1.0f + k1 * r2 + k2 * r4 + k3 * r6;
+  const float drad_dr2 = k1 + 2.0f * k2 * r2 + 3.0f * k3 * r4;
+
+  const float xy = x * y;
+  const float xd = x * radial + 2.0f * p1 * xy + p2 * (r2 + 2.0f * x2);
+  const float yd = y * radial + p1 * (r2 + 2.0f * y2) + 2.0f * p2 * xy;
+
+  const float dxd_dx = radial + 2.0f * x2 * drad_dr2 + 2.0f * p1 * y + 6.0f * p2 * x;
+  const float dxd_dy = 2.0f * xy * drad_dr2 + 2.0f * p1 * x + 2.0f * p2 * y;
+  const float dyd_dy = radial + 2.0f * y2 * drad_dr2 + 6.0f * p1 * y + 2.0f * p2 * x;
+  const float det = dxd_dx * dyd_dy - dxd_dy * dxd_dy;
+
+  return {xd * inv_aspect_over_squeeze, yd, radial, dxd_dx, dyd_dy, det};
+}
+
+static bool brown_conrady_fits_bounds(const float scale,
+                                      const float aspect_over_squeeze,
+                                      const float inv_aspect_over_squeeze,
+                                      const float k1,
+                                      const float k2,
+                                      const float k3,
+                                      const float p1,
+                                      const float p2,
+                                      const float limit_x,
+                                      const float limit_y)
+{
+  auto point_ok = [&](const float px, const float py) -> bool {
+    const BrownConradyPointEval ev = brown_conrady_eval_point(
+        px, py, aspect_over_squeeze, inv_aspect_over_squeeze, k1, k2, k3, p1, p2);
+    return (math::abs(ev.out_x) <= limit_x) && (math::abs(ev.out_y) <= limit_y) &&
+           (ev.radial > 0.05f) && (ev.dxd_dx > 0.02f) && (ev.dyd_dy > 0.02f) && (ev.det > 0.02f);
+  };
+
+  /* Fast reject on the 4 corners and 4 edge midpoints. */
+  const float corner_pts[8][2] = {
+      {scale, scale},
+      {scale, -scale},
+      {-scale, scale},
+      {-scale, -scale},
+      {scale, 0.0f},
+      {-scale, 0.0f},
+      {0.0f, scale},
+      {0.0f, -scale},
+  };
+  for (int i = 0; i < 8; i++) {
+    if (!point_ok(corner_pts[i][0], corner_pts[i][1])) {
+      return false;
+    }
+  }
+
+  /* Dense sampling along all 4 frame borders. */
+  constexpr int edge_steps = 64;
+  for (int i = 1; i < edge_steps; i++) {
+    const float t = (-1.0f + 2.0f * float(i) / float(edge_steps)) * scale;
+    if (!point_ok(scale, t) || !point_ok(-scale, t) || !point_ok(t, scale) ||
+        !point_ok(t, -scale))
+    {
+      return false;
+    }
+  }
+
+  /* Interior grid check to catch non-monotonic radial bulges or fold-overs. */
+  constexpr int interior_steps = 20;
+  for (int i = 1; i < interior_steps; i++) {
+    const float px = (-1.0f + 2.0f * float(i) / float(interior_steps)) * scale;
+    for (int j = 1; j < interior_steps; j++) {
+      const float py = (-1.0f + 2.0f * float(j) / float(interior_steps)) * scale;
+      if (!point_ok(px, py)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 static void camera_eval_brown_conrady(const blender::Camera *cam,
+                                      const int2 &film_extent,
                                       float4 &r_k,
                                       float4 &r_p,
                                       float &r_auto_overscan)
@@ -201,26 +305,97 @@ static void camera_eval_brown_conrady(const blender::Camera *cam,
     return;
   }
 
+  const float aspect = (film_extent.x > 0 && film_extent.y > 0) ?
+                           (float(film_extent.x) / float(film_extent.y)) :
+                           (16.0f / 9.0f);
+  const float aspect_over_squeeze = aspect / squeeze;
+  const float inv_aspect_over_squeeze = squeeze / aspect;
+
   float fit_scale = 1.0f;
-  /* Evaluate maximum coordinate expansion at the 16:9 corner (r^2 ~ 2.0 .. 3.8). */
-  const float corner_r2 = 2.8f;
-  const float corner_radial = 1.0f + inv_k1 * corner_r2 + inv_k2 * (corner_r2 * corner_r2) +
-                              inv_k3 * (corner_r2 * corner_r2 * corner_r2);
-  const float eff_p = (math::abs(inv_p1) + math::abs(inv_p2)) * 3.2f;
   if (cam->brown_conrady_autofit) {
-    if (corner_radial > 1.0f || eff_p > 0.0f) {
-      fit_scale = 1.0f / math::max(1.0f, corner_radial + eff_p);
-    }
-    else if (corner_radial < 1.0f) {
-      fit_scale = math::clamp(1.0f / math::max(0.35f, 1.0f + inv_k1 * 1.15f), 0.4f, 1.0f);
+    /* Reserve a tiny border margin so film filter taps never hit the render target clamp edge. */
+    const float limit_x = (film_extent.x > 0) ?
+                              math::clamp(1.0f - 2.0f / math::max(float(film_extent.x), 64.0f),
+                                          0.95f,
+                                          0.996f) :
+                              0.996f;
+    const float limit_y = (film_extent.y > 0) ?
+                              math::clamp(1.0f - 2.0f / math::max(float(film_extent.y), 64.0f),
+                                          0.95f,
+                                          0.996f) :
+                              0.996f;
+
+    /* Because [-s1, s1]^2 is a subset of [-s2, s2]^2 for s1 < s2, validity is strictly monotonic
+     * in s even for non-monotonic mixed-sign k1/k2/k3 polynomials and tangential terms. */
+    if (!brown_conrady_fits_bounds(1.0f,
+                                   aspect_over_squeeze,
+                                   inv_aspect_over_squeeze,
+                                   inv_k1,
+                                   inv_k2,
+                                   inv_k3,
+                                   inv_p1,
+                                   inv_p2,
+                                   limit_x,
+                                   limit_y))
+    {
+      float lo = 0.0f;
+      float hi = 1.0f;
+      for (int iter = 0; iter < 26; iter++) {
+        const float mid = 0.5f * (lo + hi);
+        if (brown_conrady_fits_bounds(mid,
+                                      aspect_over_squeeze,
+                                      inv_aspect_over_squeeze,
+                                      inv_k1,
+                                      inv_k2,
+                                      inv_k3,
+                                      inv_p1,
+                                      inv_p2,
+                                      limit_x,
+                                      limit_y))
+        {
+          lo = mid;
+        }
+        else {
+          hi = mid;
+        }
+      }
+      fit_scale = math::max(lo, 0.02f);
     }
   }
   else {
-    /* When Auto-Fit is off, automatically request EEVEE overscan so barrel/tangential corners are
-     * filled with real rasterized 3D geometry without cropping FOV. */
-    const float needed_extent = math::max(1.0f, corner_radial + eff_p);
-    if (needed_extent > 1.0f) {
-      r_auto_overscan = math::clamp((needed_extent - 1.0f) * 0.55f, 0.0f, 0.45f);
+    /* When Auto-Fit is off, compute exact UV excursion over the frame and request EEVEE overscan
+     * so barrel/tangential edges are filled with real rasterized 3D geometry without cropping. */
+    float max_abs_x = 1.0f;
+    float max_abs_y = 1.0f;
+    auto accum_pt = [&](const float px, const float py) {
+      const BrownConradyPointEval ev = brown_conrady_eval_point(
+          px, py, aspect_over_squeeze, inv_aspect_over_squeeze, inv_k1, inv_k2, inv_k3, inv_p1, inv_p2);
+      max_abs_x = math::max(max_abs_x, math::abs(ev.out_x));
+      max_abs_y = math::max(max_abs_y, math::abs(ev.out_y));
+    };
+    constexpr int edge_steps = 64;
+    for (int i = 0; i <= edge_steps; i++) {
+      const float t = -1.0f + 2.0f * float(i) / float(edge_steps);
+      accum_pt(1.0f, t);
+      accum_pt(-1.0f, t);
+      accum_pt(t, 1.0f);
+      accum_pt(t, -1.0f);
+    }
+    constexpr int interior_steps = 16;
+    for (int i = 1; i < interior_steps; i++) {
+      const float px = -1.0f + 2.0f * float(i) / float(interior_steps);
+      for (int j = 1; j < interior_steps; j++) {
+        const float py = -1.0f + 2.0f * float(j) / float(interior_steps);
+        accum_pt(px, py);
+      }
+    }
+    const float needed_x = (aspect >= 1.0f) ? (max_abs_x - 1.0f) * 0.5f :
+                                              (max_abs_x - 1.0f) * (0.5f * aspect);
+    const float needed_y = (aspect >= 1.0f) ? (max_abs_y - 1.0f) / (2.0f * aspect) :
+                                              (max_abs_y - 1.0f) * 0.5f;
+    const float needed_overscan = math::max(0.0f, math::max(needed_x, needed_y));
+    if (needed_overscan > 0.0f) {
+      r_auto_overscan = math::clamp(needed_overscan + 0.01f, 0.0f, 0.5f);
     }
   }
 
@@ -232,7 +407,7 @@ static void camera_eval_brown_conrady(const blender::Camera *cam,
 /** \name Camera
  * \{ */
 
-void Camera::init()
+void Camera::init(const int2 &film_extent)
 {
   const Object *camera_eval = inst_.camera_eval_object;
 
@@ -286,14 +461,23 @@ void Camera::init()
   }
 
   float overscan = 0.0f;
+  has_brown_conrady_ = false;
   if ((inst_.scene->eevee.flag & SCE_EEVEE_OVERSCAN) && (inst_.drw_view || inst_.render)) {
     overscan = inst_.scene->eevee.overscan / 100.0f;
   }
   if (camera_eval && camera_eval->type == OB_CAMERA && (inst_.drw_view || inst_.render)) {
     const blender::Camera *cam = reinterpret_cast<const blender::Camera *>(camera_eval->data);
+    int2 effective_extent = film_extent;
+    if (effective_extent.x <= 0 || effective_extent.y <= 0) {
+      effective_extent = inst_.film.film_extent_get();
+    }
+    if ((effective_extent.x <= 0 || effective_extent.y <= 0) && inst_.scene != nullptr) {
+      BKE_render_resolution(&inst_.scene->r, false, &effective_extent.x, &effective_extent.y);
+    }
     float4 bc_k, bc_p;
     float auto_overscan = 0.0f;
-    camera_eval_brown_conrady(cam, bc_k, bc_p, auto_overscan);
+    camera_eval_brown_conrady(cam, effective_extent, bc_k, bc_p, auto_overscan);
+    has_brown_conrady_ = (bc_k.w > 0.5f);
     overscan = math::max(overscan, auto_overscan);
   }
   overscan_changed_ = assign_if_different(overscan_, overscan);
@@ -438,7 +622,8 @@ void Camera::sync()
         cam->central_cylindrical_range_v_min / cam->central_cylindrical_radius,
         cam->central_cylindrical_range_v_max / cam->central_cylindrical_radius);
     float bc_auto_overscan = 0.0f;
-    camera_eval_brown_conrady(cam, data.brown_conrady_k, data.brown_conrady_p, bc_auto_overscan);
+    camera_eval_brown_conrady(
+        cam, film_extent, data.brown_conrady_k, data.brown_conrady_p, bc_auto_overscan);
     int render_width, render_height;
     BKE_render_resolution(&inst_.scene->r, false, &render_width, &render_height);
     const float fit_xratio = float(render_width) * inst_.scene->r.xasp;

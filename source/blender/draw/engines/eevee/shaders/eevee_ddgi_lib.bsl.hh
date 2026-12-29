@@ -171,7 +171,7 @@ struct DDGIResources {
     }
 
     float min_spacing_world = max(ddgi_data.intensity_and_bounce.w, 0.05f);
-    float normal_bias = max(ddgi_data.spacing_yz_and_bias.z, 0.05f);
+    float normal_bias = max(ddgi_data.spacing_yz_and_bias.z, 0.0f);
     float view_bias = ddgi_data.spacing_yz_and_bias.w;
     float3 P_biased_world = P_world +
                             (N_world * normal_bias + V_world * view_bias) * min_spacing_world;
@@ -183,6 +183,8 @@ struct DDGIResources {
     int3 base_coord = clamp(int3(floor(rel)), int3(0), counts - 2);
     float3 alpha = saturate((P_biased - probe_local_pos_raw(ddgi_data, base_coord)) /
                             max(sp, float3(1e-5f)));
+    /* Fade each plane of probes in and out with zero slope at cell boundaries. */
+    alpha = alpha * alpha * (3.0f - 2.0f * alpha);
 
     float sum_weight = 0.0f;
     float gamma = max(ddgi_data.params.y, 1.0f);
@@ -219,14 +221,15 @@ struct DDGIResources {
       if (biased_dist > mean) {
         float diff = biased_dist - mean;
         chebyshev = variance / max(variance + diff * diff, 1e-6f);
-        chebyshev = max(chebyshev * chebyshev * chebyshev, 0.0f);
+        /* Reduce the influence of probes whose distance footprint straddles an occluder. */
+        chebyshev = square(square(chebyshev));
       }
       weight *= chebyshev;
 
-      /* Suppress weak visibility without sharpening the spatial interpolation kernel. */
-      constexpr float crush_threshold = 0.2f;
+      /* Suppress weak visibility with a smooth join to fully supported probes. */
+      constexpr float crush_threshold = 0.23f;
       if (weight < crush_threshold) {
-        weight *= (weight * weight) / (crush_threshold * crush_threshold);
+        weight *= square(smoothstep(0.0f, crush_threshold, weight));
       }
 
       float3 trilinear = mix(1.0f - alpha, alpha, float3(offset));
@@ -246,8 +249,9 @@ struct DDGIResources {
       sum_weight += weight;
     }
 
-    /* Fade out when all eight probes have very little support. */
-    const float normalization = volume_fade / max(sum_weight, 1e-4f);
+    /* Avoid abruptly normalizing a barely visible probe to full intensity. */
+    const float support = smoothstep(0.0f, 0.015f, sum_weight);
+    const float normalization = (volume_fade * support) / max(sum_weight, 1e-6f);
     sum.diffuse *= normalization;
     sum.glossy *= normalization;
     return sum;

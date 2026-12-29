@@ -15,6 +15,8 @@
 
 #include "eevee_instance.hh"
 #include "eevee_pipeline.hh"
+
+#include "BKE_global.hh"
 #include "eevee_shadow.hh"
 
 #include "GPU_debug.hh"
@@ -825,10 +827,26 @@ bool DeferredLayer::do_modify_radiance(const Instance &inst)
          inst.ddgi.is_active();
 }
 
+static int diffuse_shadow_filters(const Instance &inst)
+{
+  if (!(inst.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED)) {
+    return 0;
+  }
+  const int flags = inst.scene->eevee.shadow_filter_flags;
+  int filters = flags & (SCE_EEVEE_SHADOW_BILATERAL | SCE_EEVEE_SHADOW_ATROUS);
+  /* Film accumulates static and offline samples. Only reuse shadow history in
+   * interactive views with a projection that supports reprojection. */
+  if (inst.is_viewport() && inst.sampling.interactive_mode() && !inst.camera.is_panoramic()) {
+    filters |= flags & SCE_EEVEE_SHADOW_TEMPORAL;
+  }
+  return filters && inst.lights.has_soft_shadows() ? filters : 0;
+}
+
 bool DeferredLayer::do_split_direct_indirect_radiance(const Instance &inst)
 {
   return do_merge_direct_indirect_eval(inst) &&
-         (do_modify_radiance(inst) || inst.vbao.enabled() || inst.ddgi.is_active());
+         (do_modify_radiance(inst) || inst.vbao.enabled() || inst.ddgi.is_active() ||
+          inst.film.oidn_enabled() || diffuse_shadow_filters(inst));
 }
 
 void DeferredLayer::end_sync(bool is_first_pass,
@@ -917,19 +935,16 @@ void DeferredLayer::end_sync(bool is_first_pass,
       pass.init();
 
       /* TODO(fclem): Could also skip if no material uses thickness from shadow. */
-      const bool skip_shadow_thickness_amend =
-          inst_.rt_thickness.is_active() &&
-          ((inst_.scene->eevee.rt_thickness_flags & SCE_EEVEE_RT_THICKNESS_ENABLED) != 0);
-      if ((closure_bits_ & CLOSURE_TRANSMISSION) && !skip_shadow_thickness_amend) {
+      if (closure_bits_ & CLOSURE_TRANSMISSION) {
         PassSimple::Sub &sub = pass.sub("Eval.ThicknessFromShadow");
-        sub.shader_set(inst_.shaders.static_shader_get(DEFERRED_THICKNESS_AMEND));
+        gpu::Shader *amend_sh = inst_.shaders.static_shader_get(DEFERRED_THICKNESS_AMEND);
+        sub.shader_set(amend_sh);
         sub.bind_resources(inst_.lights);
         sub.bind_resources(inst_.shadows);
         sub.bind_resources(inst_.hiz_buffer.front);
         sub.bind_resources(inst_.uniform_data);
         sub.bind_resources(inst_.sampling);
         sub.bind_texture("utility_tx", &inst_.pipelines.utility_tx);
-        sub.bind_texture("gbuf_header_tx", &inst_.gbuffer.header_tx);
         sub.bind_image("gbuf_normal_img", &inst_.gbuffer.normal_tx);
         sub.state_set(DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL);
         /* Render where there is transmission and the thickness from shadow bit is set. */
@@ -1093,14 +1108,114 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat, GPUMa
   return material_pass;
 }
 
+/* Reconstruct only the diffuse shadow term, before subsurface and material combine.
+ * Scratch textures are pooled. The temporal signal and rejection data survive
+ * across draws only for the owning view. */
+static void filter_diffuse_shadows(Instance &inst,
+                                   View &view,
+                                   int2 extent,
+                                   TextureFromPool &lighting,
+                                   RayTraceBuffer::ShadowHistory &history,
+                                   int flags)
+{
+  gpu::Shader *shader = inst.shaders.static_shader_get(DEFERRED_SHADOW_FILTER);
+  if (shader == nullptr) {
+    history.release();
+    return;
+  }
+  const bool bilateral = flags & SCE_EEVEE_SHADOW_BILATERAL;
+  const bool temporal = flags & SCE_EEVEE_SHADOW_TEMPORAL;
+  const bool atrous = flags & SCE_EEVEE_SHADOW_ATROUS;
+  const bool base_pass = bilateral || temporal;
+  const int pass_count = int(base_pass) + (atrous ? 2 : 0);
+  constexpr auto format = gpu::TextureFormat::SFLOAT_16_16_16_16;
+  constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+  const int settings = flags | (inst.scene->eevee.shadow_ray_count << 8) |
+                       (inst.scene->eevee.shadow_step_count << 12);
+  bool valid = false;
+  if (temporal) {
+    bool resized = history.frames[0].ensure_2d_array(format, extent, 2, usage);
+    resized |= history.frames[1].ensure_2d_array(format, extent, 2, usage);
+    valid = !resized && history.settings == settings && inst.film.get_data().use_history &&
+            !inst.camera.camera_changed() && !inst.camera.overscan_changed() &&
+            !inst.velocity.camera_changed_projection() && !inst.is_transforming;
+  }
+  if (temporal && (G.debug & G_DEBUG)) {
+    printf("EEVEE shadow history %s %dx%d\n", valid ? "reuse" : "reset", extent.x, extent.y);
+  }
+  TextureFromPool scratch[2];
+  TextureFromPool dummy_in, dummy_out;
+  dummy_in.acquire_2d_array(int2(1), 1, format, usage);
+  dummy_out.acquire_2d_array(int2(1), 1, format, usage);
+  gpu::Texture *input = temporal ? static_cast<gpu::Texture *>(history.frames[history.index]) :
+                                   static_cast<gpu::Texture *>(dummy_in);
+  for (int i = 0; i < pass_count; i++) {
+    const bool first = i == 0;
+    const bool last = i == pass_count - 1;
+    const bool wavelet = i >= int(base_pass);
+    gpu::Texture *output = dummy_out;
+    if (first && temporal) {
+      output = history.frames[1 - history.index];
+    }
+    else if (!last) {
+      scratch[i].acquire_2d_array(extent, 1, format, usage);
+      output = scratch[i];
+    }
+
+    PassSimple pass("Shadow.Visibility");
+    pass.init();
+    pass.state_set(DRW_STATE_NO_DRAW);
+    pass.shader_set(shader);
+    pass.bind_image("lighting_img", &lighting);
+    pass.bind_image("filtered_img", output);
+    pass.bind_texture("previous_tx", input);
+    pass.bind_texture("depth_tx", &inst.render_buffers.depth_tx);
+    pass.bind_texture("velocity_tx", &inst.render_buffers.vector_tx);
+    pass.push_constant("mode", wavelet ? 2 : int(bilateral));
+    pass.push_constant("step_size", wavelet ? 1 << (i - int(base_pass)) : 1);
+    pass.push_constant("first_pass", first);
+    pass.push_constant("last_pass", last);
+    pass.push_constant("write_history", first && temporal);
+    pass.push_constant("use_history", first && valid);
+    pass.push_constant("prev_projection", history.projection);
+    pass.push_constant("prev_depth_row", history.depth_row);
+    pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    pass.dispatch(int3(math::divide_ceil(extent, int2(8)), 1));
+    inst.manager->submit(pass, view);
+    input = output;
+  }
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  if (temporal) {
+    history.index = 1 - history.index;
+    history.settings = settings;
+    history.projection = view.persmat();
+    const float4x4 &m = view.viewmat();
+    history.depth_row = -float4(m[0][2], m[1][2], m[2][2], m[3][2]);
+  }
+  dummy_in.release();
+  dummy_out.release();
+  for (TextureFromPool &tx : scratch) {
+    if (tx.is_valid()) {
+      tx.release();
+    }
+  }
+}
+
 gpu::Texture *DeferredLayer::render(View &render_view,
                                     Framebuffer &prepass_fb,
                                     Framebuffer &combined_fb,
                                     Framebuffer &gbuffer_fb,
                                     int2 extent,
                                     RayTraceBuffer &rt_buffer,
-                                    gpu::Texture *radiance_behind_tx)
+                                    gpu::Texture *radiance_behind_tx,
+                                    bool is_refraction_layer)
 {
+  const bool diffuse = !is_refraction_layer && closure_count_ > 0 &&
+                       (closure_bits_ & CLOSURE_DIFFUSE);
+  const int filters = diffuse ? diffuse_shadow_filters(inst_) : 0;
+  if (!(filters & SCE_EEVEE_SHADOW_TEMPORAL)) {
+    rt_buffer.shadow_history.release();
+  }
   if (closure_count_ == 0) {
     return radiance_behind_tx;
   }
@@ -1138,15 +1253,22 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   inst_.gbuffer.bind(gbuffer_fb);
   inst_.manager->submit(gbuffer_ps_, render_view);
 
-  /* Update DDGI probes, hardware RT SSS thickness, and VBAO after G-Buffer & Hi-Z are ready. */
-  inst_.ddgi.update(render_view);
-  inst_.rt_thickness.render(render_view, extent);
+  /* Update hardware RT SSS thickness and VBAO after G-Buffer & Hi-Z are ready. */
+  if (closure_bits_ & CLOSURE_SSS) {
+    inst_.rt_thickness.render(render_view, extent, is_refraction_layer);
+  }
   inst_.vbao.render(
       render_view, extent, use_raytracing_ && inst_.raytracing.use_fast_gi(), inst_.ddgi.is_active());
 
   /* Only three layers of closures are ever written,. */
-  direct_radiance_txs_.acquire_2d_array(
-      extent, min_ii(closure_count_, 3), gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT, usage_rw);
+  direct_radiance_txs_.acquire_2d_array(extent,
+                                        filters ? 6 : min_ii(closure_count_, 3),
+                                        gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT,
+                                        usage_rw);
+  if (filters) {
+    /* Zero metadata marks untouched pixels, including sky and non-diffuse closures. */
+    direct_radiance_txs_.clear(uint4(0u));
+  }
   direct_radiance_txs_.ensure_layer_views();
 
   if (use_raytracing_) {
@@ -1162,6 +1284,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
 
   GPU_framebuffer_bind(combined_fb);
   inst_.manager->submit(eval_light_ps_, render_view);
+  if (filters) {
+    filter_diffuse_shadows(inst_, render_view, extent, direct_radiance_txs_,
+                           rt_buffer.shadow_history, filters);
+  }
 
   inst_.subsurface.render(
       direct_radiance_txs_, indirect_result_.closures[0], closure_bits_, render_view);
@@ -1187,7 +1313,6 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   indirect_result_.release();
   direct_radiance_txs_.release();
 
-  inst_.rt_thickness.draw_debug(render_view, combined_fb, extent);
   inst_.pipelines.deferred.debug_draw(render_view, combined_fb);
 
   return use_feedback_output_ ? radiance_feedback_tx_ : nullptr;
@@ -1294,6 +1419,10 @@ void DeferredPipeline::render(View & /*main_view*/,
 {
   gpu::Texture *feedback_tx = nullptr;
 
+  /* Update DDGI probes once per sample before deferred layers (independent of G-Buffer/Hi-Z). */
+  opaque_layer_.inst_.rt_scene.prepare(render_view);
+  opaque_layer_.inst_.ddgi.update(render_view);
+
   GPU_debug_group_begin("Deferred.Opaque");
   feedback_tx = opaque_layer_.render(render_view,
                                      prepass_fb,
@@ -1301,7 +1430,8 @@ void DeferredPipeline::render(View & /*main_view*/,
                                      gbuffer_fb,
                                      extent,
                                      rt_buffer_opaque_layer,
-                                     feedback_tx);
+                                     feedback_tx,
+                                     false);
   GPU_debug_group_end();
 
   GPU_debug_group_begin("Deferred.Refract");
@@ -1311,7 +1441,8 @@ void DeferredPipeline::render(View & /*main_view*/,
                                          gbuffer_fb,
                                          extent,
                                          rt_buffer_refract_layer,
-                                         feedback_tx);
+                                         feedback_tx,
+                                         true);
   GPU_debug_group_end();
 }
 

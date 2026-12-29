@@ -143,6 +143,10 @@ struct TagUsage {
     if (radius == 0.0f) {
       int face_id = shadow_punctual_face_index_get(lP);
       lP = shadow_punctual_local_position_to_face_local(face_id, lP);
+      if (shadow_focus_contains(light, lP, face_id)) {
+        ShadowCoordinates detail = shadow_focus_coordinates(light, lP);
+        tag_usage_tile(light, detail.tilemap_tile, 0, detail.tilemap_index);
+      }
       ShadowCoordinates coord = shadow_punctual_coordinates(light, lP, face_id);
       tag_usage_tile(light, coord.tilemap_tile, lod, coord.tilemap_index);
     }
@@ -162,9 +166,30 @@ struct TagUsage {
           continue;
         }
 
+        if (face_id >= light.local_tilemap_count()) {
+          continue;
+        }
         int tilemap_index = light.tilemap_index + face_id;
         float3 _lP = shadow_punctual_local_position_to_face_local(face_id, lP);
 
+        /* Transparent receivers use a bounding sphere instead of a single sample.
+         * Skip large volume footprints to avoid allocating the entire detail map. */
+        if (light.shadow_focus.z > 0.0f && face_id == int(light.shadow_focus.w) &&
+            -_lP.z > radius && radius < -_lP.z * light.shadow_focus.z * 0.125f)
+        {
+          float3 span = float3(float2(2.0f * radius * (-_lP.z) / (-_lP.z - radius)), 0.0f);
+          if (reduce_max(abs(_lP.xy + light.shadow_focus.xy * _lP.z)) <
+              -_lP.z * light.shadow_focus.z + span.x)
+          {
+            ShadowCoordinates start = shadow_focus_coordinates(light, _lP - span);
+            ShadowCoordinates end = shadow_focus_coordinates(light, _lP + span);
+            for (uint u = start.tilemap_tile.x; u <= end.tilemap_tile.x; u++) {
+              for (uint v = start.tilemap_tile.y; v <= end.tilemap_tile.y; v++) {
+                tag_usage_tile(light, uint2(u, v), 0, start.tilemap_index);
+              }
+            }
+          }
+        }
         float3 offset = float3(radius, radius, 0);
         ShadowCoordinates coord_min = shadow_punctual_coordinates(light, _lP - offset, face_id);
         ShadowCoordinates coord_max = shadow_punctual_coordinates(light, _lP + offset, face_id);

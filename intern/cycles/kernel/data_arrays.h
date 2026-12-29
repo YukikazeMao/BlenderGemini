@@ -59,6 +59,9 @@ KERNEL_DATA_ARRAY(PackedSphericalHarmonicsRest, attributes_spherical_harmonics_r
 /* lights */
 KERNEL_DATA_ARRAY(KernelLightDistribution, light_distribution)
 KERNEL_DATA_ARRAY(KernelLight, lights)
+KERNEL_DATA_ARRAY(KernelLightBlocker, light_blockers)
+KERNEL_DATA_ARRAY(float, light_blocker_sdfs)
+KERNEL_DATA_ARRAY(KernelLightCollectionOverride, light_collection_overrides)
 KERNEL_DATA_ARRAY(float2, light_background_marginal_cdf)
 KERNEL_DATA_ARRAY(float2, light_background_conditional_cdf)
 

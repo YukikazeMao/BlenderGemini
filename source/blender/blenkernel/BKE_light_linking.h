@@ -170,4 +170,29 @@ void BKE_light_linking_select_receivers_of_emitter(const Main &bmain,
                                                    struct Object *emitter,
                                                    LightLinkingType link_type);
 
+struct LightBlocker *BKE_light_linking_blocker_add(struct Object *emitter,
+                                                   struct Object *blocker_object);
+void BKE_light_linking_blocker_remove(struct Object *emitter, struct LightBlocker *blocker);
+
+struct LightCollectionOverride *BKE_light_linking_override_add(struct Object *emitter,
+                                                               struct Collection *collection);
+void BKE_light_linking_override_remove(struct Object *emitter,
+                                       struct LightCollectionOverride *override_item);
+
+/** Evaluate local-space AABB of a light blocker mesh object (falls back to [-1, 1]^3). */
+bool BKE_light_blocker_eval_mesh_bounds(const struct Object *blocker_ob,
+                                        float r_bounds_min[3],
+                                        float r_bounds_max[3]);
+
+/**
+ * Build a normalized 3D signed-distance grid of resolution `res^3` in the blocker mesh's local
+ * AABB (`r_bounds_min`..`r_bounds_max`). Negative values are inside the mesh, 0 on the surface,
+ * and positive values outside, normalized by the half-extent of the longest AABB axis.
+ */
+bool BKE_light_blocker_build_mesh_sdf(const struct Object *blocker_ob,
+                                      int res,
+                                      float *r_sdf,
+                                      float r_bounds_min[3],
+                                      float r_bounds_max[3]);
+
 }  // namespace blender

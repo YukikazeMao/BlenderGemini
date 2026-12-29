@@ -231,7 +231,11 @@ void Instance::init(const int2 &output_res,
   anisotropic_filtering = GPU_anisotropic_filtering_flags(scene->r.anisotropic_filter);
 
   sampling.init(scene);
-  camera.init();
+  int2 init_film_extent = output_res;
+  if (output_rect && !BLI_rcti_is_empty(output_rect)) {
+    init_film_extent = int2(BLI_rcti_size_x(output_rect), BLI_rcti_size_y(output_rect));
+  }
+  camera.init(init_film_extent);
   film.init(output_res, output_rect);
   render_buffers.init();
   ambient_occlusion.init();
@@ -402,6 +406,7 @@ void Instance::begin_sync()
   ambient_occlusion.sync();
   vbao.sync();
   ddgi.begin_sync();
+  rt_scene.begin_sync(ddgi.wants_rt_scene() || raytracing.wants_hwrt());
   rt_thickness.begin_sync();
   outline.begin_sync();
   volume_probes.sync();
@@ -456,13 +461,13 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
     switch (ob->type) {
       case OB_LAMP:
         lights.sync_light(ob_ref);
-        ddgi.sync_object(ob_ref);
+        rt_scene.sync_object(ob_ref);
         break;
       case OB_MESH:
         if (!sync.sync_sculpt(ob_ref)) {
           sync.sync_mesh(ob_ref);
         }
-        ddgi.sync_object(ob_ref);
+        rt_scene.sync_object(ob_ref);
         break;
       case OB_POINTCLOUD:
         sync.sync_pointcloud(ob_ref);
@@ -513,7 +518,9 @@ void Instance::end_sync()
   volume.end_sync();  /* Needs to be before shadows. */
   shadows.end_sync(); /* Needs to be before lights. */
   lights.end_sync();
-  ddgi.end_sync(); /* Can reset viewport accumulation when probe settings change. */
+  ddgi.select_closest_volume();
+  const RTSceneModule::Changes changes = rt_scene.end_sync(ddgi.active_volume_transform());
+  ddgi.end_sync(changes); /* Can reset viewport accumulation when probe settings change. */
   rt_thickness.end_sync();
   sampling.end_sync();
   subsurface.end_sync();
@@ -753,6 +760,7 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   this->render_read_result(render_layer, view_name);
 
   if (!is_viewport()) {
+    shadows.report_page_usage();
     double time_elapsed = BLI_time_now_seconds() - start_time;
     std::string message = fmt::format(
         "Rendered {} samples in {:.6f} seconds", sampling.sample_index(), time_elapsed);

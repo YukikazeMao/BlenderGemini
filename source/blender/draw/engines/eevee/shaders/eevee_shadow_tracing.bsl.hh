@@ -301,9 +301,7 @@ ShadowTracingSample shadow_map_trace_sample(ShadowRenderData &srd,
   float3 receiver_pos = ray.origin + ray.direction * state.ray_time;
   int face_id = shadow_punctual_face_index_get(receiver_pos);
   float3 face_pos = shadow_punctual_local_position_to_face_local(face_id, receiver_pos);
-  ShadowCoordinates coord = shadow_punctual_coordinates(ray.light, face_pos, face_id);
-
-  float radial_occluder_depth = srd.read_depth(coord);
+  float radial_occluder_depth = srd.punctual_depth(ray.light, face_pos, face_id);
   float3 occluder_pos = receiver_pos * (radial_occluder_depth / length(receiver_pos));
 
   /* Transform to ray local space. */
@@ -400,6 +398,13 @@ float shadow_texel_radius_at_position(const Uniform &uni,
     scale = 1.0f / scale;
     scale = min(scale, float(1 << SHADOW_TILEMAP_LOD));
     /* Now scale by distance to the light. */
+    if (light.shadow_focus.z > 0.0f) {
+      int face_id = shadow_punctual_face_index_get(lP);
+      float3 face_pos = shadow_punctual_local_position_to_face_local(face_id, lP);
+      if (shadow_focus_contains(light, face_pos, face_id)) {
+        scale = light.shadow_focus.z;
+      }
+    }
     scale *= reduce_max(abs(lP));
   }
   /* Pixel bounding radius inside a tilemap of unit scale.
@@ -470,14 +475,21 @@ float shadow_eval(ShadowRenderData &srd,
 {
   /* Case of surfel light eval. */
   float3 random_shadow_3d = float3(0.5f);
+  float sector_jitter = 0.0f;
   float2 random_pcf_2d = float2(0.0f);
 
   if (srd.constants.shadow_random) [[static_branch]] {
-    random_shadow_3d = srd.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER).rgb;
+    float4 noise = srd.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER);
+    random_shadow_3d = noise.rgb;
+    sector_jitter = noise.a - 0.5f;
     random_pcf_2d = random_shadow_3d.xy;
 
     if (!srd.constants.shadow_static_noise) [[static_branch]] {
-      random_shadow_3d = fract(random_shadow_3d + srd.sampling.rng_3D_get(SAMPLING_SHADOW_U));
+      /* Rectangles use Cartesian coordinates. Keep the original leaped Halton sequence
+       * shared with ray tracing instead of the angular ordering used by disks and cones. */
+      float3 shift = (light.type == LIGHT_RECT) ? srd.sampling.rng_3D_get(SAMPLING_RAYTRACE_U) :
+                                                 srd.sampling.rng_3D_get(SAMPLING_SHADOW_U);
+      random_shadow_3d = fract(random_shadow_3d + shift);
       random_pcf_2d = fract(random_pcf_2d + srd.sampling.rng_2D_get(SAMPLING_SHADOW_X));
     }
   }
@@ -528,21 +540,37 @@ float shadow_eval(ShadowRenderData &srd,
   /* Don't do a any horizon clipping in this case as the closure is lit from both sides. */
   lNg = (is_transmission && is_translucent_with_thickness) ? float3(0.0f) : lNg;
 
+  /* A stratified Poisson disk for the supported two to four rays. One point in
+   * each equal-area annulus, rotated as a set using blue noise. Bounded sector
+   * jitter preserves minimum angular separation (at least 80% of one sector).
+   * The radial coordinate is uniform in disk area or cone solid angle. */
+  const bool poisson = srd.uniforms.uniform_buf.shadow.use_poisson && ray_count > 1 &&
+                       light.type != LIGHT_RECT && srd.constants.shadow_random;
   float surface_hit = 0.0f;
   for (int ray_index = 0; ray_index < ray_count && ray_index < SHADOW_MAX_RAY; ray_index++) {
-    float2 random_ray_2d = fract(random::hammersley_2d(ray_index, ray_count) +
-                                 random_shadow_3d.xy);
+    float2 random_ray_2d;
+    float trace_jitter = random_shadow_3d.z;
+    if (poisson) {
+      float inv_count = 1.0f / float(ray_count);
+      float j = ((ray_index & 1) == 0) ? sector_jitter : -sector_jitter;
+      float2 offset = float2(float(ray_index), float(ray_index) + 0.04f * j);
+      random_ray_2d = fract(random_shadow_3d.xy + offset * inv_count);
+      trace_jitter = fract(trace_jitter + float(ray_index) * inv_count);
+    }
+    else {
+      random_ray_2d = fract(random::hammersley_2d(ray_index, ray_count) + random_shadow_3d.xy);
+    }
 
     bool has_hit;
     if (is_directional) {
       ShadowRayDirectional clip_ray = shadow_ray_generate_directional(
           light, random_ray_2d, lP, texel_radius, soft_shadow_scale);
-      has_hit = shadow_map_trace(srd, clip_ray, ray_step_count, random_shadow_3d.z);
+      has_hit = shadow_map_trace(srd, clip_ray, ray_step_count, trace_jitter);
     }
     else {
       ShadowRayPunctual clip_ray = shadow_ray_generate_punctual(
           light, random_ray_2d, lP, soft_shadow_scale);
-      has_hit = shadow_map_trace(srd, clip_ray, ray_step_count, random_shadow_3d.z);
+      has_hit = shadow_map_trace(srd, clip_ray, ray_step_count, trace_jitter);
     }
 
     surface_hit += float(has_hit);

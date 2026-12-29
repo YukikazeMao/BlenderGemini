@@ -108,9 +108,8 @@ struct DofNeighborhoodMinMax {
 float luma_weight(float luma)
 {
   /* Slide 20 of "High Quality Temporal Supersampling" by Brian Karis at SIGGRAPH 2014. */
-  /* To preserve more details in dark areas, we use a bigger bias. */
   constexpr float exposure_scale = 1.0f; /* TODO. */
-  return 1.0f / (4.0f + luma * exposure_scale);
+  return 1.0f / (1.0f + max(luma, 0.0f) * exposure_scale);
 }
 
 float bilateral_weight(float reference_coc, float sample_coc)
@@ -538,6 +537,8 @@ struct Resources {
   [[uniform(0)]] const DepthOfFieldData &dof_buf;
 
   [[sampler(0)]] sampler2D downsample_tx;
+  [[sampler(1)]] sampler2D hdr_color_tx;
+  [[sampler(2)]] sampler2DDepth hdr_depth_tx;
 
   [[image(0, read_write, SFLOAT_16_16_16_16)]] image2D inout_color_lod0_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D out_color_lod1_img;
@@ -652,6 +653,7 @@ float3 dof_apply_bokeh_gamma(float3 col, DepthOfFieldData dof_buf)
 
 [[compute, local_size(DOF_REDUCE_GROUP_SIZE, DOF_REDUCE_GROUP_SIZE)]]
 void comp_main([[resource_table]] Resources &srt,
+               [[resource_table]] const draw::View &views,
                [[global_invocation_id]] const uint3 global_id,
                [[local_invocation_id]] const uint3 local_id)
 {
@@ -662,43 +664,72 @@ void comp_main([[resource_table]] Resources &srt,
   float4 local_color = imageLoad(srt.inout_color_lod0_img, texel);
   float local_coc = imageLoad(srt.in_coc_lod0_img, texel).r;
 
-  /* Only scatter if luminous enough. */
-  float do_scatter = srt.scatter_luminosity_rejection(local_color.rgb);
-  /* Only scatter if CoC is big enough. */
-  do_scatter *= srt.scatter_coc_radius_rejection(local_coc);
-  /* Only scatter if CoC is not too big to avoid performance issues. */
-  do_scatter *= srt.scatter_screen_border_rejection(local_coc, texel);
-  /* Only scatter if neighborhood is different enough. */
-  do_scatter *= srt.scatter_neighborhood_rejection(global_id.xy, local_color.rgb);
-  /* For debugging. */
-  if (no_scatter_pass) {
-    do_scatter = 0.0f;
+  const bool hdr = srt.dof_buf.use_bokeh_full_resolution != 0;
+  float do_scatter = 0.0f;
+  if (!hdr && !no_scatter_pass) {
+    do_scatter = srt.scatter_luminosity_rejection(local_color.rgb);
+    do_scatter *= srt.scatter_coc_radius_rejection(local_coc);
+    do_scatter *= srt.scatter_screen_border_rejection(local_coc, texel);
+    do_scatter *= srt.scatter_neighborhood_rejection(global_id.xy, local_color.rgb);
   }
 
-  /* Use coc_cache for broadcasting the do_scatter result. */
   srt.store_coc_cache(thread_co, do_scatter);
   barrier();
-
-  /* Load the same value for each thread quad. */
   float4 do_scatter4 = srt.load4_coc_cache(thread_co & ~1u);
   barrier();
-
-  /* Load level 0 into cache. */
   srt.store_color_cache(thread_co, local_color);
   srt.store_coc_cache(thread_co, local_coc);
   barrier();
 
-  /* Add a scatter sprite for each 2x2 pixel neighborhood passing the threshold. */
-  bool any_scatter = any(greaterThan(do_scatter4, float4(0.0f)));
-  if (all(equal(thread_co & 1u, uint2(0))) && any_scatter) {
-    /* Apply energy conservation to anamorphic scattered bokeh. */
+  /* Each HDR lane owns a 2x2 block of original samples, including signed depths. */
+  float4 taps[4];
+  float4 coc4 = float4(0.0f);
+  bool emit_quad = all(equal(thread_co & 1u, uint2(0)));
+  if (hdr) {
+    int2 size = textureSize(srt.hdr_color_tx, 0).xy;
+    emit_quad = !no_scatter_pass && all(lessThan(int2(global_id.xy) * 2, size));
+    if (emit_quad) {
+      for (int i = 0; i < 4; i++) {
+        int2 p = texel * 2 + int2(quad_offsets_u[i]);
+        taps[i] = colorspace::safe_color(texelFetch(srt.hdr_color_tx, min(p, size - 1), 0));
+        do_scatter4[i] = all(lessThan(p, size)) ?
+                             srt.scatter_luminosity_rejection(taps[i].rgb) : 0.0f;
+      }
+      if (reduce_max(do_scatter4) > 0.0f) {
+        for (int i = 0; i < 4; i++) {
+          int2 p = min(texel * 2 + int2(quad_offsets_u[i]), size - 1);
+          float2 uv = (float2(p) + 0.5f) / float2(size);
+          float depth = reverse_z::read(textureLod(srt.hdr_depth_tx, uv, 0.0f).r);
+          float radius = dof_coc_from_depth(views, srt.dof_buf, uv, depth);
+          coc4[i] = clamp(radius, -srt.dof_buf.coc_abs_max, srt.dof_buf.coc_abs_max);
+          do_scatter4[i] *= srt.scatter_coc_radius_rejection(coc4[i]);
+          do_scatter4[i] *= srt.scatter_screen_border_rejection(coc4[i], texel);
+          if (do_scatter4[i] > 0.0f) {
+            do_scatter4[i] *= srt.scatter_neighborhood_rejection(global_id.xy, taps[i].rgb);
+          }
+        }
+      }
+    }
+  }
+
+  if (emit_quad && reduce_max(do_scatter4) > 0.0f) {
+    if (!hdr) {
+      coc4 = srt.load4_coc_cache(thread_co);
+      for (int i = 0; i < 4; i++) {
+        taps[i] = srt.load_color_cache(thread_co + quad_offsets_u[i]);
+      }
+    }
+    float4 transferred = do_scatter4;
+    float4 source_coc = coc4;
     do_scatter4 *= reduce_max(srt.dof_buf.bokeh_anisotropic_scale_inv);
-    /* Circle of Confusion. */
-    float4 coc4 = srt.load4_coc_cache(thread_co);
-    /* We are scattering at half resolution, so divide CoC by 2. */
+    /* Each full-res pixel covers a quarter of a half-res texel. */
+    if (hdr) {
+      /* Keep the legacy scatter gain when aperture normalization is off. */
+      do_scatter4 *= (srt.dof_buf.bokeh_preserve_energy != 0) ?
+                         (0.25f * srt.dof_buf.bokeh_inv_area) : 0.25f;
+    }
     coc4 *= 0.5f;
-    /* Sprite center position. Center sprite around the 4 texture taps. */
-    float2 offset = float2(global_id.xy) + 1;
+    float2 offset = float2(global_id.xy) + (hdr ? 0.5f : 1.0f);
     /* Add 2.5 to max_coc because the max_coc may not be centered on the sprite origin
      * and because we smooth the bokeh shape a bit in the pixel shader. */
     float bloom_scale = (srt.dof_buf.bokeh_bloom > 0.0f) ? (1.0f + srt.dof_buf.bokeh_bloom_radius) :
@@ -715,14 +746,10 @@ void comp_main([[resource_table]] Resources &srt,
     float2 half_extent = reduce_max(abs(coc4)) * aniso_bg * extent_mul + 2.5f;
     float2 half_extent_fg = reduce_max(abs(coc4)) * aniso_fg * extent_mul + 2.5f;
     /* Follows quad_offsets order. */
-    float3 color4_0 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[0]).rgb,
-                                            srt.dof_buf);
-    float3 color4_1 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[1]).rgb,
-                                            srt.dof_buf);
-    float3 color4_2 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[2]).rgb,
-                                            srt.dof_buf);
-    float3 color4_3 = dof_apply_bokeh_gamma(srt.load_color_cache(thread_co + quad_offsets_u[3]).rgb,
-                                            srt.dof_buf);
+    float3 color4_0 = dof_apply_bokeh_gamma(taps[0].rgb, srt.dof_buf);
+    float3 color4_1 = dof_apply_bokeh_gamma(taps[1].rgb, srt.dof_buf);
+    float3 color4_2 = dof_apply_bokeh_gamma(taps[2].rgb, srt.dof_buf);
+    float3 color4_3 = dof_apply_bokeh_gamma(taps[3].rgb, srt.dof_buf);
     /* Issue a sprite for each field if any CoC matches. */
     if (any(lessThan(do_scatter4 * sign(coc4), float4(0.0f)))) {
       /* Same value for all threads. Not an issue if we don't sync access to it. */
@@ -754,7 +781,16 @@ void comp_main([[resource_table]] Resources &srt,
         rect_fg.color_and_coc[2].rgb = color4_2 * fg_weights[2];
         rect_fg.color_and_coc[3].rgb = color4_1 * fg_weights[1];
 
+        if (hdr) {
+          /* Full-res offsets are in screen space for both fields. */
+          rect_fg.color_and_coc[1] = float4(color4_1 * fg_weights[1], coc4_fg[1]);
+          rect_fg.color_and_coc[3] = float4(color4_3 * fg_weights[3], coc4_fg[3]);
+        }
         srt.scatter_fg_list_buf[rect_id] = rect_fg;
+      }
+      else if (hdr) {
+        /* Leave unallocated highlights in gather. */
+        transferred = select(transferred, float4(0.0f), lessThan(coc4, float4(0.0f)));
       }
     }
     if (any(greaterThan(do_scatter4 * sign(coc4), float4(0.0f)))) {
@@ -785,11 +821,30 @@ void comp_main([[resource_table]] Resources &srt,
 
         srt.scatter_bg_list_buf[rect_id] = rect_bg;
       }
+      else if (hdr) {
+        /* Leave unallocated highlights in gather. */
+        transferred = select(transferred, float4(0.0f), greaterThan(coc4, float4(0.0f)));
+      }
+    }
+
+    if (hdr) {
+      /* Remove the fraction actually present after setup, per channel.
+       * Keep coverage and temporal stabilization of the remaining color. */
+      float4 weights = dof_bilateral_coc_weights(source_coc) * dof_bilateral_color_weights(taps);
+      float3 total = float3(0.0f);
+      float3 removed = float3(0.0f);
+      for (int i = 0; i < 4; i++) {
+        float3 c = max(taps[i].rgb, float3(0.0f)) * weights[i];
+        total += c;
+        removed += c * transferred[i];
+      }
+      local_color.rgb *= 1.0f - saturate(removed / max(total, float3(1e-8f)));
     }
   }
 
-  /* Remove scatter color from gather. */
-  float4 color_lod0 = srt.load_color_cache(thread_co) * (1.0f - do_scatter);
+  /* Finish legacy sprite reads before reusing the cache for mips. */
+  barrier();
+  float4 color_lod0 = local_color * (1.0f - do_scatter);
   srt.store_color_cache(thread_co, color_lod0);
 
   imageStore(srt.inout_color_lod0_img, texel, color_lod0);

@@ -8412,6 +8412,57 @@ static void rna_def_raytrace_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "hwrt_max_roughness", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "RT Roughness Limit", "Maximum reflection roughness eligible for hardware tracing");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_max_distance", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.01f, 100000.0f);
+  RNA_def_property_ui_text(prop, "RT Distance", "Maximum length of each reflected segment");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_bounces", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 2);
+  RNA_def_property_ui_text(prop, "RT Bounces", "Reduce to one while navigating or transforming in the viewport");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_shadow_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 0, 2);
+  RNA_def_property_ui_text(prop, "Light Samples", "Zero evaluates all lights. One or two samples use importance resampling when more than four lights are present");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_compact", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_HWRT_COMPACT);
+  RNA_def_property_ui_text(prop, "Compact Rays", "Group unresolved screen rays before hardware tracing");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_filter", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_HWRT_FILTER);
+  RNA_def_property_ui_text(prop, "Mirror Edge Filter", "Reject distant samples around sharp reflection edges");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_textures", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_HWRT_TEXTURES);
+  RNA_def_property_ui_text(prop,
+                           "Ray Hit Textures",
+                           "Sample supported image textures at mesh hits using the render UV map. "
+                           "Unsupported inputs use constant values");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_debug", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_HWRT_DEBUG);
+  RNA_def_property_ui_text(prop, "Visualize RT Hits", "Show geometry in green, environment in blue and second bounces in orange");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "backface_radiance_scale", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_ui_text(prop,
                            "Backface Radiance Scale",
@@ -8534,6 +8585,10 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
        0,
        "Screen-Trace",
        "Raytrace against the depth buffer. Fallback to light probes for invalid rays."},
+      {RAYTRACE_EEVEE_METHOD_HYBRID, "HYBRID", 0, "Hybrid",
+       "Trace missed screen reflections against the scene on ray query devices"},
+      {RAYTRACE_EEVEE_METHOD_HARDWARE, "HARDWARE", 0, "Hardware",
+       "Bypass screen tracing for eligible glossy reflections. Fall back to Screen on unsupported devices"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -8616,6 +8671,32 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
                            "Viewport Denoising",
                            "Denoise image using temporal reprojection "
                            "(can leave some ghosting)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+  RNA_def_property_flag(prop, PROP_ANIMATABLE);
+
+  prop = RNA_def_property(srna, "use_oidn_viewport", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "oidn_flags", SCE_EEVEE_OIDN_VIEWPORT);
+  RNA_def_property_ui_text(prop,
+                           "Viewport OIDN",
+                           "Denoise direct and indirect diffuse lighting. Fade out at 16 samples "
+                           "in a live viewport and at 64 samples for viewport image renders");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_oidn_render", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "oidn_flags", SCE_EEVEE_OIDN_RENDER);
+  RNA_def_property_ui_text(prop,
+                           "Render OIDN",
+                           "Denoise direct and indirect diffuse lighting before DLAA. Skip "
+                           "denoising for render budgets of 64 samples or more");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_dlaa", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", SCE_EEVEE_DLAA_ENABLED);
+  RNA_def_property_ui_text(
+      prop,
+      "DLAA 抗锯齿",
+      "在 EEVEE 中启用 NVIDIA DLAA 原生分辨率神经网络抗锯齿（需 Vulkan 后端与 RTX 显卡）");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
   RNA_def_property_flag(prop, PROP_ANIMATABLE);
@@ -9088,12 +9169,12 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
        "AUTO",
        0,
        "Auto",
-       "Respect explicit material Thin Wall / Slab thickness, apply RT thickness otherwise"},
+       "Preserve thickness connected to Material Output, estimate geometric thickness otherwise"},
       {SCE_EEVEE_RT_THICKNESS_OVERRIDE_FORCE,
        "FORCE_RT",
        0,
        "Force RT",
-       "Always override subsurface thickness with hardware ray-traced thickness"},
+       "Use a valid ray-traced thickness even when the material supplies a thickness"},
       {0, nullptr, 0, nullptr, nullptr},
   };
 
@@ -9103,8 +9184,8 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_ui_text(
       prop,
       "RT Thickness (Global)",
-      "Enable hardware ray-traced geometric thickness estimation for all SSS materials "
-      "(materials using Principled BSDF 'RT厚度估计' always enable it automatically)");
+      "Enable geometric thickness estimation for compatible subsurface methods. "
+      "Christensen-Burley keeps its native thickness. RT Thickness opts in automatically");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
@@ -9189,6 +9270,17 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "bokeh_edge_sharpness", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(prop, "散景边缘锐度", "收窄高光散景的抗锯齿过渡，过高可能引起闪烁");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_bokeh_full_resolution", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_ui_text(prop, "全分辨率高光 Scatter", "以输出分辨率绘制前景和背景高光，增加显存和渲染开销");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "use_bokeh_jittered", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", SCE_EEVEE_DOF_JITTER);
   RNA_def_property_ui_text(prop,
@@ -9256,6 +9348,30 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_range(prop, 1, 4);
   RNA_def_property_ui_text(
       prop, "Shadow Ray Count", "Amount of shadow ray to trace for each light");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_shadow_poisson", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "shadow_filter_flags", SCE_EEVEE_SHADOW_POISSON);
+  RNA_def_property_ui_text(prop, "Stratified Poisson Disk", "Use rotated, separated disk samples for soft shadows with two to four rays");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_shadow_bilateral", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "shadow_filter_flags", SCE_EEVEE_SHADOW_BILATERAL);
+  RNA_def_property_ui_text(prop, "Bilateral Shadows", "Filter deferred diffuse shadow visibility using five depth and normal guided taps");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_shadow_temporal", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "shadow_filter_flags", SCE_EEVEE_SHADOW_TEMPORAL);
+  RNA_def_property_ui_text(prop, "Temporal Shadows", "Reproject diffuse shadow history in a moving viewport, rejecting disocclusions");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_shadow_atrous", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "shadow_filter_flags", SCE_EEVEE_SHADOW_ATROUS);
+  RNA_def_property_ui_text(prop, "Variance-Guided À-Trous", "Filter diffuse shadow noise with two additional dilated wavelet passes");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 

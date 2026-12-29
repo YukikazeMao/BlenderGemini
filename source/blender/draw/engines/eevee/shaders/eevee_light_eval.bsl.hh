@@ -5,6 +5,7 @@
 #pragma once
 
 #include "eevee_bxdf_types.bsl.hh"
+#include "eevee_light_blocker_lib.bsl.hh"
 #include "eevee_light_iter.bsl.hh"
 #include "eevee_light_lib.bsl.hh"
 #include "eevee_light_style_lib.bsl.hh"
@@ -29,6 +30,7 @@ struct LightEvalData {
 
   [[resource_table]] ShadowRenderData shadow_data;
   [[resource_table]] UtilityTexture utility_tx;
+  [[resource_table]] eevee::light::LightBlockerResources light_blocker_data;
   [[sampler(LIGHT_COOKIE_TEX_SLOT)]] sampler2DArray cookie_tx;
 };
 
@@ -75,10 +77,15 @@ template<bool is_transmission> struct EvalCtx {
   float2 texel;
   Thickness thickness;
   uchar receiver_light_set;
+  uint receiver_object_id;
   float terminator_normal_offset;
   float terminator_geometry_offset;
   int ray_count;
   int ray_step_count;
+  bool has_soft_shadow;
+  /* The deferred diffuse filter combines lights. Separate the hard Sun before filtering. */
+  float3 hard_sun_full;
+  float3 hard_sun_lit;
 
   void light_eval_single(LightEvalData &srt, LightData light, const bool is_directional)
   {
@@ -97,8 +104,22 @@ template<bool is_transmission> struct EvalCtx {
       return;
     }
 
+    float blocker_override_fac = srt.light_blocker_data.eval_blocker_and_override(
+        light.blocker_and_override, P, receiver_object_id);
+    if (blocker_override_fac <= 1e-6f) {
+      return;
+    }
+    attenuation *= blocker_override_fac;
+
     float shadow = 1.0f;
     if (light.tilemap_index != LIGHT_NO_SHADOW) {
+      /* The world sun can be allocated even when GPU extraction yields no energy. */
+      float radius = is_directional ? light.sun.shadow_angle : light.spot.local.shadow_radius;
+      if (radius > 0.0f && reduce_max(light.color) > 0.0f &&
+          light.power_factor[LIGHT_DIFFUSE] > 0.0f)
+      {
+        has_soft_shadow = true;
+      }
       shadow = shadow_eval(srt.shadow_data,
                            light,
                            is_directional,
@@ -135,8 +156,16 @@ template<bool is_transmission> struct EvalCtx {
       }
       else {
         if (srt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+          float3 prev_full = stack.cl[i].light_unshadowed;
+          float3 prev_lit = stack.cl[i].light_shadowed;
           eval_single_closure(
               util_tx, light, lv, shape, stack.cl[i], style_tint, attenuation, shadow);
+          if (is_directional && (light.flags & LIGHT_HARD_SUN_IN_VOLUME) != 0 &&
+              stack.cl[i].type == LIGHT_DIFFUSE)
+          {
+            hard_sun_full += stack.cl[i].light_unshadowed - prev_full;
+            hard_sun_lit += stack.cl[i].light_shadowed - prev_lit;
+          }
         }
       }
     }
@@ -170,6 +199,7 @@ EvalCtx<true> init_from_reflect_ctx(EvalCtx<false> ctx)
   ctx_tr.texel = ctx.texel;
   ctx_tr.thickness = ctx.thickness;
   ctx_tr.receiver_light_set = ctx.receiver_light_set;
+  ctx_tr.receiver_object_id = ctx.receiver_object_id;
   ctx_tr.terminator_normal_offset = ctx.terminator_normal_offset;
   ctx_tr.terminator_geometry_offset = ctx.terminator_geometry_offset;
   ctx_tr.ray_count = ctx.ray_count;
@@ -185,6 +215,8 @@ struct LightEvalIterator {
 
   void eval_reflection(light::EvalCtx<false> &ctx, float vPz)
   {
+    ctx.hard_sun_full = float3(0.0f);
+    ctx.hard_sun_lit = float3(0.0f);
     if (inner.constants.light_closure_eval_count_reflect > 0) [[static_branch]] {
       light::foreach_visible(light_data, ctx.texel, vPz, ctx, inner);
     }

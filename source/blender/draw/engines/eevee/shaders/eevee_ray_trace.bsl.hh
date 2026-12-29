@@ -18,6 +18,12 @@
 
 namespace eevee::raytrace {
 
+bool hardware_candidate(ClosureUndetermined cl, float roughness, const RayTraceData &rt)
+{
+  return rt.hwrt_mode != 0 && cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID &&
+         roughness <= rt.hwrt_max_roughness;
+}
+
 namespace screen {
 
 struct Resources {
@@ -113,6 +119,13 @@ void trace([[resource_table]] Resources &srt,
   ClosureUndetermined cl = reader.read_bin(texel_fullres, srt.closure_index);
   float roughness = closure_apparent_roughness_get(cl);
 
+  bool hwrt = hardware_candidate(cl, roughness, uni.raytrace_buf);
+  if (hwrt && (uni.raytrace_buf.hwrt_mode == 3 || uni.raytrace_buf.hwrt_history_valid == 0)) {
+    imageStoreFast(srt.ray_time_img, texel, float4(-1.0f));
+    imageStoreFast(srt.ray_radiance_img, texel, float4(0.0f));
+    return;
+  }
+
   /* Transform the ray into view-space. */
   Ray ray_view;
   ray_view.origin = transform_point(view.viewmat, ray.origin);
@@ -177,6 +190,11 @@ void trace([[resource_table]] Resources &srt,
     }
   }
 
+  if (!hit.valid && hwrt) {
+    imageStoreFast(srt.ray_time_img, texel, float4(-1.0f));
+    imageStoreFast(srt.ray_radiance_img, texel, float4(0.0f));
+    return;
+  }
   if (!hit.valid) {
     /* Using ray direction as geometric normal to bias the sampling position.
      * This is faster than loading the gbuffer again and averages between reflected and normal
@@ -282,8 +300,10 @@ void trace([[resource_table]] Resources &srt,
 
   PlanarProbeData planar = lightprobe_planes.probe_planar_buf[planar_id];
 
-  /* Tag the ray data so that screen trace will not try to evaluate it and override the result. */
-  imageStoreFast(srt.ray_data_img, texel, float4(ray_data_im.xyz, -ray_data_im.w));
+  bool hwrt = hardware_candidate(cl, roughness, uni.raytrace_buf);
+  if (hwrt && uni.raytrace_buf.hwrt_mode == 3) {
+    return;
+  }
 
   Ray ray;
   ray.origin = P;
@@ -307,6 +327,11 @@ void trace([[resource_table]] Resources &srt,
   ScreenTraceHitData hit = raytrace_planar(
       view, uni.raytrace_buf, lightprobe_planes.planar_depth_tx, planar, rand_trace, ray_view);
 
+  if (!hit.valid && hwrt) {
+    return;
+  }
+  /* Only completed planar rays suppress the screen and hardware passes. */
+  imageStoreFast(srt.ray_data_img, texel, float4(ray_data_im.xyz, -ray_data_im.w));
   if (hit.valid) {
     /* Evaluate radiance at hit-point. */
     radiance = raytrace_sample_screen(view,

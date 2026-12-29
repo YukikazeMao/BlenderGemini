@@ -24,7 +24,7 @@ void DDGIModule::ensure_dummy_textures()
     dummy_black_tx_.clear(float4(0.0f));
   }
   if (!dummy_dist_tx_.is_valid()) {
-    dummy_dist_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16, int2(1), usage);
+    dummy_dist_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_32_32, int2(1), usage);
     dummy_dist_tx_.clear(float4(100.0f, 10000.0f, 0.0f, 0.0f));
   }
   if (!dummy_probe_data_tx_.is_valid()) {
@@ -58,22 +58,23 @@ void DDGIModule::init()
   /* Respect panoramic camera raytracing disablement & hardware ray query capability. */
   const bool is_panoramic = inst_.camera.is_panoramic();
   enabled_ = (sce_eevee.ddgi_flags & SCE_EEVEE_DDGI_ENABLED) != 0 &&
-             DDGIRayTraceBackend::is_supported() && !is_panoramic;
+             RTSceneModule::is_supported() && !is_panoramic;
   debug_probes_ = (sce_eevee.ddgi_flags & SCE_EEVEE_DDGI_DEBUG_PROBES) != 0;
 
   rays_per_probe_ = std::clamp(sce_eevee.ddgi_rays_per_probe, 32, 256);
+}
+
+bool DDGIModule::is_active() const
+{
+  return enabled_ && has_active_volume_ && inst_.rt_scene.is_valid() && atlas_ready_;
 }
 
 void DDGIModule::begin_sync()
 {
   has_active_volume_ = false;
   atlas_ready_ = false;
-  best_volume_dist_sq_ = FLT_MAX;
+  volume_candidates_.clear();
 
-  if (!enabled_) {
-    return;
-  }
-  accel_.begin_sync();
 }
 
 void DDGIModule::sync_object(const ObjectRef &ob_ref)
@@ -87,40 +88,77 @@ void DDGIModule::sync_object(const ObjectRef &ob_ref)
     const blender::LightProbe &prb = DRW_object_get_data_for_drawing<const blender::LightProbe>(
         *ob);
     if (prb.type == LIGHTPROBE_TYPE_DDGI) {
-      const float3 cam_pos = inst_.camera.data_get().viewinv.location();
-      const float3 vol_pos = ob_ref.object_to_world().location();
-      const float dist_sq = math::distance_squared(cam_pos, vol_pos);
-      if (!has_active_volume_ || dist_sq < best_volume_dist_sq_) {
-        has_active_volume_ = true;
-        best_volume_dist_sq_ = dist_sq;
-        volume_to_world_ = ob_ref.object_to_world();
-        world_to_volume_ = math::invert(volume_to_world_);
-        probe_counts_ = int3(std::clamp(prb.ddgi_resolution[0], 2, 64),
-                             std::clamp(prb.ddgi_resolution[1], 2, 64),
-                             std::clamp(prb.ddgi_resolution[2], 2, 64));
-        volume_intensity_scale_ = std::max(prb.ddgi_intensity_scale, 0.0f);
-        use_relocation_ = (prb.ddgi_flag & LIGHTPROBE_DDGI_USE_RELOCATION) != 0;
-        use_classification_ = (prb.ddgi_flag & LIGHTPROBE_DDGI_USE_CLASSIFICATION) != 0;
+      const float4x4 &obmat = ob_ref.object_to_world();
+      /* Skip degenerate / zero-scale volumes whose inverse matrix would produce NaN/Inf. */
+      if (std::abs(math::determinant(float3x3(obmat))) <= 1e-8f) {
+        return;
       }
+      VolumeCandidate candidate{};
+      candidate.volume_to_world = obmat;
+      candidate.world_to_volume = math::invert(obmat);
+      candidate.probe_counts = int3(std::clamp(prb.ddgi_resolution[0], 2, 64),
+                                    std::clamp(prb.ddgi_resolution[1], 2, 64),
+                                    std::clamp(prb.ddgi_resolution[2], 2, 64));
+      candidate.intensity_scale = std::max(prb.ddgi_intensity_scale, 0.0f);
+      candidate.use_relocation = (prb.ddgi_flag & LIGHTPROBE_DDGI_USE_RELOCATION) != 0;
+      candidate.use_classification = (prb.ddgi_flag & LIGHTPROBE_DDGI_USE_CLASSIFICATION) != 0;
+      volume_candidates_.append(candidate);
     }
-    return;
-  }
-
-  if (ob->type == OB_MESH) {
-    accel_.sync_mesh_object(ob, ob_ref.object_to_world());
-  }
-  else if (ob->type == OB_LAMP) {
-    accel_.sync_light_object(ob, ob_ref.object_to_world());
   }
 }
 
-void DDGIModule::end_sync()
+bool DDGIModule::select_closest_volume()
 {
-  if (enabled_) {
-    accel_.end_sync();
-    if (has_active_volume_ && accel_.is_valid()) {
-      atlas_ready_ = ensure_atlas_textures();
+  if (volume_candidates_.is_empty()) {
+    has_active_volume_ = false;
+    return false;
+  }
+
+  const float3 cam_pos = inst_.camera.data_get().viewinv.location();
+  int best_idx = 0;
+  float best_dist_sq = math::distance_squared(cam_pos,
+                                              volume_candidates_[0].volume_to_world.location());
+  for (int i = 1; i < int(volume_candidates_.size()); i++) {
+    const float dist_sq = math::distance_squared(cam_pos,
+                                                 volume_candidates_[i].volume_to_world.location());
+    if (dist_sq < best_dist_sq) {
+      best_dist_sq = dist_sq;
+      best_idx = i;
     }
+  }
+
+  const VolumeCandidate &chosen = volume_candidates_[best_idx];
+  const bool changed = !has_active_volume_ || volume_to_world_ != chosen.volume_to_world ||
+                       probe_counts_ != chosen.probe_counts ||
+                       use_relocation_ != chosen.use_relocation ||
+                       use_classification_ != chosen.use_classification ||
+                       volume_intensity_scale_ != chosen.intensity_scale;
+  has_active_volume_ = true;
+  volume_to_world_ = chosen.volume_to_world;
+  world_to_volume_ = chosen.world_to_volume;
+  probe_counts_ = chosen.probe_counts;
+  volume_intensity_scale_ = chosen.intensity_scale;
+  use_relocation_ = chosen.use_relocation;
+  use_classification_ = chosen.use_classification;
+  return changed;
+}
+
+void DDGIModule::reset_history_textures(const DDGIVolumeData &data)
+{
+  const float init_dist = std::min(data.params.z, data.intensity_and_bounce.z);
+  irradiance_tx_.clear(float4(0.0f));
+  distance_tx_.clear(float4(init_dist, init_dist * init_dist, 0.0f, 0.0f));
+  probe_data_tx_.clear(float4(0.0f));
+  frame_index_ = 0;
+  is_first_frame_ = true;
+}
+
+void DDGIModule::end_sync(const RTSceneModule::Changes &changes)
+{
+  const bool lights_changed = changes.lights;
+  const bool irradiance_reset_needed = changes.irradiance_reset;
+  if (has_active_volume_ && inst_.rt_scene.is_valid()) {
+    atlas_ready_ = ensure_atlas_textures();
   }
 
   const bool active = is_active();
@@ -131,7 +169,8 @@ void DDGIModule::end_sync()
   }
 
   const DDGIVolumeData data = active ? volume_data() : DDGIVolumeData{};
-  const int changed_flags = previous.flags_and_frame.x ^ data.flags_and_frame.x;
+  const int changed_flags = (previous.flags_and_frame.x ^ data.flags_and_frame.x) &
+                            ~DDGI_FLAG_FIRST_FRAME;
   const bool history_changed =
       active && (!was_active || previous.volume_to_world != data.volume_to_world ||
                  previous.probe_counts_and_rays != data.probe_counts_and_rays ||
@@ -139,13 +178,33 @@ void DDGIModule::end_sync()
                  previous.params.z != data.params.z ||
                  previous.intensity_and_bounce.y != data.intensity_and_bounce.y);
 
+  const float current_scene_time = float(inst_.scene->r.cfra) + inst_.scene->r.subframe;
+  const bool frame_changed = has_last_scene_time_ && (current_scene_time != last_scene_time_);
+  last_scene_time_ = current_scene_time;
+  has_last_scene_time_ = true;
+  const bool is_time_stepping = inst_.is_playback || frame_changed;
+  const bool do_irradiance_reset = active && irradiance_reset_needed && !is_time_stepping;
+
   if (history_changed) {
-    /* Use the distance atlas' visibility range and keep the second moment finite in FP16. */
-    const float init_dist = std::min({data.params.z, data.intensity_and_bounce.z, 255.0f});
+    reset_history_textures(data);
+    irradiance_warmup_needed_ = false;
+    light_adapt_frames_ = 0;
+  }
+  else if (do_irradiance_reset) {
+    /* When paused on a frame and editing material Emission or Light shader nodes, clear only
+     * irradiance history (keeping distance moments & probe relocation intact) and run a fast
+     * warmup so editing emission up or down converges monotonically instead of creeping brighter
+     * on unconverged viewport history. */
     irradiance_tx_.clear(float4(0.0f));
-    distance_tx_.clear(float4(init_dist, init_dist * init_dist, 0.0f, 0.0f));
-    probe_data_tx_.clear(float4(0.0f));
-    frame_index_ = 0;
+    irradiance_warmup_needed_ = true;
+    light_adapt_frames_ = 0;
+  }
+  else if (active && lights_changed) {
+    /* Keep irradiance history intact during timeline playback / scrubbing or rotating lights
+     * (e.g. animated light cookies or Sun) so temporal hysteresis prevents flickering. */
+    if (!is_time_stepping) {
+      light_adapt_frames_ = 6;
+    }
   }
 
   /* The viewport may already have completed its sample budget. Start fresh when the
@@ -154,9 +213,12 @@ void DDGIModule::end_sync()
       history_changed || changed_flags != 0 ||
       previous.spacing_yz_and_bias.zw() != data.spacing_yz_and_bias.zw() ||
       previous.intensity_and_bounce.x != data.intensity_and_bounce.x;
-  if (inst_.is_viewport() && (appearance_changed || previous.params.x != data.params.x)) {
+  if (inst_.is_viewport() &&
+      (appearance_changed || lights_changed || do_irradiance_reset ||
+       previous.params.x != data.params.x))
+  {
     inst_.sampling.reset();
-    if (appearance_changed) {
+    if (appearance_changed || do_irradiance_reset) {
       inst_.film.invalidate_history();
     }
   }
@@ -199,8 +261,8 @@ bool DDGIModule::ensure_atlas_textures()
        8},
       {distance_tx_,
        int2(probes_xz, probes_y) * DDGI_DISTANCE_TILE_RES,
-       TextureFormat::SFLOAT_16_16,
-       4},
+       TextureFormat::SFLOAT_32_32,
+       8},
       {ray_hit_tx_, int2(rays_per_probe_, total_probes), TextureFormat::SFLOAT_16_16_16_16, 8},
       {probe_data_tx_, int2(probes_xz, probes_y), TextureFormat::SFLOAT_16_16_16_16, 8},
   };
@@ -283,19 +345,27 @@ DDGIVolumeData DDGIModule::volume_data() const
   data.spacing_yz_and_bias = float4(spacing.y, spacing.z, normal_bias, view_bias);
   data.probe_counts_and_rays = int4(
       probe_counts_.x, probe_counts_.y, probe_counts_.z, rays_per_probe_);
-  data.flags_and_frame = int4(flags, 0, accel_.light_count(), accel_.instance_count());
+  data.flags_and_frame = int4(flags, 0, inst_.rt_scene.light_count(), inst_.rt_scene.instance_count());
   data.params = float4(hysteresis, 5.0f, max_ray_dist, 0.25f);
   data.intensity_and_bounce = float4(
       total_intensity, bounce_energy, max_probe_dist, min_spacing_world);
   return data;
 }
 
-void DDGIModule::update(View &view)
+void DDGIModule::dispatch_update_iteration(View &view,
+                                           bool first_frame,
+                                           float hysteresis_override)
 {
-  if (!is_active()) {
-    return;
-  }
+  const float saved_hysteresis = volume_buf_.params.x;
+  const int saved_flags = volume_buf_.flags_and_frame.x;
 
+  volume_buf_.params.x = hysteresis_override;
+  if (first_frame) {
+    volume_buf_.flags_and_frame.x |= DDGI_FLAG_FIRST_FRAME;
+  }
+  else {
+    volume_buf_.flags_and_frame.x &= ~DDGI_FLAG_FIRST_FRAME;
+  }
   volume_buf_.flags_and_frame.y = frame_index_;
   volume_buf_.random_rotation_quat = random_unit_quaternion(frame_index_);
   volume_buf_.push_update();
@@ -308,11 +378,7 @@ void DDGIModule::update(View &view)
     pass.init();
     pass.shader_set(inst_.shaders.static_shader_get(DDGI_RAY_TRACE));
     pass.bind_ubo(DDGI_BUF_SLOT, &volume_buf_);
-    pass.bind_tlas(0, accel_.tlas());
-    pass.bind_ssbo(0, &accel_.instance_buf());
-    pass.bind_ssbo(1, &accel_.tri_normal_buf());
-    pass.bind_ssbo(2, &accel_.light_buf());
-    pass.bind_ssbo(3, &accel_.material_buf());
+    inst_.rt_scene.bind_resources(pass);
     pass.bind_texture(DDGI_IRRADIANCE_TEX_SLOT, &irradiance_tx_);
     pass.bind_texture(DDGI_DISTANCE_TEX_SLOT, &distance_tx_);
     pass.bind_texture(DDGI_PROBE_DATA_TEX_SLOT, &probe_data_tx_);
@@ -322,20 +388,8 @@ void DDGIModule::update(View &view)
     inst_.manager->submit(pass, view);
   }
 
-  /* Pass 2: Probe classification (active/inactive) & wall relocation. */
-  if (use_relocation_ || use_classification_) {
-    PassSimple &pass = classify_ps_;
-    pass.init();
-    pass.shader_set(inst_.shaders.static_shader_get(DDGI_CLASSIFY));
-    pass.bind_ubo(DDGI_BUF_SLOT, &volume_buf_);
-    pass.bind_texture("ddgi_ray_hit_tx", &ray_hit_tx_);
-    pass.bind_image("ddgi_probe_data_img", &probe_data_tx_);
-    pass.dispatch(int3(int(divide_ceil_u(uint(total_probes), 64u)), 1, 1));
-    pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
-    inst_.manager->submit(pass, view);
-  }
-
-  /* Pass 3A: Blend Irradiance octahedral atlas + 1px border copy (1 workgroup per probe: 8x8). */
+  /* Pass 2A: Blend Irradiance octahedral atlas BEFORE classify updates probe active flags,
+   * so reactivated probes are never blended with Pass 1's dummy zero rays. */
   {
     PassSimple &pass = blend_irradiance_ps_;
     pass.init();
@@ -349,7 +403,7 @@ void DDGIModule::update(View &view)
     inst_.manager->submit(pass, view);
   }
 
-  /* Pass 3B: Blend Distance moments octahedral atlas + 1px border copy (1 workgroup per probe: 16x16). */
+  /* Pass 2B: Blend Distance moments octahedral atlas + 1px border copy (1 workgroup per probe: 16x16). */
   {
     PassSimple &pass = blend_distance_ps_;
     pass.init();
@@ -363,7 +417,71 @@ void DDGIModule::update(View &view)
     inst_.manager->submit(pass, view);
   }
 
+  /* Pass 3: Probe classification (active/inactive) & wall relocation for next update. */
+  if (use_relocation_ || use_classification_) {
+    PassSimple &pass = classify_ps_;
+    pass.init();
+    pass.shader_set(inst_.shaders.static_shader_get(DDGI_CLASSIFY));
+    pass.bind_ubo(DDGI_BUF_SLOT, &volume_buf_);
+    pass.bind_texture("ddgi_ray_hit_tx", &ray_hit_tx_);
+    pass.bind_image("ddgi_probe_data_img", &probe_data_tx_);
+    pass.dispatch(int3(int(divide_ceil_u(uint(total_probes), 64u)), 1, 1));
+    pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+    inst_.manager->submit(pass, view);
+  }
+
+  volume_buf_.params.x = saved_hysteresis;
+  volume_buf_.flags_and_frame.x = saved_flags;
   frame_index_ = (frame_index_ + 1) & 0xFFFF;
+}
+
+void DDGIModule::update(View &view)
+{
+  if (!enabled_ || !inst_.rt_scene.is_valid()) {
+    return;
+  }
+
+  /* Re-check closest volume on camera movement (e.g. viewport orbit across multiple volumes). */
+  if (volume_candidates_.size() > 1 && select_closest_volume()) {
+    atlas_ready_ = ensure_atlas_textures();
+    if (atlas_ready_) {
+      const DDGIVolumeData data = volume_data();
+      reset_history_textures(data);
+      volume_buf_ = data;
+    }
+  }
+
+  if (!is_active()) {
+    return;
+  }
+
+  const float base_hysteresis = volume_buf_.params.x;
+  if (is_first_frame_ || irradiance_warmup_needed_) {
+    /* Fast multi-bounce warmup on cold start (both viewport & offline F12) and after emissive or
+     * light-shader edits so probes immediately converge to steady state instead of drifting
+     * brighter across subsequent low-sample viewport edits. */
+    constexpr int kWarmupIterations = 4;
+    for (int i = 0; i < kWarmupIterations; i++) {
+      const bool first = (i == 0);
+      const float warm_hyst = first ? 0.0f : std::min(base_hysteresis, 0.50f);
+      dispatch_update_iteration(view, first, warm_hyst);
+    }
+    is_first_frame_ = false;
+    irradiance_warmup_needed_ = false;
+    light_adapt_frames_ = 0;
+    return;
+  }
+
+  float effective_hysteresis = base_hysteresis;
+  if (light_adapt_frames_ > 0 && !inst_.is_playback) {
+    /* Smoothly lower hysteresis when interactively moving lights (paused) without introducing
+     * Monte Carlo shimmer during continuous timeline playback. */
+    effective_hysteresis = std::min(base_hysteresis, 0.84f);
+    light_adapt_frames_--;
+  }
+
+  dispatch_update_iteration(view, is_first_frame_, effective_hysteresis);
+  is_first_frame_ = false;
 }
 
 void DDGIModule::draw_debug(View &view, Framebuffer &fb)
@@ -380,7 +498,7 @@ void DDGIModule::draw_debug(View &view, Framebuffer &fb)
   PassSimple &pass = debug_probes_ps_;
   pass.init();
   /* EEVEE 5.3 uses Reverse-Z depth buffer (near=1, far=0). */
-  pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_GREATER_EQUAL);
+  pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_GREATER_EQUAL);
   pass.shader_set(inst_.shaders.static_shader_get(DDGI_DEBUG_PROBES));
   bind_resources(pass);
   /* Procedural billboard / sphere proxy per probe (6 vertices per probe quad). */

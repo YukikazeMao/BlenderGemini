@@ -220,6 +220,7 @@ set(SRC_KERNEL_INTEGRATOR_HEADERS
 set(SRC_KERNEL_LIGHT_HEADERS
   light/area.h
   light/background.h
+  light/blocker.h
   light/common.h
   light/distribution.h
   light/light.h

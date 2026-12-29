@@ -61,6 +61,7 @@ void forward_lighting_eval(KernelGlobals &kg,
      * by 1 for this evaluation and skip evaluating the transmission closure twice. */
     ObjectInfos object_infos = infos.get(resource_id);
     ctx.receiver_light_set = receiver_light_set_get(object_infos);
+    ctx.receiver_object_id = resource_id;
     ctx.terminator_normal_offset = object_infos.shadow_terminator_normal_offset;
     ctx.terminator_geometry_offset = object_infos.shadow_terminator_geometry_offset;
     ctx.ray_count = uni.uniform_buf.shadow.ray_count;

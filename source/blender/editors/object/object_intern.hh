@@ -189,6 +189,12 @@ void OBJECT_OT_light_linking_blockers_link(wmOperatorType *ot);
 
 void OBJECT_OT_light_linking_unlink_from_collection(wmOperatorType *ot);
 
+void OBJECT_OT_light_blocker_add(wmOperatorType *ot);
+void OBJECT_OT_light_blocker_new_mesh(wmOperatorType *ot);
+void OBJECT_OT_light_blocker_remove(wmOperatorType *ot);
+void OBJECT_OT_light_collection_override_add(wmOperatorType *ot);
+void OBJECT_OT_light_collection_override_remove(wmOperatorType *ot);
+
 /* object_camera.cc */
 
 void OBJECT_OT_camera_custom_update(wmOperatorType *ot);

@@ -304,6 +304,17 @@ static void rna_def_light(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Volume Factor", "Volume light multiplier");
   RNA_def_property_update(prop, 0, "rna_Light_update");
 
+  prop = RNA_def_property(srna, "volume_contrast", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "volume_contrast");
+  RNA_def_property_float_default(prop, 0.0f);
+  RNA_def_property_range(prop, 0.0f, 4.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 1.0f, 0.01, 2);
+  RNA_def_property_ui_text(
+      prop,
+      "体积对比度",
+      "单独调节该灯光在体积散射中的对比度；提高后可剔除低亮度低对比雾气，保留明显的高亮体积射线（Godray）");
+  RNA_def_property_update(prop, 0, "rna_Light_update");
+
   prop = RNA_def_property(srna, "indirect_factor", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "indirect_fac");
   RNA_def_property_float_default(prop, 1.0f);
@@ -550,6 +561,32 @@ static void rna_def_light_shadow(StructRNA *srna, bool sun)
   RNA_def_property_update(prop, 0, "rna_Light_draw_update");
 
   /* Eevee */
+  if (!sun) {
+    prop = RNA_def_property(srna, "use_shadow_projection_jitter", PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(prop, nullptr, "shadow_projection_flags", 1);
+    RNA_def_property_ui_text(prop, "Subpixel Projection Jitter",
+                             "Shift the shadow raster grid per sample without moving the light");
+    RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+    prop = RNA_def_property(srna, "use_shadow_focus", PROP_BOOLEAN, PROP_NONE);
+    RNA_def_property_boolean_sdna(prop, nullptr, "shadow_projection_flags", 2);
+    RNA_def_property_ui_text(prop, "Local High Precision Projection",
+                             "Add a cropped shadow projection around the collection bounds");
+    RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+
+    prop = RNA_def_property(srna, "shadow_focus_collection", PROP_POINTER, PROP_NONE);
+    RNA_def_property_struct_type(prop, "Collection");
+    RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+    RNA_def_property_ui_text(prop, "Target Collection",
+                             "Visible geometry defining the region, including child collections");
+    RNA_def_property_update(prop, 0, "rna_Light_style_image_update");
+
+    prop = RNA_def_property(srna, "shadow_focus_margin", PROP_FLOAT, PROP_FACTOR);
+    RNA_def_property_range(prop, 0.0f, 1.0f);
+    RNA_def_property_ui_text(prop, "Margin", "Extra coverage around the target bounds");
+    RNA_def_property_update(prop, 0, "rna_Light_draw_update");
+  }
+
   prop = RNA_def_property(srna, "shadow_filter_radius", PROP_FLOAT, PROP_NONE);
   RNA_def_property_range(prop, 0.0f, FLT_MAX);
   RNA_def_property_ui_range(prop, 0.0f, 5.0f, 1.0f, 2);

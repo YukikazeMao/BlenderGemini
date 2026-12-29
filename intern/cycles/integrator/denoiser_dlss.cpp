@@ -15,7 +15,9 @@
 #  include "util/vector.h"
 
 #  define NVSDK_NGX_HEADER_ONLY
+#  define NGXProgressCallbackHelper CyclesNGXProgressCallbackHelper
 #  include <nvsdk_ngx.h>
+#  undef NGXProgressCallbackHelper
 #  include <nvsdk_ngx_defs.h>
 #  include <nvsdk_ngx_defs_dlssd.h>
 

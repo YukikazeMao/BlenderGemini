@@ -172,7 +172,8 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
       gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
     }
   }
-  const bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset;
+  const bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset ||
+                             (uni.uniform_buf.scene.light_override_active != 0u);
 
   float3 gbuffer_dither = sampling.rng_3D_get(SAMPLING_GBUFFER_U);
   gbuffer::Packed gbuf = gbuffer::pack(

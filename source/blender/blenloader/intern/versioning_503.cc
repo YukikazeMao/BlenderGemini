@@ -745,6 +745,12 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
     bke::mesh_skin_to_generic(mesh);
   }
 
+  if (fd && !DNA_struct_member_exists(fd->filesdna, "Light", "float", "shadow_focus_margin")) {
+    for (Light &la : bmain->lights) {
+      la.shadow_focus_margin = 0.15f;
+    }
+  }
+
   if (fd && !DNA_struct_member_exists(fd->filesdna, "Light", "float", "indirect_fac")) {
     for (Light &la : bmain->lights) {
       la.indirect_fac = 1.0f;
@@ -767,6 +773,15 @@ void blo_do_versions_503(FileData *fd, Library * /*lib*/, Main *bmain)
         fd->filesdna, "SceneEEVEE", "float", "rt_thickness_max_distance");
     const SceneEEVEE defaults{};
 
+    if (!DNA_struct_member_exists(fd->filesdna, "RaytraceEEVEE", "float", "hwrt_max_distance")) {
+      for (Scene &scene : bmain->scenes) {
+        RaytraceEEVEE &rt = scene.eevee.ray_tracing_options;
+        rt.hwrt_max_roughness = defaults.ray_tracing_options.hwrt_max_roughness;
+        rt.hwrt_max_distance = defaults.ray_tracing_options.hwrt_max_distance;
+        rt.hwrt_bounces = defaults.ray_tracing_options.hwrt_bounces;
+        rt.hwrt_shadow_samples = defaults.ray_tracing_options.hwrt_shadow_samples;
+      }
+    }
     if (missing_ddgi) {
       for (Scene &scene : bmain->scenes) {
         SceneEEVEE &eevee = scene.eevee;

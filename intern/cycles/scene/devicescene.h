@@ -62,6 +62,9 @@ class DeviceScene {
   /* lights */
   device_vector<KernelLightDistribution> light_distribution;
   device_vector<KernelLight> lights;
+  device_vector<KernelLightBlocker> light_blockers;
+  device_vector<float> light_blocker_sdfs;
+  device_vector<KernelLightCollectionOverride> light_collection_overrides;
   device_vector<float2> light_background_marginal_cdf;
   device_vector<float2> light_background_conditional_cdf;
 

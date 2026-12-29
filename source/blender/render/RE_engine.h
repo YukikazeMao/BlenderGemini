@@ -137,7 +137,13 @@ using update_render_passes_cb_t = void (*)(void *userdata,
                                            const char *chanid,
                                            eNodeSocketDatatype type);
 
+/** Scratch storage owned by a single offline engine, released with its depsgraph. */
+struct RenderEngineFrameCache {
+  virtual ~RenderEngineFrameCache() = default;
+};
+
 struct RenderEngine {
+  RenderEngineFrameCache *frame_cache;
   RenderEngineType *type;
   void *py_instance;
 

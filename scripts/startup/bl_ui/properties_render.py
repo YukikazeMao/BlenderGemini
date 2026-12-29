@@ -467,6 +467,8 @@ class RENDER_PT_eevee_depth_of_field(RenderButtonsPanel, Panel):
         col.prop(props, "bokeh_max_size")
         col.prop(props, "bokeh_threshold")
         col.prop(props, "bokeh_neighbor_max")
+        col.prop(props, "bokeh_edge_sharpness", slider=True)
+        col.prop(props, "use_bokeh_full_resolution")
 
         col = layout.column(align=False, heading="Jitter Camera")
         row = col.row(align=True)
@@ -570,6 +572,13 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
         options = context.scene.eevee.ray_tracing_options
 
         col.prop(options, "resolution_scale")
+        if props.ray_tracing_method in {'HYBRID', 'HARDWARE'}:
+            for key in ("max_roughness", "max_distance", "bounces", "shadow_samples",
+                        "compact", "filter", "textures", "debug"):
+                col.prop(options, "hwrt_" + key)
+            import gpu
+            if gpu.platform.backend_type_get() != 'VULKAN':
+                col.label(text="Using Screen on this backend", icon='INFO')
 
 
 class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
@@ -593,7 +602,7 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
 
         props = context.scene.eevee.ray_tracing_options
 
-        use_screen_trace = (context.scene.eevee.ray_tracing_method == 'SCREEN')
+        use_screen_trace = (context.scene.eevee.ray_tracing_method != 'PROBE')
 
         col = layout.column()
         sub = col.column(align=False)
@@ -951,6 +960,15 @@ class RENDER_PT_eevee_sampling_shadows(RenderButtonsPanel, Panel):
         col.prop(props, "shadow_ray_count", text="Rays")
         col.prop(props, "shadow_step_count", text="Steps")
 
+        if hasattr(props, "use_shadow_poisson"):
+            col = layout.column(heading="阴影降噪", align=True)
+            row = col.row()
+            row.active = props.shadow_ray_count > 1
+            row.prop(props, "use_shadow_poisson", text="分层泊松盘采样 (2–4 Rays)")
+            col.prop(props, "use_shadow_bilateral", text="五点联合双边滤波")
+            col.prop(props, "use_shadow_temporal", text="时间累积 (交互视口)")
+            col.prop(props, "use_shadow_atrous", text="方差引导 À-Trous (高质量)")
+
         col = layout.column(align=False, heading="Volume Shadows")
         row = col.row(align=True)
         sub = row.row(align=True)
@@ -996,6 +1014,10 @@ class RENDER_PT_eevee_sampling_viewport(RenderButtonsPanel, Panel):
         col.prop(props, "taa_samples", text="Samples")
         col.prop(props, "use_taa_reprojection", text="Temporal Reprojection")
         col.prop(props, "use_shadow_jitter_viewport", text="Jittered Shadows")
+        col.prop(props, "use_oidn_viewport", text="OIDN 光照降噪")
+        if props.use_oidn_viewport:
+            col.label(text="静止视口渐弱至 16 采样", icon='INFO')
+        col.prop(props, "use_dlaa", text="DLAA 抗锯齿 (Vulkan)")
 
         # Add SSS sample count here.
 
@@ -1019,7 +1041,12 @@ class RENDER_PT_eevee_sampling_render(RenderButtonsPanel, Panel):
 
         col = layout.column(align=True)
         col.prop(props, "taa_render_samples", text="Samples")
+        col.prop(props, "use_oidn_render", text="OIDN 光照降噪")
+        if props.use_oidn_render and props.taa_render_samples >= 64:
+            col.label(text="实际采样达到 64 时跳过 OIDN", icon='INFO')
         col.prop(props, "time_limit")
+        col.separator()
+        col.prop(props, "use_dlaa", text="DLAA 抗锯齿 (Vulkan)")
 
         # Add SSS sample count here.
 

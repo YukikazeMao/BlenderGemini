@@ -46,7 +46,7 @@ struct [[host_shared]] ShadowSceneData {
   bool32_t use_jitter;
   /* Output atomic counter instead of depth. */
   bool32_t use_debug_cost;
-  int _pad0;
+  bool32_t use_poisson;
   int _pad1;
   int _pad2;
 };
@@ -54,7 +54,7 @@ struct [[host_shared]] ShadowSceneData {
 struct [[host_shared]] SceneData {
   float time;
   float frame;
-  uint _pad0;
+  uint light_override_active;
   uint _pad1;
 };
 

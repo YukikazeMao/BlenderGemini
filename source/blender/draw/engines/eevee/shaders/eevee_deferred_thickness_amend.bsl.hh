@@ -91,7 +91,6 @@ template void light::foreach_visible<thickness::FromShadowEvalCtx, ShadowRenderD
 namespace eevee {
 
 struct ThicknessAmend {
-  [[sampler(0)]] usampler2DArray gbuf_header_tx;
   [[image(0, read_write, UNORM_16_16)]] image2DArray gbuf_normal_img;
 };
 
@@ -119,13 +118,6 @@ void amend_frag([[resource_table]] ThicknessAmend &srt,
                 [[frag_coord]] const float4 frag_co)
 {
   int2 texel = int2(frag_co.xy);
-
-  /* Do not overwrite thickness for pixels that requested Hardware RT Thickness estimation. */
-  const gbuffer::Header header = gbuffer::Header::from_data(
-      texelFetch(srt.gbuf_header_tx, int3(texel, 0), 0).r);
-  if (header.use_rt_thickness()) {
-    return;
-  }
 
   /* Bias the shading point position because of depth buffer precision.
    * Constant is taken from https://www.terathon.com/gdc07_lengyel.pdf. */

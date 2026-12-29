@@ -29,6 +29,10 @@
 
 namespace blender {
 
+namespace gpu {
+void vk_dlaa_device_shutdown();
+}  // namespace gpu
+
 static CLG_LogRef LOG = {"gpu.vulkan"};
 
 namespace gpu {
@@ -109,6 +113,8 @@ void VKDevice::deinit()
   }
 
   deinit_submission_thread();
+
+  gpu::vk_dlaa_device_shutdown();
 
   dummy_buffer.free();
   samplers_.free();

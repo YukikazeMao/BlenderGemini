@@ -22,10 +22,18 @@
 #include "util/log.h"
 #include "util/task.h"
 
+#include "BKE_collection.hh"
 #include "BKE_duplilist.hh"
 #include "BKE_layer.hh"
+#include "BKE_light_linking.h"
 #include "BKE_material.hh"
 #include "BKE_object.hh"
+
+#include "BLI_math_matrix.hh"
+#include "BLI_math_vector.hh"
+
+#include "DNA_collection_types.h"
+#include "DNA_object_types.h"
 
 #include "DEG_depsgraph_query.hh"
 
@@ -311,6 +319,30 @@ Object *BlenderSync::sync_object(blender::ViewLayer &b_view_layer,
   }
   object->set_asset_name(parent_name);
 
+  /* Per-collection light intensity override bitmask (must run even if object itself wasn't
+   * otherwise tagged for sync, because collection membership or light override lists can change
+   * independently). */
+  uint64_t override_mask = 0;
+  if (!light_override_obj_masks.empty()) {
+    const blender::Object *orig_ob = blender::DEG_get_original(&b_ob);
+    const auto it = light_override_obj_masks.find(orig_ob);
+    if (it != light_override_obj_masks.end()) {
+      override_mask |= it->second;
+    }
+    if (b_parent && b_parent != &b_ob) {
+      const blender::Object *orig_parent = blender::DEG_get_original(b_parent);
+      const auto pit = light_override_obj_masks.find(orig_parent);
+      if (pit != light_override_obj_masks.end()) {
+        override_mask |= pit->second;
+      }
+    }
+  }
+  object->set_light_override_collection_mask(override_mask);
+
+  if (b_ob.type == blender::OB_LAMP) {
+    sync_object_light_blockers_and_overrides(b_deg_iter_data.graph, b_ob, object);
+  }
+
   /* object sync
    * transform comparison should not be needed, but duplis don't work perfect
    * in the depsgraph and may not signal changes, so this is a workaround */
@@ -476,6 +508,7 @@ void BlenderSync::sync_objects(blender::Depsgraph &b_depsgraph,
     /* Object to geometry instance mapping is built for the reference time, as other
      * times just look up the corresponding geometry. */
     instance_geometries_by_object.clear();
+    sync_light_override_collections(b_depsgraph);
   }
 
   /* initialize culling */
@@ -675,6 +708,190 @@ void BlenderSync::sync_objects_and_motion(blender::RenderData &b_render,
 
   /* Restore the frame that was current before motion synchronization. */
   RE_engine_frame_set(b_engine, frame_center, subframe_center);
+}
+
+void BlenderSync::sync_light_override_collections(blender::Depsgraph &b_depsgraph)
+{
+  light_override_col_bits.clear();
+  light_override_obj_masks.clear();
+
+  blender::DEGObjectIterSettings deg_iter_settings{};
+  deg_iter_settings.depsgraph = &b_depsgraph;
+  deg_iter_settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
+  blender::DEGObjectIterData deg_iter_data{};
+  deg_iter_data.settings = &deg_iter_settings;
+  deg_iter_data.graph = deg_iter_settings.depsgraph;
+  deg_iter_data.flag = deg_iter_settings.flags;
+
+  ITER_BEGIN (blender::DEG_iterator_objects_begin,
+              blender::DEG_iterator_objects_next,
+              blender::DEG_iterator_objects_end,
+              &deg_iter_data,
+              blender::Object *,
+              b_ob)
+  {
+    if (b_ob->type != blender::OB_LAMP || b_ob->light_linking == nullptr) {
+      continue;
+    }
+
+    for (const blender::LightCollectionOverride &ov :
+         b_ob->light_linking->collection_overrides)
+    {
+      if ((ov.flag & blender::LIGHT_COLLECTION_OVERRIDE_ENABLED) == 0 || ov.collection == nullptr) {
+        continue;
+      }
+
+      const blender::Collection *orig_col = blender::DEG_get_original(ov.collection);
+      if (light_override_col_bits.find(orig_col) != light_override_col_bits.end()) {
+        continue;
+      }
+      if (light_override_col_bits.size() >= 64) {
+        continue;
+      }
+
+      const uint bit = uint(light_override_col_bits.size());
+      light_override_col_bits.emplace(orig_col, bit);
+      const uint64_t bit_mask = uint64_t(1) << uint64_t(bit);
+
+      auto collect_collection_objects = [&](auto &&self, const blender::Collection *col) -> void {
+        if (col == nullptr) {
+          return;
+        }
+        for (const blender::CollectionObject &cob : col->gobject) {
+          if (cob.ob) {
+            const blender::Object *orig_ob = blender::DEG_get_original(cob.ob);
+            light_override_obj_masks[orig_ob] |= bit_mask;
+          }
+        }
+        for (const blender::CollectionChild &child : col->children) {
+          self(self, child.collection);
+        }
+      };
+      collect_collection_objects(collect_collection_objects, ov.collection);
+    }
+  }
+  ITER_END;
+}
+
+void BlenderSync::sync_object_light_blockers_and_overrides(blender::Depsgraph *b_depsgraph,
+                                                           blender::Object &b_ob,
+                                                           Object *object)
+{
+  vector<ObjectLightBlocker> new_blockers;
+  vector<ObjectLightOverride> new_overrides;
+
+  if (b_ob.light_linking != nullptr) {
+    constexpr int kSdfRes = 32;
+
+    for (const blender::LightBlocker &b : b_ob.light_linking->light_blockers) {
+      if ((b.flag & blender::LIGHT_BLOCKER_ENABLED) == 0 || b.object == nullptr) {
+        continue;
+      }
+
+      const blender::Object *blocker_ob = b_depsgraph ?
+                                              blender::DEG_get_evaluated(b_depsgraph, b.object) :
+                                              b.object;
+      if (blocker_ob == nullptr) {
+        blocker_ob = b.object;
+      }
+
+      float bmin[3] = {-1.0f, -1.0f, -1.0f};
+      float bmax[3] = {1.0f, 1.0f, 1.0f};
+      std::shared_ptr<vector<float>> sdf_data;
+      int sdf_res = 0;
+
+      if (b.shape == blender::LIGHT_BLOCKER_SHAPE_MESH) {
+        const blender::Object *orig_blocker = blender::DEG_get_original(blocker_ob);
+        auto it = blocker_sdf_cache.find(orig_blocker);
+        if (it != blocker_sdf_cache.end() && it->second.sdf && it->second.res == kSdfRes) {
+          memcpy(bmin, it->second.bounds_min, sizeof(bmin));
+          memcpy(bmax, it->second.bounds_max, sizeof(bmax));
+          sdf_data = it->second.sdf;
+          sdf_res = it->second.res;
+        }
+        else {
+          auto voxels = std::make_shared<vector<float>>(size_t(kSdfRes) * kSdfRes * kSdfRes);
+          if (blender::BKE_light_blocker_build_mesh_sdf(
+                  blocker_ob, kSdfRes, voxels->data(), bmin, bmax))
+          {
+            BlockerSDFCacheEntry entry;
+            memcpy(entry.bounds_min, bmin, sizeof(bmin));
+            memcpy(entry.bounds_max, bmax, sizeof(bmax));
+            entry.res = kSdfRes;
+            entry.sdf = voxels;
+            blocker_sdf_cache[orig_blocker] = entry;
+            sdf_data = std::move(voxels);
+            sdf_res = kSdfRes;
+          }
+          else {
+            blender::BKE_light_blocker_eval_mesh_bounds(blocker_ob, bmin, bmax);
+          }
+        }
+      }
+      else {
+        blender::BKE_light_blocker_eval_mesh_bounds(blocker_ob, bmin, bmax);
+      }
+
+      const blender::float3 center = 0.5f * (blender::float3(bmin) + blender::float3(bmax));
+      const blender::float3 half_ext = blender::math::max(
+          0.5f * (blender::float3(bmax) - blender::float3(bmin)), blender::float3(1e-4f));
+
+      blender::float4x4 local_to_norm = blender::float4x4::identity();
+      local_to_norm[0][0] = 1.0f / half_ext.x;
+      local_to_norm[1][1] = 1.0f / half_ext.y;
+      local_to_norm[2][2] = 1.0f / half_ext.z;
+      local_to_norm[3][0] = -center.x / half_ext.x;
+      local_to_norm[3][1] = -center.y / half_ext.y;
+      local_to_norm[3][2] = -center.z / half_ext.z;
+
+      const blender::float4x4 w2n = local_to_norm *
+                                    blender::math::invert(blocker_ob->object_to_world());
+
+      ObjectLightBlocker entry{};
+      entry.w2n_row0 = make_float4(w2n[0][0], w2n[1][0], w2n[2][0], w2n[3][0]);
+      entry.w2n_row1 = make_float4(w2n[0][1], w2n[1][1], w2n[2][1], w2n[3][1]);
+      entry.w2n_row2 = make_float4(w2n[0][2], w2n[1][2], w2n[2][2], w2n[3][2]);
+      entry.intensity = clamp(b.intensity, 0.0f, 100.0f);
+      entry.softness = clamp(b.softness, 0.0f, 1.0f);
+      entry.shape = b.shape;
+      entry.flags = (b.flag & blender::LIGHT_BLOCKER_INVERT) ? LIGHT_BLOCKER_FLAG_INVERT : 0;
+      entry.sdf_res = sdf_res;
+      entry.sdf_data = std::move(sdf_data);
+      new_blockers.push_back(std::move(entry));
+    }
+
+    for (const blender::LightCollectionOverride &ov :
+         b_ob.light_linking->collection_overrides)
+    {
+      if ((ov.flag & blender::LIGHT_COLLECTION_OVERRIDE_ENABLED) == 0 || ov.collection == nullptr) {
+        continue;
+      }
+
+      const blender::Collection *orig_col = blender::DEG_get_original(ov.collection);
+      const auto it = light_override_col_bits.find(orig_col);
+      if (it == light_override_col_bits.end()) {
+        continue;
+      }
+
+      ObjectLightOverride entry{};
+      entry.col_bit = it->second;
+      entry.intensity = clamp(ov.intensity, 0.0f, 100.0f);
+      new_overrides.push_back(entry);
+    }
+  }
+
+  if (new_blockers != object->light_blockers ||
+      new_overrides != object->light_collection_overrides)
+  {
+    const bool had_overrides = !object->light_collection_overrides.empty();
+    const bool has_overrides = !new_overrides.empty();
+    object->light_blockers = std::move(new_blockers);
+    object->light_collection_overrides = std::move(new_overrides);
+    scene->light_manager->tag_update(scene, LightManager::LIGHT_MODIFIED);
+    if (had_overrides != has_overrides) {
+      object->tag_update(scene);
+    }
+  }
 }
 
 CCL_NAMESPACE_END

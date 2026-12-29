@@ -75,6 +75,7 @@ set(SRC
   intern/gpu_compute.cc
   intern/gpu_context.cc
   intern/gpu_debug.cc
+  intern/gpu_dlaa.cc
   intern/gpu_framebuffer.cc
   intern/gpu_immediate.cc
   intern/gpu_immediate_util.cc
@@ -291,6 +292,7 @@ set(VULKAN_SRC
   vulkan/vk_descriptor_set_layouts.cc
   vulkan/vk_device.cc
   vulkan/vk_device_submission.cc
+  vulkan/vk_dlaa.cc
   vulkan/vk_fence.cc
   vulkan/vk_framebuffer.cc
   vulkan/vk_image_view.cc
@@ -526,6 +528,19 @@ if(WITH_VULKAN_BACKEND)
   )
 
   add_definitions(-DWITH_VULKAN_BACKEND)
+
+  if(WITH_DLSS AND WIN32)
+    find_package(DLSS)
+    if(DLSS_FOUND)
+      get_filename_component(_dlss_sdk_root "${DLSS_INCLUDE_DIR}" DIRECTORY)
+      set(_dlss_ngx_lib "${_dlss_sdk_root}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+      if(EXISTS "${_dlss_ngx_lib}")
+        list(APPEND INC_SYS "${DLSS_INCLUDE_DIR}")
+        list(APPEND LIB "${_dlss_ngx_lib}")
+        add_definitions(-DWITH_DLSS)
+      endif()
+    endif()
+  endif()
 endif()
 
 set(GLSL_SRC

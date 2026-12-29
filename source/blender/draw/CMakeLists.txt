@@ -103,6 +103,7 @@ set(SRC
   engines/eevee/eevee_depth_of_field.cc
   engines/eevee/eevee_engine.cc
   engines/eevee/eevee_film.cc
+  engines/eevee/eevee_oidn.cc
   engines/eevee/eevee_hizbuffer.cc
   engines/eevee/eevee_instance.cc
   engines/eevee/eevee_light.cc
@@ -336,6 +337,7 @@ set(LIB
   PRIVATE bf::render
   PRIVATE bf::windowmanager
   PRIVATE bf::intern::atomic
+  PRIVATE bf::dependencies::optional::openimagedenoise
   PRIVATE bf::dependencies::optional::opensubdiv
 )
 
@@ -431,7 +433,10 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_depth_of_field_tiles.bsl.hh
   engines/eevee/shaders/eevee_fast_gi.bsl.hh
   engines/eevee/shaders/eevee_ddgi_lib.bsl.hh
+  engines/eevee/shaders/eevee_ddgi_gobo_bake.bsl.hh
   engines/eevee/shaders/eevee_ddgi_ray_trace.bsl.hh
+  engines/eevee/shaders/eevee_rt_shading_lib.bsl.hh
+  engines/eevee/shaders/eevee_hwrt.bsl.hh
   engines/eevee/shaders/eevee_ddgi_classify.bsl.hh
   engines/eevee/shaders/eevee_ddgi_blend.bsl.hh
   engines/eevee/shaders/eevee_rt_thickness_eval.bsl.hh
@@ -458,6 +463,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_geom_world.bsl.hh
   engines/eevee/shaders/eevee_hiz.bsl.hh
   engines/eevee/shaders/eevee_hiz_update.bsl.hh
+  engines/eevee/shaders/eevee_light_blocker_lib.bsl.hh
   engines/eevee/shaders/eevee_light_cookie_pack.bsl.hh
   engines/eevee/shaders/eevee_light_culling.bsl.hh
   engines/eevee/shaders/eevee_light_data.bsl.hh

@@ -17,6 +17,7 @@ void node_subsurface_scattering(float4 color,
                                 float3 N,
                                 float weight,
                                 float random_walk_radius_scale,
+                                float rt_thickness_mode,
                                 KernelGlobals &kg,
                                 ShadingData &sd,
                                 Closure &result)
@@ -30,6 +31,7 @@ void node_subsurface_scattering(float4 color,
   sss_data.color = color.rgb * weight;
   sss_data.N = N;
   sss_data.sss_radius = max(radius * scale * random_walk_radius_scale, float3(0.0f));
+  sss_data.rt_thickness_mode = rt_thickness_mode;
 
   result = closure_eval(kg, sd, sss_data);
 }

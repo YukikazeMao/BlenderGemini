@@ -98,11 +98,20 @@ ccl_device bool shadow_linking_shade_light(KernelGlobals kg,
     return false;
   }
 
+  float blocker_fac = 1.0f;
+  if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA)) {
+    const int receiver_obj = light_link_receiver_forward(kg, state);
+    blocker_fac = light_blocker_and_override_eval(kg, isect.prim, ray.P, receiver_obj);
+    if (blocker_fac <= 0.0f) {
+      return SHADER_EVAL_EMPTY;
+    }
+  }
+
   /* MIS weighting. */
   mis_weight = shadow_linking_light_sample_mis_weight(
       kg, state, path_visibility, path_flag, isect.prim, isect.object, light_eval.pdf, ray.P);
 
-  light_weight = light_eval.eval_fac * mis_weight *
+  light_weight = light_eval.eval_fac * blocker_fac * mis_weight *
                  INTEGRATOR_STATE(state, shadow_link, dedicated_light_weight);
   light_group = object_lightgroup(kg, klight->object_id);
   shader_id = klight->shader_id;

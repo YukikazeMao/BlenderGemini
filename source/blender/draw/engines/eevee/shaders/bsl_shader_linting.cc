@@ -20,6 +20,7 @@
 #include "eevee_debug.bsl.hh"                        /* IWYU pragma: export */
 #include "eevee_ddgi_blend.bsl.hh"                   /* IWYU pragma: export */
 #include "eevee_ddgi_classify.bsl.hh"                /* IWYU pragma: export */
+#include "eevee_ddgi_gobo_bake.bsl.hh"               /* IWYU pragma: export */
 #include "eevee_ddgi_lib.bsl.hh"                     /* IWYU pragma: export */
 #include "eevee_ddgi_ray_trace.bsl.hh"               /* IWYU pragma: export */
 #include "eevee_deferred_combine.bsl.hh"             /* IWYU pragma: export */
@@ -52,6 +53,7 @@
 #include "eevee_geom_world.bsl.hh"                   /* IWYU pragma: export */
 #include "eevee_hiz.bsl.hh"                          /* IWYU pragma: export */
 #include "eevee_hiz_update.bsl.hh"                   /* IWYU pragma: export */
+#include "eevee_light_blocker_lib.bsl.hh"            /* IWYU pragma: export */
 #include "eevee_light_cookie_pack.bsl.hh"            /* IWYU pragma: export */
 #include "eevee_light_culling.bsl.hh"                /* IWYU pragma: export */
 #include "eevee_light_data.bsl.hh"                   /* IWYU pragma: export */

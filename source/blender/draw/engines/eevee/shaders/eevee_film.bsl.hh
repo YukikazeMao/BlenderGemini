@@ -72,12 +72,14 @@ float4 texelfetch_as_YCoCg_opacity(sampler2D tx, int2 texel)
   return color;
 }
 
-/* Returns a weight based on Luma to reduce the flickering introduced by high energy pixels. */
+/* Returns a Karis / Reinhard tone-space weight based on Luma to suppress HDR bright-edge
+ * aliasing and firefly flickering during spatial filtering and temporal/static accumulation. */
 float luma_weight(const Uniform &uni, float luma)
 {
   /* Slide 20 of "High Quality Temporal Supersampling" by Brian Karis at SIGGRAPH 2014. */
-  /* To preserve more details in dark areas, we use a bigger bias. */
-  return 1.0f / (4.0f + luma * uni.uniform_buf.film.exposure_scale);
+  const float safe_luma = max(luma, 0.0f);
+  const float exposure = max(uni.uniform_buf.film.exposure_scale, 1e-4f);
+  return 1.0f / (1.0f + safe_luma * exposure);
 }
 
 /**
@@ -806,7 +808,7 @@ struct Film {
     float weight_src, weight_dst;
 
     /* Undo the weighting to get final spatially-filtered color. */
-    color_src = color / color_weight;
+    color_src = color * safe_rcp(color_weight);
 
     if (use_reprojection) {
       /* Interactive accumulation. Do reprojection and Temporal Anti-Aliasing. */
@@ -847,7 +849,7 @@ struct Film {
     }
     /* Weighted blend. */
     color = color_dst * weight_dst + color_src * weight_src;
-    color /= weight_src + weight_dst;
+    color *= safe_rcp(weight_src + weight_dst);
 
     color.rgb = colorspace::scene_linear_from_YCoCg(color.rgb);
 
@@ -1252,6 +1254,22 @@ struct Film {
       store_color(dst, uni.film.transparent_id, transparent_accum, out_color);
     }
 
+    if (uni.film.oidn_id >= 0) {
+      /* Private layers have the same reconstruction weights and projection as Film.
+       * Keep them contiguous for a single half-precision transfer to the OIDN device. */
+      for (int layer = 0; layer < 4; layer++) {
+        int source = (layer == 3) ? uni.render_pass.denoising_normal_id :
+                     (layer == 2) ? uni.render_pass.denoising_diffuse_albedo_id :
+                                    uni.render_pass.oidn_id + layer;
+        float4 lighting = float4(0.0f);
+        for (int i = 0; i < samples_len; i++) {
+          FilmSample src = sample_get(i, texel_film, panoramic_samples);
+          sample_accum(src, 0, source, rp_color_tx, lighting);
+        }
+        store_color(dst, uni.film.oidn_id + layer, lighting, out_color, layer != 3);
+      }
+    }
+
     if (flag_test(enabled_categories, PASS_CATEGORY_DENOISE)) {
       float denoising_depth_accum = 0.0f;
       float4 denoising_normal_accum = float4(0.0f);
@@ -1551,7 +1569,201 @@ template void pass_convert<ConvertValue, true>(ConvertValue &, const uint3);
 template void pass_convert<ConvertColor, true>(ConvertColor &, const uint3);
 template void pass_convert<ConvertCryptomatte, true>(ConvertCryptomatte &, const uint3);
 
+struct OidnCombine {
+  [[sampler(0)]] sampler2D native_tx;
+  [[sampler(1)]] sampler2DArray lighting_tx;
+  [[sampler(2)]] sampler2DArray filtered_tx;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2D result_img;
+  [[push_constant]] const int layer_start;
+  [[push_constant]] const float strength;
+  [[push_constant]] bool single_sample;
+};
+
+[[compute, local_size(FILM_GROUP_SIZE, FILM_GROUP_SIZE)]]
+void oidn_combine_comp([[resource_table]] OidnCombine &srt,
+                       [[global_invocation_id]] const uint3 global_id)
+{
+  int2 p = int2(global_id.xy);
+  if (any(greaterThanEqual(p, imageSize(srt.result_img)))) {
+    return;
+  }
+  float4 color = texelFetch(srt.native_tx, p, 0);
+  float4 direct = texelFetch(srt.lighting_tx, int3(p, srt.layer_start), 0);
+  float3 indirect = texelFetch(srt.lighting_tx, int3(p, srt.layer_start + 1), 0).rgb;
+  float3 clean_direct = texelFetch(srt.filtered_tx, int3(p, 0), 0).rgb;
+  float3 clean_indirect = texelFetch(srt.filtered_tx, int3(p, 1), 0).rgb;
+  float3 delta = (clean_direct - direct.rgb) + (clean_indirect - indirect);
+  /* Keep the original opacity, sharp highlights and emission. Avoid bleeding into
+   * uncovered pixels and suppress corrections where post effects changed the signal. */
+  float coverage = saturate(direct.a) * saturate(color.a);
+  float3 total = direct.rgb + indirect;
+  float excess = reduce_add(max(total - color.rgb, float3(0.0f)));
+  float confidence = saturate(1.0f - excess / (reduce_add(total) + 1e-4f));
+  if (srt.single_sample) {
+    /* At one sample, even a completely dark neighborhood can lie in the
+     * penumbra. Retain large corrections without shifting flat colors. */
+    float relative_change = reduce_add(abs(delta)) / (reduce_add(total) + 1e-3f);
+    confidence *= smoothstep(0.003f, 0.015f, relative_change);
+  }
+  else {
+    /* Measure local lighting changes after removing material contrast. Flat, well
+     * sampled areas should keep their original texture even if the network predicts
+     * a slightly different mean. Ignore neighbors across a surface discontinuity. */
+    const int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+    float3 albedo = texelFetch(srt.lighting_tx, int3(p, srt.layer_start + 2), 0).rgb;
+    float3 normal = texelFetch(srt.lighting_tx, int3(p, srt.layer_start + 3), 0).rgb;
+    float irradiance = reduce_add(total) / max(reduce_add(albedo), 1e-3f);
+    float variation = 0.0f;
+    for (int i = 0; i < 4; i++) {
+      int2 q = clamp(p + offsets[i], int2(0), imageSize(srt.result_img) - 1);
+      float3 n = texelFetch(srt.lighting_tx, int3(q, srt.layer_start + 3), 0).rgb;
+      float3 a = texelFetch(srt.lighting_tx, int3(q, srt.layer_start + 2), 0).rgb;
+      float3 light = texelFetch(srt.lighting_tx, int3(q, srt.layer_start), 0).rgb +
+                     texelFetch(srt.lighting_tx, int3(q, srt.layer_start + 1), 0).rgb;
+      float neighbor = reduce_add(light) / max(reduce_add(a), 1e-3f);
+      float contrast = abs(neighbor - irradiance) / (neighbor + irradiance + 1e-3f);
+      variation = max(variation, contrast * smoothstep(0.75f, 0.95f, dot(n, normal)));
+    }
+    confidence *= smoothstep(0.004f, 0.025f, variation);
+  }
+  if (!any(isnan(delta)) && !any(isinf(delta)) && coverage > 0.0f) {
+    color.rgb = clamp(color.rgb + delta * (srt.strength * coverage * confidence),
+                      float3(0.0f), float3(65504.0f));
+  }
+  imageStoreFast(srt.result_img, p, color);
+}
+
+struct DlaaPrep {
+  [[resource_table]] CameraVelocity camera;
+  [[resource_table]] draw::View views;
+  [[resource_table]] Uniform uniforms;
+
+  [[specialization_constant(1)]] int scaling_factor;
+  [[specialization_constant(false)]] bool use_reprojection;
+
+  [[sampler(0)]] sampler2DDepth depth_tx;
+  [[sampler(1)]] sampler2D combined_tx;
+  [[sampler(2)]] sampler2D vector_tx;
+
+  [[sampler(3)]] sampler2D film_color_tx;
+  [[sampler(4)]] sampler2D film_depth_tx;
+  [[sampler(5)]] sampler2D native_tx;
+  [[push_constant]] bool use_oidn;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2D dlaa_color_img;
+  [[image(1, write, SFLOAT_32)]] image2D dlaa_depth_img;
+  [[image(2, write, SFLOAT_16_16)]] image2D dlaa_mv_img;
+};
+
+[[compute, local_size(FILM_GROUP_SIZE, FILM_GROUP_SIZE)]]
+void dlaa_prep_comp([[resource_table]] DlaaPrep &srt,
+                    [[global_invocation_id]] const uint3 global_id)
+{
+  int2 texel_film = int2(global_id.xy);
+  if (any(greaterThanEqual(texel_film, srt.uniforms.uniform_buf.film.extent))) {
+    return;
+  }
+
+  const CameraData cam = srt.uniforms.uniform_buf.camera;
+  int2 src_texel;
+  if (cam.brown_conrady_k.w > 0.5f) {
+    float2 film_uv = (float2(texel_film) + 0.5f) * srt.uniforms.uniform_buf.film.extent_inv;
+    float2 p = (film_uv - 0.5f) * (2.0f * cam.brown_conrady_p.w);
+    float aspect = float(srt.uniforms.uniform_buf.film.extent.x) *
+                   srt.uniforms.uniform_buf.film.extent_inv.y;
+    float squeeze = max(cam.brown_conrady_p.z, 0.25f);
+    float x = p.x * aspect / squeeze;
+    float y = p.y;
+    float r2 = x * x + y * y;
+    float r4 = r2 * r2;
+    float r6 = r4 * r2;
+    float radial = 1.0f + cam.brown_conrady_k.x * r2 + cam.brown_conrady_k.y * r4 +
+                   cam.brown_conrady_k.z * r6;
+    float xd = x * radial + 2.0f * cam.brown_conrady_p.x * x * y +
+               cam.brown_conrady_p.y * (r2 + 2.0f * x * x);
+    float yd = y * radial + cam.brown_conrady_p.x * (r2 + 2.0f * y * y) +
+               2.0f * cam.brown_conrady_p.y * x * y;
+    float2 distorted_uv = float2((xd * squeeze / aspect) * 0.5f + 0.5f, yd * 0.5f + 0.5f);
+    float2 render_coord = (distorted_uv * float2(srt.uniforms.uniform_buf.film.extent)) /
+                              float(srt.scaling_factor) +
+                          float2(srt.uniforms.uniform_buf.film.overscan);
+    src_texel = int2(floor(render_coord));
+  }
+  else {
+    src_texel = (texel_film / srt.scaling_factor) + srt.uniforms.uniform_buf.film.overscan;
+  }
+
+  src_texel = clamp(src_texel, int2(0), srt.uniforms.uniform_buf.film.render_extent - 1);
+
+  float4 color;
+  if (srt.use_reprojection) {
+    color = texelFetch(srt.combined_tx, src_texel, 0);
+    if (srt.use_oidn) {
+      /* Feed only the lighting correction to the current jittered sample. */
+      color.rgb += texelFetch(srt.film_color_tx, texel_film, 0).rgb -
+                   texelFetch(srt.native_tx, texel_film, 0).rgb;
+    }
+    color.a = saturate(1.0f - color.a);
+  }
+  else {
+    /* Film already applied the projection, reconstruction filter and opacity conversion. */
+    color = texelFetch(srt.film_color_tx, texel_film, 0);
+  }
+  if (any(isnan(color)) || any(isinf(color))) {
+    color = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  }
+  color.rgb = max(color.rgb, float3(0.0f));
+
+  /* Raw depth texture is reversed-Z (1.0 near, 0.0 far), matching DLSS DepthInverted flag. */
+  float raw_depth;
+
+  float2 motion = float2(0.0f);
+  if (srt.use_reprojection) {
+    raw_depth = texelFetch(srt.depth_tx, src_texel, 0).x;
+    float lin_depth = reverse_z::read(raw_depth);
+    float4 vec = srt.camera.resolve_local(srt.views, srt.vector_tx, src_texel, lin_depth);
+    motion = vec.xy * float2(srt.uniforms.uniform_buf.film.extent);
+    if (any(isnan(motion)) || any(isinf(motion))) {
+      motion = float2(0.0f);
+    }
+  }
+  else {
+    float depth = texelFetch(srt.film_depth_tx, texel_film, 0).x;
+    raw_depth = 1.0f - saturate(srt.views.get(0).depth_view_to_screen(-depth));
+  }
+
+  imageStoreFast(srt.dlaa_color_img, texel_film, color);
+  imageStoreFast(srt.dlaa_depth_img, texel_film, float4(raw_depth, 0.0f, 0.0f, 0.0f));
+  imageStoreFast(srt.dlaa_mv_img, texel_film, float4(motion, 0.0f, 0.0f));
+}
+
+struct DlaaResolve {
+  [[sampler(0)]] sampler2D film_color_tx;
+  [[image(0, read_write, SFLOAT_16_16_16_16)]] image2D out_combined_img;
+};
+
+[[compute, local_size(FILM_GROUP_SIZE, FILM_GROUP_SIZE)]]
+void dlaa_resolve_comp([[resource_table]] DlaaResolve &srt,
+                       [[global_invocation_id]] const uint3 global_id)
+{
+  int2 texel = int2(global_id.xy);
+  int2 extent = imageSize(srt.out_combined_img);
+  if (any(greaterThanEqual(texel, extent))) {
+    return;
+  }
+
+  float4 dlaa_col = imageLoadFast(srt.out_combined_img, texel);
+  float4 film_col = texelFetch(srt.film_color_tx, texel, 0);
+
+  float3 rgb = (any(isnan(dlaa_col.rgb)) || any(isinf(dlaa_col.rgb))) ? film_col.rgb :
+                                                                        max(dlaa_col.rgb, float3(0.0f));
+  imageStoreFast(srt.out_combined_img, texel, float4(rgb, film_col.a));
+}
+
 }  // namespace eevee::film
+
+PipelineCompute eevee_film_oidn_combine(eevee::film::oidn_combine_comp);
+PipelineCompute eevee_film_dlaa_prep(eevee::film::dlaa_prep_comp);
+PipelineCompute eevee_film_dlaa_resolve(eevee::film::dlaa_resolve_comp);
 
 PipelineCompute eevee_film_comp(eevee::film::accumulate_comp,
                                 eevee::film::FilmConstants{

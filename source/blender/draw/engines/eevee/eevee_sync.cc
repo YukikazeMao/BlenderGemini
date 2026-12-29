@@ -200,6 +200,7 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
   }
 
   inst_.cryptomatte.sync_object(ob_handle);
+  inst_.lights.sync_receiver_object(ob_handle);
   if (ob_handle.object->type == OB_MESH) {
     inst_.outline.sync_object(ob_handle.object, ob_handle.res_handle);
     if (has_sss_material || has_rt_thickness_material) {

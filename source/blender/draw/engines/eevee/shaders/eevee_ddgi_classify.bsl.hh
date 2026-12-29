@@ -70,10 +70,14 @@ void classify_main([[global_invocation_id]] const uint3 global_id,
     }
   }
 
-  /* Only treat a probe as truly trapped inside closed solid geometry when nearly surrounded
-   * by very close backfaces (avoids deactivating corner probes inside outward-facing room shells). */
+  /* Treat a probe as trapped inside solid geometry when surrounded by close backfaces,
+   * or when backface ratio exceeds backface_threshold with close proximity. */
+  float backface_ratio = float(backface_count) / float(max(check_rays, 1));
   float near_backface_ratio = float(near_backface_count) / float(max(check_rays, 1));
-  bool trapped_inside_solid = (near_backface_ratio > 0.85f);
+  bool trapped_inside_solid = (near_backface_ratio > 0.85f) ||
+                              (backface_ratio > backface_threshold &&
+                               closest_backface_dist < trap_dist_threshold &&
+                               near_backface_ratio > backface_threshold);
 
   if (use_relocation) {
     float3 spacing_local = float3(srt.ddgi_data.origin_and_spacing_x.w,
@@ -94,9 +98,7 @@ void classify_main([[global_invocation_id]] const uint3 global_id,
     if (dot(push_world, push_world) > 1e-8f) {
       float3 push_local = (srt.ddgi_data.world_to_volume * float4(push_world, 0.0f)).xyz;
       float3 candidate = offset_local + push_local * 0.2f;
-      if (all(lessThanEqual(abs(candidate), max_offset))) {
-        offset_local = candidate;
-      }
+      offset_local = clamp(candidate, -max_offset, max_offset);
     }
   }
   else {

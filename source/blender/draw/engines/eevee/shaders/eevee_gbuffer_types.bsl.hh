@@ -364,14 +364,27 @@ struct Header {
     set_flag_from_test(this->header_, value, 1u << 31u);
   }
 
-  /* If this flag is set, the material requested hardware ray-traced geometric thickness. */
-  bool use_rt_thickness() const
+  bool rt_thickness_allowed(bool global_enabled, bool force_override) const
   {
-    return flag_test(this->header_, 1u << 30u);
+    const bool requested = flag_test(this->header_, 1u << 30u) ||
+                           (global_enabled && flag_test(this->header_, 1u << 29u));
+    return requested && (force_override || !flag_test(this->header_, 1u << 28u));
   }
-  void use_rt_thickness_set(bool value)
+
+  void rt_thickness_mode_set(float mode)
   {
-    set_flag_from_test(this->header_, value, 1u << 30u);
+    /* Burley keeps native thickness. Other methods can follow the scene toggle or opt in. */
+    if (mode > 1.5f) {
+      this->header_ |= 1u << 30u;
+    }
+    else if (mode > 0.5f) {
+      this->header_ |= 1u << 29u;
+    }
+  }
+
+  void explicit_thickness_set()
+  {
+    this->header_ |= 1u << 28u;
   }
 
   /**

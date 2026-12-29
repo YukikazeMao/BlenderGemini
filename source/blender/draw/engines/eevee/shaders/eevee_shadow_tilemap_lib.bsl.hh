@@ -364,10 +364,28 @@ ShadowCoordinates shadow_punctual_coordinates(LightData light, float3 lP, int fa
 {
   /* UVs in [-1..+1] range. */
   float2 tilemap_uv = lP.xy / abs(lP.z);
+  tilemap_uv -= float2(light.local.projection_shift_x, light.local.projection_shift_y);
   /* UVs in [0..1] range. */
   tilemap_uv = saturate(tilemap_uv * 0.5f + 0.5f);
 
   return shadow_coordinate_from_uvs(light.tilemap_index + face_id, tilemap_uv);
+}
+
+/* Focus is an extra view of the same cube face. Keep the normal face available for
+ * missing pages, soft-shadow rays crossing the border, and unsupported receivers. */
+bool shadow_focus_contains(LightData light, float3 face_pos, int face_id)
+{
+  float4 crop = light.shadow_focus;
+  return crop.z > 0.0f && face_id == int(crop.w) && face_pos.z < 0.0f &&
+         reduce_max(abs(face_pos.xy + crop.xy * face_pos.z)) < -face_pos.z * crop.z * 0.999f;
+}
+
+ShadowCoordinates shadow_focus_coordinates(LightData light, float3 face_pos)
+{
+  float4 crop = light.shadow_focus;
+  float2 uv = (face_pos.xy / -face_pos.z - crop.xy) / crop.z;
+  uv -= float2(light.local.projection_shift_x, light.local.projection_shift_y);
+  return shadow_coordinate_from_uvs(light.tilemap_max_get(), saturate(uv * 0.5f + 0.5f));
 }
 
 /** \} */

@@ -5373,8 +5373,8 @@ static const EnumPropertyItem node_subsurface_method_items[] = {
      "RT_THICKNESS",
      0,
      "RT厚度估计",
-     "Hardware ray-traced geometric thickness estimation for subsurface transmission in EEVEE "
-     "(Vulkan)"},
+     "Estimate geometric thickness for subsurface transmission in EEVEE (Vulkan), using the "
+     "scattering radius as specified"},
     {0, nullptr, 0, nullptr, nullptr}};
 
 static const EnumPropertyItem prop_image_extension[] = {

@@ -448,7 +448,8 @@ class DeferredLayer : DeferredLayerBase {
                        Framebuffer &gbuffer_fb,
                        int2 extent,
                        RayTraceBuffer &rt_buffer,
-                       gpu::Texture *radiance_behind_tx);
+                       gpu::Texture *radiance_behind_tx,
+                       bool is_refraction_layer);
 };
 
 class DeferredPipeline {

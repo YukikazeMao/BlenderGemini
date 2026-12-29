@@ -9,6 +9,9 @@
  */
 
 #include "GPU_debug.hh"
+#include "GPU_capabilities.hh"
+#include "BLI_path_utils.hh"
+#include <cstdio>
 
 #include "eevee_instance.hh"
 
@@ -70,6 +73,12 @@ void RayTraceModule::init()
   data_.thickness = ray_tracing_options_.screen_trace_thickness;
 
   tracing_method_ = RaytraceEEVEE_Method(sce_eevee.ray_tracing_method);
+  if (ELEM(tracing_method_, RAYTRACE_EEVEE_METHOD_HYBRID, RAYTRACE_EEVEE_METHOD_HARDWARE) &&
+      !RTSceneModule::is_supported())
+  {
+    tracing_method_ = RAYTRACE_EEVEE_METHOD_SCREEN;
+    inst_.info_append_i18n("Hardware reflections require ray queries. Using Screen instead");
+  }
   fast_gi_ray_count_ = sce_eevee.fast_gi_ray_count;
   fast_gi_step_count_ = sce_eevee.fast_gi_step_count;
   fast_gi_ao_only_ = (sce_eevee.fast_gi_method == FAST_GI_AO_ONLY);
@@ -420,7 +429,7 @@ void RayTraceModule::sync()
     inst_.manager->warm_shader_specialization(tile_classify_ps_);
     inst_.manager->warm_shader_specialization(tile_compact_ps_);
     inst_.manager->warm_shader_specialization(generate_ps_);
-    if (tracing_method_ == RAYTRACE_EEVEE_METHOD_SCREEN) {
+    if (tracing_method_ != RAYTRACE_EEVEE_METHOD_PROBE) {
       if (inst_.planar_probes.enabled()) {
         inst_.manager->warm_shader_specialization(trace_planar_ps_);
       }
@@ -505,6 +514,49 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
   const int2 group_size(RAYTRACE_GROUP_SIZE);
   const int2 extent = inst_.film.render_extent_get();
   const int2 tracing_res = math::divide_ceil(extent, int2(resolution_scale));
+  const bool ready = wants_hwrt() && inst_.rt_scene.is_valid() &&
+                     inst_.shaders.static_shader_get(RAY_HWRT_TRACE) != nullptr;
+  const bool interacting = inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                           (inst_.is_navigating || inst_.is_transforming);
+  const int64_t pixels = int64_t(tracing_res.x) * tracing_res.y;
+  const int64_t max_rays = int64_t(GPU_max_work_group_count(0)) * 64;
+  const int64_t buffer_limit = int64_t(GPU_max_storage_buffer_size());
+  const bool compact = ready && (options.flag & RAYTRACE_EEVEE_HWRT_COMPACT) &&
+                       pixels <= max_rays && pixels * 4 <= buffer_limit &&
+                       inst_.shaders.static_shader_get(RAY_HWRT_COMPACT) != nullptr;
+  const int limit = int(std::min({pixels, max_rays, buffer_limit / 32, int64_t(1048576)}));
+  const bool two = ready && !interacting && options.hwrt_bounces >= 2 && limit > 0;
+  data_.hwrt_mode = ready ? int(tracing_method_) : 0;
+  data_.hwrt_max_roughness = options.hwrt_max_roughness;
+  data_.hwrt_max_distance = max_ff(options.hwrt_max_distance, 0.01f);
+  data_.hwrt_lights = inst_.rt_scene.light_count();
+  data_.hwrt_instances = inst_.rt_scene.instance_count();
+  data_.hwrt_sample = int(inst_.sampling.sample_index());
+  data_.hwrt_shadow_samples = std::clamp(options.hwrt_shadow_samples, 0, 2);
+  data_.hwrt_queue_limit = two ? limit : 0;
+  data_.hwrt_options = ready ? ((compact ? 1 : 0) | (two ? 2 : 0) |
+                                 ((options.flag & RAYTRACE_EEVEE_HWRT_DEBUG) ? 4 : 0) |
+                                 ((options.flag & RAYTRACE_EEVEE_HWRT_FILTER) ? 8 : 0) |
+                                 (inst_.rt_scene.textures_ready() ? 16 : 0)) : 0;
+  const bool changed = rt_buffer.last_trace_mode != data_.hwrt_mode ||
+                       rt_buffer.last_trace_options != data_.hwrt_options;
+  data_.hwrt_history_valid = !changed && rt_buffer.radiance_feedback_tx.is_valid() &&
+                             rt_buffer.radiance_feedback_tx.size().xy() == extent &&
+                             inst_.sampling.sample_index() > 1;
+  if (changed) {
+    for (auto &closure : rt_buffer.closures) {
+      closure.valid_history = false;
+    }
+    rt_buffer.last_trace_mode = data_.hwrt_mode;
+    rt_buffer.last_trace_options = data_.hwrt_options;
+  }
+  static const bool stats = BLI_getenv("BLENDER_EEVEE_RT_STATS") != nullptr;
+  if (stats && wants_hwrt() && data_.hwrt_sample <= 1) {
+    std::fprintf(stderr, "HWRT mode=%d flags=%d lights=%d instances=%d shadows=%d capacity=%d\n",
+                 data_.hwrt_mode, data_.hwrt_options, data_.hwrt_lights, data_.hwrt_instances,
+                 data_.hwrt_shadow_samples, data_.hwrt_queue_limit);
+  }
+
   /* Just like HiZ, the FastGI needs a multiple of its dispatch size in order to use MipMaps. */
   const int2 tracing_res_fast_gi = math::ceil_to_multiple(
       math::divide_ceil(extent, int2(fast_gi_resolution_scale)), group_size);
@@ -644,6 +696,77 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
   return result;
 }
 
+/* Record after scene sync. The TLAS can change even when the render extent is unchanged. */
+void RayTraceModule::trace_hardware(View &view, const int2 tracing_res)
+{
+  const bool compact = (data_.hwrt_options & 1) != 0;
+  const bool two = data_.hwrt_queue_limit > 0;
+  const auto publish = GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_COMMAND |
+                       GPU_BARRIER_SHADER_IMAGE_ACCESS;
+  hwrt_pixels_.resize(compact ? int64_t(tracing_res.x) * tracing_res.y : 1);
+  hwrt_secondary_.resize(two ? 2 * data_.hwrt_queue_limit : 2);
+  if (compact) {
+    hwrt_dispatch_.clear_to_zero();
+    PassSimple &pass = hwrt_compact_ps_;
+    pass.init();
+    pass.shader_set(inst_.shaders.static_shader_get(RAY_HWRT_COMPACT));
+    pass.bind_ssbo("tiles_coord_buf", &raytrace_tracing_tiles_buf_);
+    pass.bind_ssbo("pixel_buf", &hwrt_pixels_);
+    pass.bind_ssbo("out_cmd", &hwrt_dispatch_);
+    pass.bind_image("ray_time_img", &ray_time_tx_);
+    pass.dispatch(raytrace_tracing_dispatch_buf_);
+    pass.barrier(publish);
+    inst_.manager->submit(pass, view);
+  }
+  if (two) {
+    hwrt_secondary_dispatch_.clear_to_zero();
+  }
+  for (int bounce : IndexRange(two ? 2 : 1)) {
+    const bool second = bounce == 1;
+    PassSimple &pass = second ? hwrt_second_ps_ : hwrt_first_ps_;
+    pass.init();
+    gpu::Shader *sh = inst_.shaders.static_shader_get(RAY_HWRT_TRACE);
+    pass.specialize_constant(sh, "second", second);
+    pass.shader_set(sh);
+    inst_.rt_scene.bind_resources(pass);
+    inst_.rt_scene.bind_textures(pass);
+    pass.bind_resources(inst_.ddgi);
+    pass.bind_resources(inst_.uniform_data);
+    pass.bind_resources(inst_.sampling);
+    pass.bind_resources(inst_.volume_probes);
+    pass.bind_resources(inst_.sphere_probes);
+    pass.bind_resources(inst_.gbuffer);
+    pass.bind_texture("depth_tx", &inst_.render_buffers.depth_tx);
+    pass.bind_image("ray_data_img", &ray_data_tx_);
+    pass.bind_image("ray_time_img", &ray_time_tx_);
+    pass.bind_image("ray_radiance_img", &ray_radiance_tx_);
+    pass.bind_ssbo("tiles_coord_buf", &raytrace_tracing_tiles_buf_);
+    pass.bind_ssbo("pixel_buf", &hwrt_pixels_);
+    pass.bind_ssbo("bounce_buf", &hwrt_secondary_);
+    pass.bind_ssbo("in_cmd", second ? &hwrt_secondary_dispatch_ : &hwrt_dispatch_);
+    pass.bind_ssbo("out_cmd", second ? &hwrt_dispatch_ : &hwrt_secondary_dispatch_);
+    pass.dispatch(second ? hwrt_secondary_dispatch_ :
+                           (compact ? hwrt_dispatch_ : raytrace_tracing_dispatch_buf_));
+    pass.barrier(publish);
+    inst_.manager->submit(pass, view);
+  }
+
+  /* Opt-in validation only. Never synchronize or read the queues while benchmarking. */
+  static const bool inspect = BLI_getenv("BLENDER_EEVEE_HWRT_COUNTS") != nullptr;
+  if (inspect && (compact || two)) {
+    uint4 first(0u), secondary(0u);
+    if (compact) {
+      GPU_storagebuf_read(hwrt_dispatch_, &first);
+    }
+    if (two) {
+      GPU_storagebuf_read(hwrt_secondary_dispatch_, &secondary);
+    }
+    std::fprintf(stderr,
+                 "HWRTQueue sample=%d bin=%d primary=%u groups=%u secondary=%u groups2=%u\n",
+                 data_.hwrt_sample, data_.closure_index, first.w, first.x, secondary.w, secondary.x);
+  }
+}
+
 RayTraceResultTexture RayTraceModule::trace(int closure_index,
                                             bool active_layer,
                                             RaytraceEEVEE options,
@@ -710,11 +833,14 @@ RayTraceResultTexture RayTraceModule::trace(int closure_index,
     ray_radiance_tx_.acquire_2d(tracing_res, gpu::TextureFormat::RAYTRACE_RADIANCE_FORMAT);
 
     inst_.manager->submit(generate_ps_, render_view);
-    if (tracing_method_ == RAYTRACE_EEVEE_METHOD_SCREEN) {
+    if (tracing_method_ != RAYTRACE_EEVEE_METHOD_PROBE) {
       if (inst_.planar_probes.enabled()) {
         inst_.manager->submit(trace_planar_ps_, render_view);
       }
       inst_.manager->submit(trace_screen_ps_, render_view);
+      if (data_.hwrt_mode != 0) {
+        trace_hardware(render_view, tracing_res);
+      }
     }
     else {
       inst_.manager->submit(trace_fallback_ps_, render_view);

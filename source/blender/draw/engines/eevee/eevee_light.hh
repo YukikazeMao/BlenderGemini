@@ -60,6 +60,7 @@ struct Light : public LightData, NonCopyable {
   const char *style_nodetree_name = nullptr;
   uint64_t style_light_uid = 0;
   bool style_nodetree_dirty = false;
+  const blender::Object *emitter_object = nullptr;
 
   /** Pointers to source Shadow. Type depends on `LightData::type`. */
   ShadowDirectional *directional = nullptr;
@@ -86,6 +87,7 @@ struct Light : public LightData, NonCopyable {
     this->style_nodetree_name = other.style_nodetree_name;
     this->style_light_uid = other.style_light_uid;
     this->style_nodetree_dirty = other.style_nodetree_dirty;
+    this->emitter_object = other.emitter_object;
     this->directional = other.directional;
     this->punctual = other.punctual;
     this->shadow_set_membership = other.shadow_set_membership;
@@ -160,8 +162,6 @@ class LightModule {
   float light_threshold_ = 0.01f;
   /** If false, will prevent all scene lights from being synced. */
   bool use_scene_lights_ = false;
-  /** If false, will prevent all sun lights from being synced. */
-  bool use_sun_lights_ = false;
   /** Number of sun lights synced during the last sync. Used as offset. */
   int sun_lights_len_ = 0;
   int local_lights_len_ = 0;
@@ -203,6 +203,7 @@ class LightModule {
   draw::Texture cookie_dummy_tx_ = {"LightCookieDummy"};
   draw::Texture cookie_atlas_tx_ = {"LightCookieAtlas"};
   gpu::Texture *cookie_atlas_bind_ = nullptr;
+  int cookie_atlas_res_ = LIGHT_COOKIE_ATLAS_RES;
   bool cookie_has_layers_ = false;
   bool cookie_pack_pending_ = false;
   bool cookie_bake_pending_ = false;
@@ -217,6 +218,7 @@ class LightModule {
     int layer = 0;
     int light_bake_type = 0;
     float spot_tan = 1.0f;
+    ObjectKey light_key = {};
     GPUMaterial *gpumat = nullptr;
     Framebuffer fb = {"LightCookieBake"};
     PassSimple pass = {"LightCookieBake"};
@@ -224,12 +226,42 @@ class LightModule {
   Map<uint64_t, LightBakeEntry> node_cookie_gpumats_;
   Vector<std::unique_ptr<CookieBakeItem>> cookie_bake_items_;
 
+  /** Light Blocker (3D volume + Mesh SDF atlas) and per-collection intensity overrides. */
+  struct BlockerSDFCache {
+    uint64_t geom_hash = 0;
+    float3 bounds_min = float3(-1.0f);
+    float3 bounds_max = float3(1.0f);
+    Vector<float> sdf;
+    bool used = false;
+  };
+  struct PendingReceiver {
+    const blender::Object *ob = nullptr;
+    const blender::Object *parent = nullptr;
+    uint32_t res_start = 0;
+    uint32_t res_count = 0;
+    float4x4 object_to_world;
+  };
+  Map<const blender::Mesh *, BlockerSDFCache> blocker_sdf_cache_;
+  Vector<PendingReceiver> pending_receivers_;
+  Map<const blender::Object *, uint64_t> object_override_map_;
+  draw::StorageVectorBuffer<LightBlockerData, 16> blocker_buf_ = {"LightBlockerBuf"};
+  draw::StorageVectorBuffer<LightCollectionOverrideData, 16> override_buf_ = {"LightOverrideBuf"};
+  draw::StorageVectorBuffer<uint2, 64> obj_override_mask_buf_ = {"LightObjOverrideMaskBuf"};
+  draw::Texture blocker_sdf_dummy_tx_ = {"LightBlockerSdfDummy"};
+  draw::Texture blocker_sdf_tx_ = {"LightBlockerSdfAtlas"};
+  gpu::Texture *blocker_sdf_bind_ = nullptr;
+  uint64_t blocker_sdf_atlas_hash_ = 0;
+  uint64_t blocker_override_signature_ = 0;
+  uint64_t cookie_bake_revision_ = 0;
+
  public:
   LightModule(Instance &inst) : inst_(inst) {};
   ~LightModule();
 
   void begin_sync();
   void sync_light(const ObjectRef &ob_ref);
+  void sync_shadow_focus(Light &light);
+  void sync_receiver_object(const ObjectHandle &ob_handle);
   void end_sync();
 
   /**
@@ -240,16 +272,74 @@ class LightModule {
   void shape_display_draw(View &view, gpu::FrameBuffer *view_fb);
   void debug_draw(View &view, gpu::FrameBuffer *view_fb);
 
+  /** Zero-radius emitters cast hard shadows. Preserve their exact edge when
+   * there is no soft source to denoise in the combined diffuse lighting. */
+  bool has_soft_shadows() const
+  {
+    for (const Light &light : light_map_.values()) {
+      if ((light.directional && light.sun.shadow_angle > 0.0f) ||
+          (light.punctual && light.local.local.shadow_radius > 0.0f))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const Light *lookup_light(const ObjectKey &key) const
+  {
+    return light_map_.lookup_ptr(key);
+  }
+
+  gpu::Texture **cookie_atlas_texture_ptr()
+  {
+    return &cookie_atlas_bind_;
+  }
+
+  gpu::Texture **blocker_sdf_texture_ptr()
+  {
+    return &blocker_sdf_bind_;
+  }
+
+  draw::StorageVectorBuffer<LightBlockerData, 16> &blocker_buf()
+  {
+    return blocker_buf_;
+  }
+
+  draw::StorageVectorBuffer<LightCollectionOverrideData, 16> &override_buf()
+  {
+    return override_buf_;
+  }
+
+  uint64_t get_object_override_mask(const blender::Object *ob) const;
+
+  uint64_t blocker_override_signature() const
+  {
+    return blocker_override_signature_;
+  }
+
+  uint64_t cookie_bake_revision() const
+  {
+    return cookie_bake_revision_;
+  }
+
   template<typename PassType> void bind_resources(PassType &pass)
   {
     pass.bind_ssbo(LIGHT_CULL_BUF_SLOT, &culling_data_buf_);
     pass.bind_ssbo(LIGHT_BUF_SLOT, &culling_light_buf_);
     pass.bind_ssbo(LIGHT_ZBIN_BUF_SLOT, &culling_zbin_buf_);
     pass.bind_ssbo(LIGHT_TILE_BUF_SLOT, &culling_tile_buf_);
+    pass.bind_ssbo(LIGHT_BLOCKER_BUF_SLOT, &blocker_buf_);
+    pass.bind_ssbo(LIGHT_OVERRIDE_BUF_SLOT, &override_buf_);
+    pass.bind_ssbo(LIGHT_OBJ_OVERRIDE_MASK_BUF_SLOT, &obj_override_mask_buf_);
     pass.bind_texture(
         LIGHT_COOKIE_TEX_SLOT,
         &cookie_atlas_bind_,
         GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR | GPU_SAMPLER_FILTERING_MIPMAP});
+    pass.bind_texture(
+        LIGHT_BLOCKER_SDF_TEX_SLOT,
+        &blocker_sdf_bind_,
+        GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
   }
 
  private:

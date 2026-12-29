@@ -147,6 +147,7 @@ struct ClosureSubsurface {
   packed_float3 color;
   packed_float3 N;
   packed_float3 sss_radius;
+  float rt_thickness_mode;
 };
 
 struct ClosureTranslucent {
@@ -214,6 +215,7 @@ ClosureSubsurface to_closure_subsurface(ClosureUndetermined cl)
   closure.N = cl.N;
   closure.color = cl.color;
   closure.sss_radius = cl.data.xyz;
+  closure.rt_thickness_mode = cl.data.w;
   return closure;
 }
 

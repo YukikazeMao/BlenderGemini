@@ -70,6 +70,8 @@ struct ShadowTileMap : public ShadowTileMapData {
   int level = INT_MAX;
   /** Cube face index. */
   eCubeFace cubeface = Z_NEG;
+  float4 cached_crop = float4(0.0f);
+  bool cached_projection_jitter = false;
   /** Cached, used for detecting updates. */
   float4x4 object_mat = float4x4::identity();
 
@@ -339,6 +341,14 @@ class ShadowModule {
  public:
   ShadowModule(Instance &inst, ShadowSceneData &data);
 
+  void report_page_usage();
+
+  void swap_atlas(Texture &storage)
+  {
+    Texture::swap(atlas_tx_, storage);
+    do_full_update_ = true;
+  }
+
   ~ShadowModule()
   {
     GPU_BATCH_DISCARD_SAFE(box_batch_);
@@ -392,7 +402,7 @@ class ShadowModule {
 
  private:
   void remove_unused();
-  bool shadow_update_finished(int loop_count);
+  bool shadow_update_finished(int loop_count, int max_updated_view_count);
 
   /** Compute approximate punctual shadow pixel world space radius, 1 unit away of the light. */
   float tilemap_pixel_radius();

@@ -14,15 +14,24 @@
 
 #include "eevee_light.hh"
 
+#include "DNA_collection_types.h"
 #include "DNA_light_types.h"
+#include "DNA_mesh_types.h"
 #include "DNA_node_types.h"
 #include "DNA_sdna_type_ids.hh"
 
+#include "BKE_image.hh"
 #include "BKE_image_gpu.hh"
 #include "BKE_light.h"
+#include "BKE_light_linking.h"
+#include "BKE_mesh.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
+#include "BKE_object.hh"
+#include "DEG_depsgraph_query.hh"
+#include "GPU_capabilities.hh"
+#include "GPU_framebuffer.hh"
 #include "GPU_texture.hh"
 
 namespace blender::eevee {
@@ -164,6 +173,27 @@ static const bNode *find_upstream_node(const bNodeSocket &sock,
   return nullptr;
 }
 
+static int light_nodetree_max_image_res(const bNodeTree *ntree)
+{
+  if (ntree == nullptr) {
+    return 0;
+  }
+  int max_dim = 0;
+  for (const bNode *node : ntree->all_nodes()) {
+    if (node->is_muted() || node->id == nullptr) {
+      continue;
+    }
+    if (ELEM(node->type_legacy, SH_NODE_TEX_IMAGE, SH_NODE_LIGHT_PROJECTION)) {
+      blender::Image *ima = reinterpret_cast<blender::Image *>(node->id);
+      int w = 0;
+      int h = 0;
+      BKE_image_get_size(ima, nullptr, &w, &h);
+      max_dim = max_ii(max_dim, max_ii(w, h));
+    }
+  }
+  return max_dim;
+}
+
 static void eval_light_nodetree(const blender::Light *la,
                                 float3 &inout_color,
                                 float &inout_falloff,
@@ -249,7 +279,7 @@ static void eval_light_nodetree(const blender::Light *la,
           const float3 rot = eval_light_vec3_socket(*m_in[2], float3(0.0f));
           const float3 scl = eval_light_vec3_socket(*m_in[3], float3(1.0f));
           inout_tex_offset = float4(loc.x, loc.y, loc.z, float(mapping->custom1));
-          inout_tex_rot = float4(rot.x, rot.y, rot.z, 0.0f);
+          inout_tex_rot = float4(rot.x, rot.y, rot.z, inout_tex_rot.w);
           inout_tex_scale = float4(scl.x, scl.y, scl.z, 1.0f);
         }
       }
@@ -313,7 +343,7 @@ void Light::sync(ShadowModule &shadows,
   this->style_params0 = float4(1.0f, 1.0f, 0.35f, 0.5f);
   this->style_params1 = float4(0.0f, 0.25f, 0.0f, math::max(la->indirect_fac, 0.0f));
   this->style_tex_offset = float4(0.0f);
-  this->style_tex_rot = float4(0.0f);
+  this->style_tex_rot = float4(0.0f, 0.0f, 0.0f, math::clamp(la->volume_contrast, 0.0f, 4.0f));
   this->style_tex_scale = float4(1.0f, 1.0f, 1.0f, 0.0f);
   this->style_image = nullptr;
   this->style_nodetree = nullptr;
@@ -368,7 +398,15 @@ void Light::sync(ShadowModule &shadows,
   this->lod_bias = shadows.global_lod_bias();
   this->lod_min = shadow_lod_min_get(la);
   this->filter_radius = la->shadow_filter_radius;
+  this->shadow_focus = float4(0.0f);
+  if (!is_sun_light(this->type)) {
+    this->local.projection_shift_x = 0.0f;
+    this->local.projection_shift_y = 0.0f;
+  }
   this->flags = LightFlag(0u);
+  if (!is_sun_light(this->type) && (la->shadow_projection_flags & 1)) {
+    this->flags = LightFlag(this->flags | LIGHT_PROJECTION_JITTER);
+  }
   if (la->mode & LA_SHADOW_JITTER) {
     this->flags = LightFlag(this->flags | LIGHT_USE_SHADOW_JITTER);
   }
@@ -687,6 +725,15 @@ void LightModule::begin_sync()
   if (cookie_atlas_bind_ == nullptr) {
     cookie_atlas_bind_ = cookie_dummy_tx_.gpu_texture();
   }
+  if (!blocker_sdf_dummy_tx_.is_valid()) {
+    const float outside = 1.0f;
+    blocker_sdf_dummy_tx_.ensure_3d(
+        gpu::TextureFormat::SFLOAT_16, int3(1), GPU_TEXTURE_USAGE_SHADER_READ, &outside);
+  }
+  if (blocker_sdf_bind_ == nullptr) {
+    blocker_sdf_bind_ = blocker_sdf_dummy_tx_.gpu_texture();
+  }
+  pending_receivers_.clear();
 
   if (assign_if_different(use_scene_lights_, inst_.use_scene_lights())) {
     if (inst_.is_viewport()) {
@@ -694,10 +741,6 @@ void LightModule::begin_sync()
       inst_.sampling.reset();
     }
   }
-
-  /* Disable sunlight if world has a volume shader as we consider the light cannot go through an
-   * infinite opaque medium. */
-  use_sun_lights_ = (inst_.world.has_volume_absorption() == false);
 
   /* In begin_sync so it can be animated. */
   if (assign_if_different(light_threshold_, max_ff(1e-16f, inst_.scene->eevee.light_threshold))) {
@@ -712,7 +755,8 @@ void LightModule::begin_sync()
   sun_lights_len_ = 0;
   local_lights_len_ = 0;
 
-  if (use_sun_lights_ && inst_.world.sun_threshold() > 0.0f) {
+  /* An absorbing world has no distant environment to extract sunlight from. */
+  if (!inst_.world.has_volume_absorption() && inst_.world.sun_threshold() > 0.0f) {
     if (inst_.pipelines.world.use_lightpath_node()) {
       add_world_sun_light(world_sunlight_key_[WORLD_SUN_DIFFUSE], true, false);
       add_world_sun_light(world_sunlight_key_[WORLD_SUN_GLOSSY], false, true);
@@ -730,14 +774,17 @@ void LightModule::sync_light(const ObjectRef &ob_ref)
     return;
   }
 
-  if (use_sun_lights_ == false) {
-    if (la.type == LA_SUN) {
-      return;
-    }
+  /* A scattering world still needs explicit scene Suns for direct light and fog shafts.
+   * Keep the infinite absorption-only case dark. */
+  if (la.type == LA_SUN && inst_.world.has_volume_absorption() &&
+      !inst_.world.has_volume_scatter())
+  {
+    return;
   }
 
   Light &light = light_map_.lookup_or_add_default(ObjectKey(ob_ref));
   light.used = true;
+  light.emitter_object = ob_ref.object;
   ResourceHandleRange handle = inst_.manager->unique_handle(ob_ref);
   inst_.manager->extract_all_object_attributes(handle, ob_ref);
   light.resource_id = handle.index();
@@ -759,6 +806,130 @@ void LightModule::sync_light(const ObjectRef &ob_ref)
   }
   sun_lights_len_ += int(is_sun_light(light.type));
   local_lights_len_ += int(!is_sun_light(light.type));
+}
+
+void LightModule::sync_receiver_object(const ObjectHandle &ob_handle)
+{
+  if (ob_handle.object == nullptr || !ob_handle.res_handle.is_valid()) {
+    return;
+  }
+  const IndexRange id_range = ob_handle.res_handle.id_range();
+  const uint32_t start = uint32_t(id_range.first());
+  const uint32_t count = std::max(uint32_t(id_range.size()), uint32_t(1u));
+  pending_receivers_.append({ob_handle.object, nullptr, start, count, ob_handle.object_to_world()});
+}
+
+uint64_t LightModule::get_object_override_mask(const blender::Object *ob) const
+{
+  if (ob == nullptr || object_override_map_.is_empty()) {
+    return 0ULL;
+  }
+  const blender::Object *orig = DEG_get_original(ob);
+  return object_override_map_.lookup_default(orig ? orig : ob, 0ULL);
+}
+
+static uint64_t compute_blocker_mesh_hash(const blender::Mesh *mesh)
+{
+  if (mesh == nullptr) {
+    return 0ULL;
+  }
+  const Span<float3> positions = mesh->vert_positions();
+  uint64_t hash = uint64_t(positions.size()) * 0x9e3779b97f4a7c15ULL ^
+                  (uint64_t(mesh->faces_num) << 32u);
+  const int count = int(positions.size());
+  const int step = std::max(count / 64, 1);
+  for (int i = 0; i < count; i += step) {
+    const float3 &p = positions[i];
+    uint32_t ix, iy, iz;
+    std::memcpy(&ix, &p.x, sizeof(uint32_t));
+    std::memcpy(&iy, &p.y, sizeof(uint32_t));
+    std::memcpy(&iz, &p.z, sizeof(uint32_t));
+    hash = (hash * 0x100000001b3ULL) ^
+           (uint64_t(ix) | (uint64_t(iy) << 21u) ^ (uint64_t(iz) << 42u));
+  }
+  return hash;
+}
+
+static void mark_collection_override_objects_recursive(
+    const blender::Collection *collection,
+    const uint64_t bit_mask,
+    Map<const blender::Object *, uint64_t> &r_map,
+    int depth = 0)
+{
+  if (collection == nullptr || depth > 32) {
+    return;
+  }
+  for (const blender::CollectionObject &cob : collection->gobject) {
+    if (cob.ob != nullptr) {
+      const blender::Object *orig = DEG_get_original(cob.ob);
+      r_map.lookup_or_add(orig ? orig : cob.ob, 0ULL) |= bit_mask;
+    }
+  }
+  for (const blender::CollectionChild &child : collection->children) {
+    mark_collection_override_objects_recursive(child.collection, bit_mask, r_map, depth + 1);
+  }
+}
+
+/* Fit an off-axis frustum to the evaluated receivers. Only the projection is cropped:
+ * casters between the light and the target remain eligible regardless of membership. */
+void LightModule::sync_shadow_focus(Light &light)
+{
+  light.shadow_focus = float4(0.0f);
+  if (!light.emitter_object) {
+    return;
+  }
+  const auto &la = DRW_object_get_data_for_drawing<const blender::Light>(*light.emitter_object);
+  if (!(la.shadow_projection_flags & 2) || !la.shadow_focus_collection) {
+    return;
+  }
+  Map<const blender::Object *, uint64_t> targets;
+  mark_collection_override_objects_recursive(la.shadow_focus_collection, 1, targets);
+  const float4x4 light_matrix = light.object_to_world;
+  const float4x4 world_to_light = math::invert(light_matrix);
+  Vector<float3> corners;
+  for (const PendingReceiver &receiver : pending_receivers_) {
+    if (!targets.contains(DEG_get_original(receiver.ob))) {
+      continue;
+    }
+    const auto bounds = BKE_object_boundbox_get(receiver.ob);
+    if (!bounds) {
+      continue;
+    }
+    const float4x4 to_light = world_to_light * receiver.object_to_world;
+    for (int i = 0; i < 8; i++) {
+      const float3 p((i & 1) ? bounds->max.x : bounds->min.x,
+                     (i & 2) ? bounds->max.y : bounds->min.y,
+                     (i & 4) ? bounds->max.z : bounds->min.z);
+      corners.append(math::transform_point(to_light, p));
+    }
+  }
+  if (corners.is_empty()) {
+    return;
+  }
+
+  /* A crop is useful only when the entire target fits a single forward-facing cube face. */
+  for (int face = 0; face < light.local_tilemap_count(); face++) {
+    float2 lo(1.0f), hi(-1.0f);
+    bool fits = true;
+    for (const float3 &corner : corners) {
+      const float3 q = float3x3(shadow_face_mat[face]) * corner;
+      if (-q.z <= std::max(std::abs(q.x), std::abs(q.y))) {
+        fits = false;
+        break;
+      }
+      const float2 uv = float2(q.x, q.y) / -q.z;
+      lo = math::min(lo, uv);
+      hi = math::max(hi, uv);
+    }
+    if (fits) {
+      const float2 center = (lo + hi) * 0.5f;
+      const float half = math::reduce_max(hi - lo) * 0.5f * (1.0f + la.shadow_focus_margin);
+      if (half > 1e-6f && half < 1.0f) {
+        light.shadow_focus = float4(center.x, center.y, half, float(face));
+      }
+      break;
+    }
+  }
 }
 
 void LightModule::end_sync()
@@ -786,6 +957,19 @@ void LightModule::end_sync()
   cookie_pack_pending_ = false;
   cookie_bake_pending_ = false;
   Vector<blender::Image *> cookie_images;
+
+  int cookie_desired_res = 0;
+
+  /* Prepare Light Blocker & Collection Intensity Override buffers for this sync. */
+  blocker_buf_.clear();
+  override_buf_.clear();
+  object_override_map_.clear();
+  for (BlockerSDFCache &cache : blocker_sdf_cache_.values()) {
+    cache.used = false;
+  }
+  Vector<const blender::Mesh *> active_sdf_meshes;
+  Vector<const blender::Collection *> active_override_collections;
+  uint64_t blocker_sig = 0x517cc1b727220a95ULL;
 
   auto it_end = light_map_.items().end();
   for (auto it = light_map_.items().begin(); it != it_end; ++it) {
@@ -825,22 +1009,27 @@ void LightModule::end_sync()
       if (light.style_nodetree_dirty || entry.last_nodetree != light.style_nodetree) {
         GPU_material_free(&entry.gpumaterials);
         entry.last_nodetree = light.style_nodetree;
+        cookie_bake_revision_++;
       }
       light.style_nodetree_dirty = false;
 
       GPUMaterial *gpumat = inst_.shaders.light_shader_get(
           light.style_nodetree_name, light.style_nodetree, &entry.gpumaterials, false);
       if (gpumat != nullptr && GPU_material_status(gpumat) == GPU_MAT_SUCCESS) {
+        cookie_desired_res = max_ii(
+            cookie_desired_res,
+            max_ii(LIGHT_COOKIE_ATLAS_RES, light_nodetree_max_image_res(light.style_nodetree)));
         light.style_mode = LA_STYLE_IMAGE;
         light.style_params0 = float4(1.0f, 1.0f, 0.0f, 0.5f);
         light.style_params1 = float4(
             0.0f, 0.25f, uint_as_float(LIGHT_STYLE_FLAG_NO_BORDER_FADE), light.style_params1.w);
         light.style_tex_offset = float4(0.0f);
-        light.style_tex_rot = float4(0.0f);
+        light.style_tex_rot = float4(0.0f, 0.0f, 0.0f, light.style_tex_rot.w);
         light.style_tex_scale = float4(1.0f, 1.0f, 1.0f, 0.0f);
 
         pending_bake = std::make_unique<CookieBakeItem>();
         pending_bake->gpumat = gpumat;
+        pending_bake->light_key = (*it).key;
         if (is_spot_light(light.type)) {
           pending_bake->light_bake_type = 0;
           pending_bake->spot_tan = light.spot.spot_tan;
@@ -854,9 +1043,146 @@ void LightModule::end_sync()
       }
     }
 
+    /* Populate per-light Light Blockers and Collection Intensity Overrides. */
+    uint blocker_offset = uint(blocker_buf_.size());
+    uint blocker_count = 0u;
+    uint override_offset = uint(override_buf_.size());
+    uint override_count = 0u;
+    if (light.emitter_object != nullptr && light.emitter_object->light_linking != nullptr) {
+      const blender::LightLinking &ll = *light.emitter_object->light_linking;
+      for (const blender::LightBlocker &b : ll.light_blockers) {
+        if ((b.flag & LIGHT_BLOCKER_ENABLED) == 0 || b.object == nullptr ||
+            b.object == light.emitter_object)
+        {
+          continue;
+        }
+        const blender::Object *b_ob = b.object;
+        float bmin[3] = {-1.0f, -1.0f, -1.0f};
+        float bmax[3] = {1.0f, 1.0f, 1.0f};
+        int sdf_layer = -1;
+
+        if (b.shape == LIGHT_BLOCKER_SHAPE_MESH && b_ob->type == OB_MESH) {
+          const blender::Mesh *eval_mesh = BKE_object_get_evaluated_mesh(b_ob);
+          if (eval_mesh == nullptr) {
+            eval_mesh = id_cast<const blender::Mesh *>(b_ob->data);
+          }
+          if (eval_mesh != nullptr && eval_mesh->verts_num > 0 && eval_mesh->faces_num > 0) {
+            const uint64_t ghash = compute_blocker_mesh_hash(eval_mesh);
+            BlockerSDFCache &cache = blocker_sdf_cache_.lookup_or_add_default(eval_mesh);
+            cache.used = true;
+            if (cache.sdf.is_empty() || cache.geom_hash != ghash) {
+              cache.sdf.resize(LIGHT_BLOCKER_SDF_RES * LIGHT_BLOCKER_SDF_RES *
+                               LIGHT_BLOCKER_SDF_RES);
+              float smin[3], smax[3];
+              if (BKE_light_blocker_build_mesh_sdf(
+                      b_ob, LIGHT_BLOCKER_SDF_RES, cache.sdf.data(), smin, smax))
+              {
+                cache.bounds_min = float3(smin);
+                cache.bounds_max = float3(smax);
+                cache.geom_hash = ghash;
+              }
+              else {
+                cache.sdf.clear();
+              }
+            }
+            if (!cache.sdf.is_empty()) {
+              for (int k = 0; k < 3; k++) {
+                bmin[k] = cache.bounds_min[k];
+                bmax[k] = cache.bounds_max[k];
+              }
+              int64_t existing = active_sdf_meshes.first_index_of_try(eval_mesh);
+              if (existing >= 0) {
+                sdf_layer = int(existing);
+              }
+              else if (active_sdf_meshes.size() < 32) {
+                sdf_layer = int(active_sdf_meshes.size());
+                active_sdf_meshes.append(eval_mesh);
+              }
+            }
+          }
+        }
+        else {
+          BKE_light_blocker_eval_mesh_bounds(b_ob, bmin, bmax);
+        }
+
+        const float3 center = 0.5f * (float3(bmin) + float3(bmax));
+        const float3 half_ext = math::max(0.5f * (float3(bmax) - float3(bmin)), float3(1e-4f));
+        float4x4 local_to_norm = float4x4::identity();
+        local_to_norm[0][0] = 1.0f / half_ext.x;
+        local_to_norm[1][1] = 1.0f / half_ext.y;
+        local_to_norm[2][2] = 1.0f / half_ext.z;
+        local_to_norm[3][0] = -center.x / half_ext.x;
+        local_to_norm[3][1] = -center.y / half_ext.y;
+        local_to_norm[3][2] = -center.z / half_ext.z;
+
+        const float4x4 w2n = local_to_norm * math::invert(b_ob->object_to_world());
+
+        LightBlockerData gpu_b{};
+        gpu_b.world_to_normalized = w2n;
+        gpu_b.params = float4(std::clamp(b.intensity, 0.0f, 100.0f),
+                              std::clamp(b.softness, 0.0f, 1.0f),
+                              float(b.shape),
+                              float(uint(b.flag)));
+        gpu_b.sdf_info = float4(float(sdf_layer), 1.0f, 0.0f, 0.0f);
+        blocker_buf_.append(gpu_b);
+        blocker_count++;
+
+        for (int c = 0; c < 4; c++) {
+          for (int r = 0; r < 4; r++) {
+            uint32_t bits;
+            std::memcpy(&bits, &w2n[c][r], sizeof(uint32_t));
+            blocker_sig = (blocker_sig * 0x100000001b3ULL) ^ bits;
+          }
+        }
+        uint32_t pbits[4];
+        std::memcpy(pbits, &gpu_b.params, sizeof(pbits));
+        for (int k = 0; k < 4; k++) {
+          blocker_sig = (blocker_sig * 0x100000001b3ULL) ^ pbits[k];
+        }
+      }
+
+      for (const blender::LightCollectionOverride &ov : ll.collection_overrides) {
+        if ((ov.flag & LIGHT_COLLECTION_OVERRIDE_ENABLED) == 0 || ov.collection == nullptr) {
+          continue;
+        }
+        int64_t bit_idx = active_override_collections.first_index_of_try(ov.collection);
+        if (bit_idx < 0) {
+          if (active_override_collections.size() >= 64) {
+            continue;
+          }
+          bit_idx = active_override_collections.size();
+          active_override_collections.append(ov.collection);
+          mark_collection_override_objects_recursive(
+              ov.collection, uint64_t(1) << uint64_t(bit_idx), object_override_map_);
+        }
+        const float clamped_int = std::clamp(ov.intensity, 0.0f, 100.0f);
+        LightCollectionOverrideData gpu_ov{};
+        gpu_ov.data = uint4(uint(bit_idx), float_as_uint(clamped_int), 0u, 0u);
+        override_buf_.append(gpu_ov);
+        override_count++;
+        blocker_sig = (blocker_sig * 0x100000001b3ULL) ^ (uint64_t(gpu_ov.data.x) << 32u) ^
+                      uint64_t(gpu_ov.data.y);
+      }
+    }
+    light.blocker_and_override = uint4(
+        blocker_offset, blocker_count, override_offset, override_count);
+
     int dst_idx = is_sun_light(light.type) ? sun_lights_idx++ : local_lights_idx++;
     /* Put all light data into global data SSBO. */
     light_buf_[dst_idx] = light;
+    /* Volume state is final only now. Override the GPU copy so removing fog restores the
+     * original light immediately, even when the light data itself has not been edited. */
+    if (inst_.volume.enabled() && light.directional && light.emitter_object) {
+      LightData &gpu_light = light_buf_[dst_idx];
+      gpu_light.filter_radius = 0.0f;
+      if (light.sun.shadow_angle == 0.0f) {
+        gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HARD_SUN_IN_VOLUME);
+      }
+      else if ((light.flags & LIGHT_USE_SHADOW_JITTER) && inst_.shadows.get_data().use_jitter) {
+        /* The jittered projection already samples the Sun disk. No second overblur cone. */
+        gpu_light.sun.shadow_angle_cos = 1.0f;
+      }
+    }
 
     if (pending_bake != nullptr &&
         (cookie_src_textures_.size() + cookie_bake_items_.size()) < LIGHT_COOKIE_MAX_LAYERS)
@@ -874,16 +1200,110 @@ void LightModule::end_sync()
     const int dst_idx = item.layer;
     item.layer = int(cookie_src_textures_.size()) + i;
     light_buf_[dst_idx].style_cookie_layer = item.layer;
+    if (Light *light = light_map_.lookup_ptr(item.light_key)) {
+      light->style_cookie_layer = item.layer;
+    }
   }
+
+  /* Finalize Light Blocker SDF 3D atlas, blocker/override SSBOs, and per-object override masks. */
+  blocker_sdf_cache_.remove_if([](const auto &item) { return !item.value.used; });
+  const int sdf_layer_count = int(active_sdf_meshes.size());
+  for (int i = 0; i < int(blocker_buf_.size()); i++) {
+    blocker_buf_[i].sdf_info.y = float(std::max(sdf_layer_count, 1));
+  }
+  if (sdf_layer_count > 0) {
+    uint64_t atlas_hash = uint64_t(sdf_layer_count) * 0x9e3779b97f4a7c15ULL;
+    for (const blender::Mesh *m : active_sdf_meshes) {
+      const BlockerSDFCache &c = blocker_sdf_cache_.lookup(m);
+      atlas_hash = (atlas_hash * 0x100000001b3ULL) ^ c.geom_hash ^ uint64_t(uintptr_t(m));
+    }
+    blocker_sig ^= atlas_hash;
+    const int3 atlas_dim(
+        LIGHT_BLOCKER_SDF_RES, LIGHT_BLOCKER_SDF_RES, LIGHT_BLOCKER_SDF_RES * sdf_layer_count);
+    const bool reallocated = blocker_sdf_tx_.ensure_3d(
+        gpu::TextureFormat::SFLOAT_16, atlas_dim, GPU_TEXTURE_USAGE_SHADER_READ);
+    if (reallocated || atlas_hash != blocker_sdf_atlas_hash_) {
+      const int64_t layer_voxels = int64_t(LIGHT_BLOCKER_SDF_RES) * LIGHT_BLOCKER_SDF_RES *
+                                   LIGHT_BLOCKER_SDF_RES;
+      Vector<float> stacked_sdf(layer_voxels * sdf_layer_count);
+      for (int layer : active_sdf_meshes.index_range()) {
+        const BlockerSDFCache &c = blocker_sdf_cache_.lookup(active_sdf_meshes[layer]);
+        std::memcpy(stacked_sdf.data() + int64_t(layer) * layer_voxels,
+                    c.sdf.data(),
+                    sizeof(float) * layer_voxels);
+      }
+      GPU_texture_update(blocker_sdf_tx_.gpu_texture(), GPU_DATA_FLOAT, stacked_sdf.data());
+      blocker_sdf_atlas_hash_ = atlas_hash;
+    }
+    blocker_sdf_bind_ = blocker_sdf_tx_.gpu_texture();
+  }
+  else {
+    blocker_sdf_bind_ = blocker_sdf_dummy_tx_.gpu_texture();
+    blocker_sdf_atlas_hash_ = 0;
+  }
+
+  const bool has_overrides = !override_buf_.is_empty();
+  inst_.uniform_data.data.scene.light_override_active = has_overrides ? 1u : 0u;
+  if (has_overrides) {
+    uint32_t max_res_id = 1u;
+    for (const PendingReceiver &rec : pending_receivers_) {
+      max_res_id = std::max(max_res_id, rec.res_start + rec.res_count);
+    }
+    obj_override_mask_buf_.resize(max_res_id);
+    std::memset(obj_override_mask_buf_.data(), 0, sizeof(uint2) * max_res_id);
+    obj_override_mask_buf_[0] = uint2(max_res_id, 0u);
+    for (const PendingReceiver &rec : pending_receivers_) {
+      uint64_t mask = get_object_override_mask(rec.ob);
+      if (rec.parent != nullptr) {
+        mask |= get_object_override_mask(rec.parent);
+      }
+      if (mask != 0ULL) {
+        const uint2 m2 = uint64_to_uint2(mask);
+        for (uint32_t idx = rec.res_start; idx < rec.res_start + rec.res_count; idx++) {
+          if (idx > 0u && idx < max_res_id) {
+            obj_override_mask_buf_[idx] = m2;
+          }
+        }
+        blocker_sig = (blocker_sig * 0x100000001b3ULL) ^ mask ^ uint64_t(rec.res_start);
+      }
+    }
+  }
+  else {
+    obj_override_mask_buf_.resize(1);
+    obj_override_mask_buf_[0] = uint2(1u, 0u);
+  }
+  if (blocker_buf_.is_empty()) {
+    blocker_buf_.append(LightBlockerData{});
+  }
+  if (override_buf_.is_empty()) {
+    override_buf_.append(LightCollectionOverrideData{});
+  }
+  blocker_buf_.push_update();
+  override_buf_.push_update();
+  obj_override_mask_buf_.push_update();
+  inst_.uniform_data.push_update();
+  blocker_override_signature_ = blocker_sig;
 
   /* This scene data buffer is then immutable after this point. */
   light_buf_.push_update();
 
   const int total_cookie_layers = int(cookie_src_textures_.size() + cookie_bake_items_.size());
   if (total_cookie_layers > 0) {
-    const int cookie_mip_len = int(std::floor(std::log2(float(LIGHT_COOKIE_ATLAS_RES)))) + 1;
+    for (gpu::Texture *src_tex : cookie_src_textures_) {
+      cookie_desired_res = max_ii(
+          cookie_desired_res, max_ii(GPU_texture_width(src_tex), GPU_texture_height(src_tex)));
+    }
+    const int max_layers_res = (total_cookie_layers <= 2) ? LIGHT_COOKIE_ATLAS_MAX_RES :
+                               (total_cookie_layers <= 8) ? LIGHT_COOKIE_ATLAS_RES :
+                                                            1024;
+    const int max_allowed_res = min_ii(max_layers_res, GPU_max_texture_size());
+    const int target_res = (cookie_desired_res > 0) ? power_of_2_max_i(cookie_desired_res) :
+                                                      LIGHT_COOKIE_ATLAS_RES;
+    cookie_atlas_res_ = clamp_i(target_res, 512, max_ii(512, max_allowed_res));
+
+    const int cookie_mip_len = int(std::floor(std::log2(float(cookie_atlas_res_)))) + 1;
     cookie_atlas_tx_.ensure_2d_array(gpu::TextureFormat::SFLOAT_16_16_16_16,
-                                     int2(LIGHT_COOKIE_ATLAS_RES),
+                                     int2(cookie_atlas_res_),
                                      total_cookie_layers,
                                      GPU_TEXTURE_USAGE_SHADER_READ |
                                          GPU_TEXTURE_USAGE_SHADER_WRITE |
@@ -892,8 +1312,8 @@ void LightModule::end_sync()
                                      cookie_mip_len);
     if (!cookie_src_textures_.is_empty()) {
       cookie_pack_ps_.init();
-      const int3 dispatch_size(divide_ceil_u(LIGHT_COOKIE_ATLAS_RES, LIGHT_COOKIE_PACK_GROUP_SIZE),
-                               divide_ceil_u(LIGHT_COOKIE_ATLAS_RES, LIGHT_COOKIE_PACK_GROUP_SIZE),
+      const int3 dispatch_size(divide_ceil_u(cookie_atlas_res_, LIGHT_COOKIE_PACK_GROUP_SIZE),
+                               divide_ceil_u(cookie_atlas_res_, LIGHT_COOKIE_PACK_GROUP_SIZE),
                                1);
       for (int layer : cookie_src_textures_.index_range()) {
         auto &sub = cookie_pack_ps_.sub("PackLayer");
@@ -904,7 +1324,7 @@ void LightModule::end_sync()
         sub.push_constant("dst_layer", layer);
         sub.dispatch(dispatch_size);
       }
-      cookie_pack_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH);
+      cookie_pack_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
       cookie_pack_pending_ = true;
     }
     if (!cookie_bake_items_.is_empty()) {
@@ -915,7 +1335,7 @@ void LightModule::end_sync()
         pass.material_set(*inst_.manager, item->gpumat, false, inst_.anisotropic_filtering);
         pass.push_constant("light_bake_type", item->light_bake_type);
         pass.push_constant("light_bake_spot_tan", item->spot_tan);
-        pass.push_constant("light_bake_res", LIGHT_COOKIE_ATLAS_RES);
+        pass.push_constant("light_bake_res", cookie_atlas_res_);
         pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
         pass.bind_resources(inst_.uniform_data);
         pass.bind_resources(inst_.sampling);
@@ -1110,14 +1530,20 @@ void LightModule::set_view(View &view, const int2 extent)
     cookie_updated = true;
   }
   if (cookie_bake_pending_) {
+    gpu::FrameBuffer *prev_fb = GPU_framebuffer_active_get();
     for (auto &item : cookie_bake_items_) {
       item->fb.ensure(GPU_ATTACHMENT_NONE,
                       GPU_ATTACHMENT_TEXTURE_LAYER(cookie_atlas_tx_, item->layer));
       item->fb.bind();
-      GPU_viewport(0, 0, LIGHT_COOKIE_ATLAS_RES, LIGHT_COOKIE_ATLAS_RES);
+      GPU_viewport(0, 0, cookie_atlas_res_, cookie_atlas_res_);
+      GPU_scissor(0, 0, cookie_atlas_res_, cookie_atlas_res_);
       inst_.manager->submit(item->pass, view);
     }
-    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
+    if (prev_fb != nullptr) {
+      GPU_framebuffer_bind(prev_fb);
+    }
+    GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                       GPU_BARRIER_TEXTURE_FETCH);
     cookie_bake_pending_ = false;
     cookie_updated = true;
   }

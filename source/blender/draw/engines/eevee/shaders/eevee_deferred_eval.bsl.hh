@@ -18,6 +18,7 @@
 #include "eevee_renderpass.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_subsurface_lib.bsl.hh"
+#include "eevee_velocity.bsl.hh"
 #include "gpu_shader_codegen_lib.glsl"
 #include "gpu_shader_fullscreen.bsl.hh"
 #include "gpu_shader_shared_exponent.bsl.hh"
@@ -145,6 +146,7 @@ void light_eval_frag([[resource_table]] LightEval &srt,
   const float vPz = dot(view.forward(), P) - dot(view.forward(), view.position());
 
   light::EvalCtx<false> ctx;
+  ctx.has_soft_shadow = false;
   /* Unroll light stack array assignments to avoid non-constant indexing. */
   for (uint i = 0u; i < 3; i++) [[unroll]] {
     if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
@@ -157,6 +159,7 @@ void light_eval_frag([[resource_table]] LightEval &srt,
   ctx.texel = frag_co.xy;
   ctx.thickness = thickness;
   ctx.receiver_light_set = 0;
+  ctx.receiver_object_id = 0u;
   ctx.terminator_normal_offset = 0.0f;
   ctx.terminator_geometry_offset = 0.0f;
   ctx.ray_count = srt.shadow_ray_count;
@@ -165,6 +168,7 @@ void light_eval_frag([[resource_table]] LightEval &srt,
     uint object_id = reader.read_object_id(texel);
     ObjectInfos object_infos = infos.get(object_id);
     ctx.receiver_light_set = receiver_light_set_get(object_infos);
+    ctx.receiver_object_id = object_id;
     ctx.terminator_normal_offset = object_infos.shadow_terminator_normal_offset;
     ctx.terminator_geometry_offset = object_infos.shadow_terminator_geometry_offset;
   }
@@ -177,21 +181,52 @@ void light_eval_frag([[resource_table]] LightEval &srt,
     light::EvalCtx<true> ctx_tr = light::init_from_reflect_ctx(ctx);
 
     ClosureUndetermined cl_transmit = gbuf.layer[0];
-    ctx_tr.stack.cl[0] = closure_light_new(util_tx, cl_transmit, V, thickness);
+    const bool is_sss = cl_transmit.type == CLOSURE_BSSRDF_BURLEY_ID;
+    const Thickness transmit_thickness = is_sss ? reader.read_sss_thickness(gbuf.header, texel) :
+                                                  thickness;
+    ctx_tr.thickness = transmit_thickness;
+    ctx_tr.stack.cl[0] = closure_light_new(util_tx, cl_transmit, V, transmit_thickness);
 
     /* NOTE: Only evaluates `stack.cl[0]`. */
     lights.eval_transmission(ctx_tr, vPz);
 
-    if (cl_transmit.type == CLOSURE_BSSRDF_BURLEY_ID) {
+    if (is_sss) {
       /* Apply transmission profile onto transmitted light and sum with reflected light. */
       float3 sss_profile = subsurface_transmission(
-          util_tx, to_closure_subsurface(cl_transmit).sss_radius, thickness.value());
+          util_tx, to_closure_subsurface(cl_transmit).sss_radius, transmit_thickness.value());
       ctx.stack.cl[0].light_shadowed += ctx_tr.stack.cl[0].light_shadowed * sss_profile;
       ctx.stack.cl[0].light_unshadowed += ctx_tr.stack.cl[0].light_unshadowed * sss_profile;
     }
     else {
       ctx.stack.cl[0].light_shadowed = ctx_tr.stack.cl[0].light_shadowed;
       ctx.stack.cl[0].light_unshadowed = ctx_tr.stack.cl[0].light_unshadowed;
+    }
+  }
+
+  /* An extended direct-light array reserves layers 3..5 for diffuse visibility,
+   * unoccluded irradiance and normal/bin metadata. Never filter material color
+   * or the other closures. Per-channel ratios preserve colored illumination. */
+  if (imageSize(srt.direct_radiance_imgs).z > 3 && !srt.use_transmission && ctx.has_soft_shadow) {
+    uint3 bins = gbuf.header.bin_index_per_layer();
+    for (uint i = 0u; i < 3; i++) [[unroll]] {
+      if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+        if (i < closure_count && gbuf.layer[i].type == CLOSURE_BSDF_DIFFUSE_ID) {
+          float3 full = max(float3(0.0f), ctx.stack.cl[i].light_unshadowed - ctx.hard_sun_full);
+          if (reduce_add(full) > 1e-6f) {
+            float3 lit = ctx.stack.cl[i].light_shadowed - ctx.hard_sun_lit;
+            float3 visibility = saturate(lit * safe_rcp(full));
+            /* Bin + 1 uses two bits. Bit 2 requests a correction to the original direct light. */
+            uint code = uint(bins[i]) + 1u;
+            if (reduce_max(ctx.hard_sun_full) > 0.0f) {
+              code |= 4u;
+            }
+            uint shadow_meta = packSnorm4x8(float4(Ng, float(code) / 127.0f));
+            imageStore(srt.direct_radiance_imgs, int3(texel, 3), uint4(rgb9e5_encode(visibility)));
+            imageStore(srt.direct_radiance_imgs, int3(texel, 4), uint4(rgb9e5_encode(full)));
+            imageStore(srt.direct_radiance_imgs, int3(texel, 5), uint4(shadow_meta));
+          }
+        }
+      }
     }
   }
 
@@ -333,6 +368,7 @@ void sphere_eval_frag([[resource_table]] LightEvalIterator &lights,
   ctx.texel = frag_co.xy;
   ctx.thickness = thickness;
   ctx.receiver_light_set = 0;
+  ctx.receiver_object_id = 0u;
   ctx.terminator_normal_offset = 0.0f;
   ctx.terminator_geometry_offset = 0.0f;
   ctx.ray_count = uni.uniform_buf.shadow.ray_count;
@@ -341,6 +377,7 @@ void sphere_eval_frag([[resource_table]] LightEvalIterator &lights,
     uint object_id = reader.read_object_id(texel);
     ObjectInfos object_infos = infos.get(object_id);
     ctx.receiver_light_set = receiver_light_set_get(object_infos);
+    ctx.receiver_object_id = object_id;
     ctx.terminator_normal_offset = object_infos.shadow_terminator_normal_offset;
     ctx.terminator_geometry_offset = object_infos.shadow_terminator_geometry_offset;
   }
@@ -506,6 +543,7 @@ void planar_eval_frag([[resource_table]] PlanarProbeEval & /*srt*/,
   ctx.texel = frag_co.xy;
   ctx.thickness = thickness;
   ctx.receiver_light_set = 0;
+  ctx.receiver_object_id = 0u;
   ctx.terminator_normal_offset = 0.0f;
   ctx.terminator_geometry_offset = 0.0f;
   ctx.ray_count = uni.uniform_buf.shadow.ray_count;
@@ -514,6 +552,7 @@ void planar_eval_frag([[resource_table]] PlanarProbeEval & /*srt*/,
     uint object_id = reader.read_object_id(texel);
     ObjectInfos object_infos = infos.get(object_id);
     ctx.receiver_light_set = receiver_light_set_get(object_infos);
+    ctx.receiver_object_id = object_id;
     ctx.terminator_normal_offset = object_infos.shadow_terminator_normal_offset;
     ctx.terminator_geometry_offset = object_infos.shadow_terminator_geometry_offset;
   }
@@ -553,6 +592,160 @@ void planar_eval_frag([[resource_table]] PlanarProbeEval & /*srt*/,
 }
 
 /** \} */
+
+struct ShadowFilter {
+  [[image(0, read_write, DEFERRED_RADIANCE_FORMAT)]] uimage2DArray lighting_img;
+  [[image(1, write, SFLOAT_16_16_16_16)]] image2DArray filtered_img;
+  [[sampler(0)]] const sampler2DArray previous_tx;
+  [[sampler(1)]] const sampler2DDepth depth_tx;
+  [[sampler(2)]] const sampler2D velocity_tx;
+  [[push_constant]] const int mode;
+  [[push_constant]] const int step_size;
+  [[push_constant]] const bool first_pass;
+  [[push_constant]] const bool last_pass;
+  [[push_constant]] const bool write_history;
+  [[push_constant]] const bool use_history;
+  [[push_constant]] const float4x4 prev_projection;
+  [[push_constant]] const float4 prev_depth_row;
+
+  float4 visibility(int2 p) const
+  {
+    if (first_pass) {
+      return float4(rgb9e5_decode(imageLoad(lighting_img, int3(p, 3)).r), 0.0f);
+    }
+    return texelFetch(previous_tx, int3(p, 0), 0);
+  }
+};
+
+[[compute, local_size(8, 8)]]
+void shadow_filter_comp([[resource_table]] ShadowFilter &srt,
+                        [[resource_table]] const draw::View &views,
+                        [[global_invocation_id]] const uint3 global_id)
+{
+  int2 p = int2(global_id.xy);
+  int2 extent = imageSize(srt.lighting_img).xy;
+  if (any(greaterThanEqual(p, extent))) {
+    return;
+  }
+  uint meta = imageLoad(srt.lighting_img, int3(p, 5)).r;
+  if (meta == 0u) {
+    if (!srt.last_pass || srt.write_history) {
+      imageStore(srt.filtered_img, int3(p, 0), float4(0.0f));
+    }
+    if (srt.write_history) {
+      imageStore(srt.filtered_img, int3(p, 1), float4(0.0f));
+    }
+    return;
+  }
+  const ViewMatrices view = views.get(0);
+  float2 uv = (float2(p) + 0.5f) / float2(extent);
+  float depth = reverse_z::read(texelFetch(srt.depth_tx, p, 0).r);
+  float3 P = view.point_screen_to_world(float3(uv, depth));
+  float z = -view.depth_screen_to_view(depth);
+  float3 N = unpackSnorm4x8(meta).xyz;
+  float3 full = rgb9e5_decode(imageLoad(srt.lighting_img, int3(p, 4)).r);
+  float4 center = srt.visibility(p);
+  float3 lo = center.rgb;
+  float3 hi = center.rgb;
+  float3 sum = center.rgb;
+  float weights = 1.0f;
+  float moment = dot(center.rgb, center.rgb);
+  /* Cross kernel for bilateral and clipping. Dilated separable tent product for wavelets. */
+  for (int i = 0; i < 9; i++) {
+    int2 d = int2(i % 3 - 1, i / 3 - 1);
+    int r = abs(d.x) + abs(d.y);
+    if (r == 0 || (r == 2 && srt.mode != 2)) {
+      continue;
+    }
+    int2 q = p + d * srt.step_size;
+    if (any(lessThan(q, int2(0))) || any(greaterThanEqual(q, extent))) {
+      continue;
+    }
+    uint other = imageLoad(srt.lighting_img, int3(q, 5)).r;
+    if (other == 0u) {
+      continue;
+    }
+    float3 n = unpackSnorm4x8(other).xyz;
+    float qdepth = reverse_z::read(texelFetch(srt.depth_tx, q, 0).r);
+    float3 Q = view.point_screen_to_world(float3((float2(q) + 0.5f) / float2(extent), qdepth));
+    float plane = abs(dot(Q - P, N)) / max(1e-5f, abs(z) * 0.001f * float(srt.step_size));
+    float3 light = rgb9e5_decode(imageLoad(srt.lighting_img, int3(q, 4)).r);
+    float3 delta = (full - light) / (full + light + 1e-5f);
+    float w = exp2(-plane - 16.0f * dot(delta, delta) - 24.0f * dot(n - N, n - N));
+    if (w < 0.05f) {
+      continue;
+    }
+    float4 tap = srt.visibility(q);
+    lo = min(lo, tap.rgb);
+    hi = max(hi, tap.rgb);
+    if (srt.mode == 2) {
+      w *= r == 2 ? 0.25f : 0.5f;
+      /* The first scale estimates variance. Guide subsequent scales with it. */
+      if (!srt.first_pass) {
+        float3 diff = tap.rgb - center.rgb;
+        w *= exp2(-dot(diff, diff) / (0.01f + 6.0f * (center.a + tap.a)));
+      }
+    }
+    sum += w * tap.rgb;
+    moment += w * dot(tap.rgb, tap.rgb);
+    weights += w;
+  }
+  float3 value = sum / weights;
+  float variance = max(0.0f, (moment / weights - dot(value, value)) / 3.0f);
+  if (srt.mode == 0) {
+    value = center.rgb;
+  }
+  if (srt.use_history) {
+    float4 clip = srt.prev_projection * float4(P, 1.0f);
+    float2 prev_uv = clip.xy / max(clip.w, 1e-8f) * 0.5f + 0.5f;
+    if (all(equal(textureSize(srt.velocity_tx, 0), extent))) {
+      float4 vec = texelFetch(srt.velocity_tx, p, 0);
+      if (vec.x != VELOCITY_INVALID) {
+        prev_uv = uv + velocity::unpack(vec).xy;
+      }
+    }
+    if (clip.w > 0.0f && all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+        all(lessThan(prev_uv, float2(1.0f)))) {
+      int2 h = int2(prev_uv * float2(extent));
+      float4 geom = texelFetch(srt.previous_tx, int3(h, 1), 0);
+      float expected = dot(srt.prev_depth_row, float4(P, 1.0f));
+      if (dot(geom.xyz, N) > 0.95f && abs(geom.w - expected) < abs(expected) * 0.01f) {
+        float3 old = texelFetch(srt.previous_tx, int3(h, 0), 0).rgb;
+        value = mix(value, clamp(old, lo, hi), 0.8f);
+      }
+    }
+  }
+  if (srt.write_history) {
+    imageStore(srt.filtered_img, int3(p, 1), float4(N, z));
+  }
+  if (!srt.last_pass || srt.write_history) {
+    imageStore(srt.filtered_img, int3(p, 0), float4(value, variance));
+  }
+  if (srt.last_pass) {
+    uint code = meta >> 24u;
+    int bin = int(code & 3u) - 1;
+    float3 filtered = full * saturate(value);
+    if ((code & 4u) != 0u) {
+      /* Apply only the soft-light delta. The hard Sun stays in the original radiance. */
+      float3 direct = rgb9e5_decode(imageLoad(srt.lighting_img, int3(p, bin)).r);
+      float3 raw = rgb9e5_decode(imageLoad(srt.lighting_img, int3(p, 3)).r);
+      filtered = max(float3(0.0f), direct + filtered - full * raw);
+    }
+    imageStore(srt.lighting_img, int3(p, bin), uint4(rgb9e5_encode(filtered)));
+  }
+}
+
+PipelineCompute shadow_filter(shadow_filter_comp,
+                              LightEvalConstants{
+                                  .light_closure_eval_count_reflect = 1,
+                                  .light_closure_eval_count_transmit = 1,
+                                  .light_closure_count_reflect = 1,
+                                  .light_closure_count_transmit = 1,
+                              },
+                              ShadowRenderConstants{
+                                  .shadow_random = false,
+                                  .shadow_static_noise = false,
+                              });
 
 PipelineGraphic light_single(fullscreen_vert,
                              light_eval_frag,

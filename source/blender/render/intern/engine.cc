@@ -153,6 +153,9 @@ static void engine_depsgraph_free(RenderEngine *engine)
       }
     }
 
+    /* Dispose GPU scratch allocations while the render context is still active. */
+    delete engine->frame_cache;
+    engine->frame_cache = nullptr;
     DEG_graph_free(engine->depsgraph);
     engine->depsgraph = nullptr;
 
@@ -455,8 +458,24 @@ void RE_engine_end_result(
 
   if (!cancel || merge_results) {
     if (!(re->display->test_break() && (re->r.scemode & R_BUTS_PREVIEW))) {
-      re_ensure_passes_allocated_thread_safe(re);
-      render_result_merge(re->result, result);
+      /* A completed offline EEVEE view owns its full-size CPU pass buffers.
+       * Share them until the temporary result is released instead of copying each row. */
+      if (G.background && (engine->flag & RE_ENGINE_ANIMATION) &&
+          STREQ(engine->type->idname, "BLENDER_EEVEE") && result->tilerect.xmin == 0 &&
+          result->tilerect.ymin == 0 && result->rectx == re->result->rectx &&
+          result->recty == re->result->recty)
+      {
+        BLI_rw_mutex_lock(&re->resultmutex, THREAD_LOCK_WRITE);
+        render_result_merge(re->result, result, true);
+        if (!re->result->passes_allocated) {
+          render_result_passes_allocated_ensure(re->result);
+        }
+        BLI_rw_mutex_unlock(&re->resultmutex);
+      }
+      else {
+        re_ensure_passes_allocated_thread_safe(re);
+        render_result_merge(re->result, result);
+      }
     }
 
     /* draw */

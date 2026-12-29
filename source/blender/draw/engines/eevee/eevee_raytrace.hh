@@ -58,10 +58,28 @@ struct RayTraceBuffer {
    */
   DenoiseBuffer closures[3];
 
+  /* View-local history. Separate from ray-traced reflections and Film. */
+  struct ShadowHistory {
+    Texture frames[2];
+    float4x4 projection = float4x4::identity();
+    float4 depth_row = float4(0.0f);
+    int index = 0;
+    int settings = -1;
+
+    void release()
+    {
+      frames[0].free();
+      frames[1].free();
+      settings = -1;
+    }
+  } shadow_history;
+
   /**
    * Radiance feedback of the deferred layer for next sample's reflection or next layer's
    * transmission.
    */
+  int last_trace_mode = -1;
+  int last_trace_options = -1;
   Texture radiance_feedback_tx = {"radiance_feedback_tx"};
   /**
    * Perspective matrix for which the radiance feedback buffer was recorded.
@@ -150,6 +168,14 @@ class RayTraceModule {
   draw::PassSimple generate_ps_ = {"RayGenerate"};
   draw::PassSimple trace_planar_ps_ = {"Trace.Planar"};
   draw::PassSimple trace_screen_ps_ = {"Trace.Screen"};
+  draw::PassSimple hwrt_compact_ps_ = {"Trace.HWRT.Compact"};
+  draw::PassSimple hwrt_first_ps_ = {"Trace.HWRT.First"};
+  draw::PassSimple hwrt_second_ps_ = {"Trace.HWRT.Second"};
+  DispatchIndirectBuf hwrt_dispatch_ = {"HWRTDispatch"};
+  DispatchIndirectBuf hwrt_secondary_dispatch_ = {"HWRTSecondaryDispatch"};
+  RayTraceTileBuf hwrt_pixels_ = {"HWRTPixels"};
+  draw::StorageArrayBuffer<uint4, 2, true> hwrt_secondary_ = {"HWRTSecondary"};
+  void trace_hardware(View &view, int2 tracing_res);
   draw::PassSimple trace_fallback_ps_ = {"Trace.Fallback"};
   draw::PassSimple denoise_spatial_ps_ = {"DenoiseSpatial"};
   draw::PassSimple denoise_temporal_ps_ = {"DenoiseTemporal"};
@@ -263,6 +289,11 @@ class RayTraceModule {
   }
 
   void sync();
+  bool wants_hwrt() const
+  {
+    return use_raytracing_ && (tracing_method_ == RAYTRACE_EEVEE_METHOD_HYBRID ||
+                               tracing_method_ == RAYTRACE_EEVEE_METHOD_HARDWARE);
+  }
 
   /**
    * RayTrace the scene and resolve radiance buffer for the corresponding `closure_bit`.

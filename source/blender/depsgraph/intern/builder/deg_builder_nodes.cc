@@ -1191,6 +1191,14 @@ void DepsgraphNodeBuilder::build_object_light_linking(Object *object)
   if (object->light_linking) {
     build_light_linking_collection(object->light_linking->receiver_collection);
     build_light_linking_collection(object->light_linking->blocker_collection);
+    for (LightBlocker &blocker : object->light_linking->light_blockers) {
+      if (blocker.object != nullptr) {
+        build_object(-1, blocker.object, DEG_ID_LINKED_INDIRECTLY, false);
+      }
+    }
+    for (LightCollectionOverride &ov : object->light_linking->collection_overrides) {
+      build_light_linking_collection(ov.collection);
+    }
   }
 }
 

@@ -60,7 +60,9 @@ void render_result_views_new(struct RenderResult *rr, const struct RenderData *r
  * no test happens here if it fits... we also assume layers are in sync.
  * \note Is used within threads.
  */
-void render_result_merge(struct RenderResult *rr, struct RenderResult *rrpart);
+void render_result_merge(struct RenderResult *rr,
+                         struct RenderResult *rrpart,
+                         bool share_full_frame = false);
 
 /* Add Passes */
 

@@ -98,8 +98,16 @@ struct [[host_shared]] RayTraceData {
   bool32_t use_backface_hit;
   /** Amount of frontface lighting to use for backface hits. */
   float backface_hit_scale;
-  uint _pad0;
-  uint _pad1;
+  int hwrt_mode;
+  float hwrt_max_roughness;
+  float hwrt_max_distance;
+  int hwrt_lights;
+  int hwrt_instances;
+  int hwrt_sample;
+  int hwrt_options;
+  int hwrt_shadow_samples;
+  int hwrt_queue_limit;
+  int hwrt_history_valid;
 
   struct ScreenThicknessParameters fast_gi_thickness;
   struct ScreenThicknessParameters ray_thickness;

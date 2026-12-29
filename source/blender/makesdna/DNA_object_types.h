@@ -446,6 +446,49 @@ struct LightLinkingRuntime {
   uint8_t _pad[6] = {};
 };
 
+enum eLightBlockerShape {
+  LIGHT_BLOCKER_SHAPE_MESH = 0,
+  LIGHT_BLOCKER_SHAPE_BOX = 1,
+  LIGHT_BLOCKER_SHAPE_SPHERE = 2,
+  LIGHT_BLOCKER_SHAPE_CYLINDER = 3,
+};
+
+enum eLightBlockerFlag {
+  LIGHT_BLOCKER_ENABLED = (1 << 0),
+  LIGHT_BLOCKER_INVERT = (1 << 1),
+};
+
+enum eLightCollectionOverrideFlag {
+  LIGHT_COLLECTION_OVERRIDE_ENABLED = (1 << 0),
+};
+
+/** Per-light spatial volume blocker / intensity modifier (Arnold aiLightBlocker style). */
+struct LightBlocker {
+  struct LightBlocker *next = nullptr, *prev = nullptr;
+  /** Mesh object defining the 3D region (transform + exact mesh bounds/geometry). */
+  struct Object *object = nullptr;
+  /** Light intensity multiplier inside the region [0.0 .. 100.0] (0=block, 1=normal, >1=boost). */
+  float intensity = 0.0f;
+  /** Edge feathering [0.0 .. 1.0]. */
+  float softness = 0.1f;
+  /** #eLightBlockerShape. */
+  short shape = LIGHT_BLOCKER_SHAPE_MESH;
+  /** #eLightBlockerFlag. */
+  short flag = LIGHT_BLOCKER_ENABLED;
+  char _pad[4] = {};
+};
+
+/** Per-light collection intensity override. */
+struct LightCollectionOverride {
+  struct LightCollectionOverride *next = nullptr, *prev = nullptr;
+  /** Collection whose objects receive the overridden light intensity. */
+  struct Collection *collection = nullptr;
+  /** Light intensity multiplier for objects in this collection [0.0 .. 100.0]. */
+  float intensity = 1.0f;
+  /** #eLightCollectionOverrideFlag. */
+  int flag = LIGHT_COLLECTION_OVERRIDE_ENABLED;
+};
+
 struct LightLinking {
   /* Collections which contains objects (possibly via nested collection indirection) which defines
    * the light linking relation: such as whether objects are included or excluded from being lit by
@@ -459,6 +502,14 @@ struct LightLinking {
    * surface which has emissive shader. */
   struct Collection *receiver_collection = nullptr;
   struct Collection *blocker_collection = nullptr;
+
+  /** List of #LightBlocker volume modifiers for this emitter. */
+  ListBaseT<LightBlocker> light_blockers = {nullptr, nullptr};
+  /** List of #LightCollectionOverride per-collection intensity overrides for this emitter. */
+  ListBaseT<LightCollectionOverride> collection_overrides = {nullptr, nullptr};
+
+  int active_blocker_index = 0;
+  int active_override_index = 0;
 
   LightLinkingRuntime runtime;
 };

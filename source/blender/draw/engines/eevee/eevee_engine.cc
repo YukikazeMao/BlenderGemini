@@ -8,7 +8,10 @@
 
 #include "BLI_rect.hh"
 
+#include "GPU_capabilities.hh"
+#include "GPU_context.hh"
 #include "GPU_framebuffer.hh"
+#include "GPU_state.hh"
 
 #include "ED_screen.hh"
 #include "ED_view3d.hh"
@@ -34,12 +37,18 @@ DrawEngine *Engine::create_instance()
 
 void Engine::free_static()
 {
+  Film::free_oidn_cache();
   ShaderModule::module_free();
 }
 
 }  // namespace eevee
 
 using namespace blender::eevee;
+
+struct EEVEEFrameCache final : RenderEngineFrameCache {
+  draw::Texture shadow_atlas{"shadow_atlas_tx_"};
+  GPUContext *context = nullptr;
+};
 
 static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
 {
@@ -57,6 +66,25 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
      * `DRWContext`. To be revisited. */
     instance = new Instance();
 
+    /* Only reuse backing storage. Page mappings, visibility and sampling history stay
+     * local to each new instance. The shadow module checks size and format on init. */
+    EEVEEFrameCache *cache = nullptr;
+    if ((engine->flag & RE_ENGINE_ANIMATION) && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+        engine->depsgraph && GPU_mem_stats_supported())
+    {
+      if (!engine->frame_cache) {
+        engine->frame_cache = new EEVEEFrameCache();
+      }
+      cache = static_cast<EEVEEFrameCache *>(engine->frame_cache);
+      if (cache->context == GPU_context_active_get()) {
+        instance->shadows.swap_atlas(cache->shadow_atlas);
+      }
+      else {
+        cache->shadow_atlas.free();
+        cache->context = GPU_context_active_get();
+      }
+    }
+
     rctf view_rect;
     rcti rect;
     RE_GetViewPlane(render, &view_rect, &rect);
@@ -64,6 +92,15 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
 
     instance->init(size, &rect, &visible_rect, engine, depsgraph, camera_original_ob, layer);
     instance->render_frame(engine, layer, viewname);
+
+    if (cache) {
+      /* Leave room for compositing on memory-constrained devices. */
+      int total_kib, free_kib;
+      GPU_mem_stats_get(&total_kib, &free_kib);
+      if (total_kib > 0 && free_kib > total_kib / 8) {
+        instance->shadows.swap_atlas(cache->shadow_atlas);
+      }
+    }
   };
 
   auto eevee_store_metadata = [&](RenderResult *render_result) {
@@ -73,6 +110,12 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
   DRW_render_to_image(engine, depsgraph, eevee_render_to_image, eevee_store_metadata);
 
   delete instance;
+
+  /* The instance owns large atlases that outlive DRW_render_to_image's last submission.
+   * Hand their released references to the submission thread before the next frame. */
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    GPU_flush();
+  }
 }
 
 static void eevee_render_update_passes(RenderEngine *engine, Scene *scene, ViewLayer *view_layer)

@@ -14,6 +14,7 @@
 /* Allow using deprecated functionality for .blend file I/O. */
 #define DNA_DEPRECATED_ALLOW
 
+#include "DNA_collection_types.h"
 #include "DNA_light_types.h"
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
@@ -117,6 +118,7 @@ static void light_foreach_id(ID *id, LibraryForeachIDData *data)
 {
   Light *lamp = reinterpret_cast<Light *>(id);
 
+  BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, lamp->shadow_focus_collection, IDWALK_CB_USER);
   BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, lamp->style_image, IDWALK_CB_USER);
 
   if (lamp->nodetree) {

@@ -122,6 +122,13 @@ void generate_rays([[resource_table]] RayGenerate &srt,
   int2 texel_fullres = texel * uni.raytrace_buf.trace_pixel_scale +
                        uni.raytrace_buf.trace_pixel_offset;
 
+  if (any(greaterThanEqual(texel, imageSize(srt.out_ray_data_img).xy))) {
+    return;
+  }
+  if (any(greaterThanEqual(texel_fullres, uni.raytrace_buf.full_resolution))) {
+    imageStoreFast(srt.out_ray_data_img, texel, float4(0.0f));
+    return;
+  }
   gbuffer::Header gbuf_header = reader.read_header(texel_fullres);
   ClosureUndetermined closure = reader.read_bin(texel_fullres, srt.closure_index);
 

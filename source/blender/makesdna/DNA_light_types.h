@@ -23,6 +23,7 @@ namespace blender {
 struct AnimData;
 struct bNodeTree;
 struct Image;
+struct Collection;
 
 /** #Light::flag */
 enum eLight_Flag : short {
@@ -200,6 +201,11 @@ struct Light {
   float _pad2 = 0.0f;
 
   /* EEVEE distance falloff and stylized light projection. */
+  /** Optional local-light shadow crop, fitted to evaluated collection bounds. */
+  struct Collection *shadow_focus_collection = nullptr;
+  int shadow_projection_flags = 0;
+  float shadow_focus_margin = 0.15f;
+
   struct Image *style_image = nullptr;
   float falloff_strength = 1.0f;
   float falloff_ref_distance = 1.0f;
@@ -212,6 +218,8 @@ struct Light {
   short style_mode = LA_STYLE_NONE;
   short style_flag = 0;
   float indirect_fac = 1.0f;
+  float volume_contrast = 0.0f;
+  float _pad3 = 0.0f;
 };
 
 }  // namespace blender

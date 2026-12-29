@@ -779,6 +779,22 @@ static void rna_def_camera_dof_settings_data(BlenderRNA *brna)
       prop, "Focus Distance", "Distance to the focus point for depth of field");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
 
+  prop = RNA_def_property(srna, "use_focus_range", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", CAM_DOF_USE_FOCUS_RANGE);
+  RNA_def_property_ui_text(prop, "手动焦平面范围", "关闭时由光圈和成像分辨率决定清晰范围。开启时使用后处理景深并停用相机景深抖动");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "focus_range", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.0f, FLT_MAX);
+  RNA_def_property_ui_range(prop, 0.0f, 1000.0f, 1, 4);
+  RNA_def_property_ui_text(prop, "焦平面范围", "清晰区域的总厚度，对焦距离前后各一半。零表示只保留对焦面");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "show_focus_range", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", CAM_DOF_DEBUG_FOCUS_RANGE);
+  RNA_def_property_ui_text(prop, "焦平面调试", "在 EEVEE 渲染视图及最终渲染中以绿色显示清晰区、蓝色显示近景焦外、红色显示远景焦外");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
   prop = RNA_def_property(srna, "aperture_fstop", PROP_FLOAT, PROP_NONE);
   RNA_def_property_ui_text(
       prop,
@@ -917,6 +933,16 @@ static void rna_def_camera_dof_settings_data(BlenderRNA *brna)
   prop = RNA_def_property(srna, "bokeh_dirt_seed", PROP_INT, PROP_NONE);
   RNA_def_property_ui_text(prop, "脏迹随机种子", "镜头脏迹图案的随机种子");
   RNA_def_property_range(prop, 0, 10000);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_bubble_width", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(prop, "球差亮环宽度", "亮环向内延伸的宽度，占光斑半径的比例");
+  RNA_def_property_range(prop, 0.01f, 1.0f);
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
+
+  prop = RNA_def_property(srna, "bokeh_rim_width", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_ui_text(prop, "外轮廓亮边宽度", "亮环向内延伸的宽度，占光斑半径的比例");
+  RNA_def_property_range(prop, 0.01f, 1.0f);
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Camera_dof_update");
 
   prop = RNA_def_property(srna, "bokeh_outline_strength", PROP_FLOAT, PROP_FACTOR);

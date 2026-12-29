@@ -79,6 +79,7 @@ void surf_light_bake([[resource_table]] KernelGlobals &kg,
   sd.P = float3(uv, 0.0f);
   attrib_load(WorldPoint{float3(uv, 0.0f), float3(uv, 0.0f)});
   sd.P = local_dir;
+  sd.ray_type = RAY_TYPE_CAMERA;
 
   nodetree_surface(kg, sd, 0.0f);
 

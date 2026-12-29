@@ -23,7 +23,11 @@ namespace blender::eevee {
 
 void RenderBuffers::init()
 {
-  const eViewLayerEEVEEPassType enabled_passes = inst_.film.enabled_passes_get();
+  eViewLayerEEVEEPassType enabled_passes = inst_.film.enabled_passes_get();
+  if (inst_.film.oidn_enabled()) {
+    /* Private guides must not introduce unrequested RenderResult passes. */
+    enabled_passes |= EEVEE_RENDER_PASS_DENOISING_NORMAL | EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO;
+  }
 
   data.color_len = 0;
   data.value_len = 0;
@@ -60,6 +64,11 @@ void RenderBuffers::init()
   data.denoising_diffuse_albedo_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO);
   data.denoising_specular_albedo_id = pass_index_get(EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
 
+  data.oidn_id = -1;
+  if (inst_.film.oidn_enabled()) {
+    data.oidn_id = data.color_len;
+    data.color_len += 2;
+  }
   data.aovs = inst_.film.aovs_info;
 }
 

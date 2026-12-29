@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "DNA_userdef_types.h"
 #include "RNA_types.hh"
 
@@ -18,6 +20,7 @@
 #include "util/set.h"
 
 namespace blender {
+struct Collection;
 struct DEGObjectIterData;
 struct MeshSequenceCacheModifier;
 }  // namespace blender
@@ -223,6 +226,10 @@ class BlenderSync {
   Geometry *create_light(BObjectInfo &b_ob_info);
   void sync_light(BObjectInfo &b_ob_info, Light *light);
   void sync_background_light(blender::bScreen *b_screen, blender::View3D *b_v3d);
+  void sync_light_override_collections(blender::Depsgraph &b_depsgraph);
+  void sync_object_light_blockers_and_overrides(blender::Depsgraph *b_depsgraph,
+                                                blender::Object &b_ob,
+                                                Object *object);
 
   /* Particles */
   bool sync_dupli_particle(blender::Object &b_parent,
@@ -294,6 +301,16 @@ class BlenderSync {
   } view_layer;
 
   Progress &progress;
+
+  struct BlockerSDFCacheEntry {
+    float bounds_min[3] = {-1.0f, -1.0f, -1.0f};
+    float bounds_max[3] = {1.0f, 1.0f, 1.0f};
+    int res = 0;
+    std::shared_ptr<vector<float>> sdf;
+  };
+  map<const blender::Collection *, uint> light_override_col_bits;
+  map<const blender::Object *, uint64_t> light_override_obj_masks;
+  map<const blender::Object *, BlockerSDFCacheEntry> blocker_sdf_cache;
 
   /* Indicates that `sync_recalc()` detected changes in the scene.
    * If this flag is false then the data is considered to be up-to-date and will not be

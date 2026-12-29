@@ -109,6 +109,7 @@ NODE_DEFINE(Object)
   SOCKET_UINT64(light_set_membership, "Light Set Membership", LIGHT_LINK_MASK_ALL);
   SOCKET_UINT(blocker_shadow_set, "Shadow Set Index", 0);
   SOCKET_UINT64(shadow_set_membership, "Shadow Set Membership", LIGHT_LINK_MASK_ALL);
+  SOCKET_UINT64(light_override_collection_mask, "Light Override Collection Mask", 0);
 
   return type;
 }
@@ -440,6 +441,10 @@ bool Object::has_light_linking() const
     return true;
   }
 
+  if (get_light_override_collection_mask() != 0 || !light_collection_overrides.empty()) {
+    return true;
+  }
+
   return false;
 }
 
@@ -603,6 +608,9 @@ void ObjectManager::device_update_object_transform(UpdateObjectTransformState *s
                                    0 :
                                    ob->blocker_shadow_set;
   kobject.shadow_set_membership = ob->shadow_set_membership;
+  kobject.light_override_collection_mask = ob->light_override_collection_mask;
+  kobject.pad_override0 = 0;
+  kobject.pad_override1 = 0;
 
   if (geom->get_use_motion_blur()) {
     state->have_motion = true;

@@ -133,6 +133,8 @@ class DepthOfField {
   SwapChain<TextureFromPool, 2> weight_bg_tx_;
   SwapChain<TextureFromPool, 2> weight_fg_tx_;
   TextureFromPool occlusion_tx_ = {"dof_occlusion"};
+  TextureFromPool scatter_fg_tx_ = {"dof_scatter_fg"};
+  TextureFromPool scatter_bg_tx_ = {"dof_scatter_bg"};
   int3 dispatch_gather_size_ = int3(-1);
   PassSimple gather_fg_ps_ = {"GatherFg"};
   PassSimple gather_bg_ps_ = {"GatherBg"};
@@ -221,6 +223,9 @@ class DepthOfField {
   void set_external_postfx_scale(const float res_scale)
   {
     do_jitter_ = false;
+    /* The Cycles bridge does not expose the EEVEE focus controls. */
+    data_.focus_half_range = -1.0f;
+    data_.show_focus_range = 0;
     fx_max_coc_ = max_ff(1.0f, fx_max_coc_ * res_scale);
   }
 

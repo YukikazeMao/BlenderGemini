@@ -240,6 +240,17 @@ static void camera_blend_read_data(BlendDataReader *reader, ID *id)
 {
   Camera *ca = id_cast<Camera *>(id);
 
+  /* Older startup files have zero-filled lens settings outside the valid RNA ranges. */
+  if (ca->dof.bokeh_gamma <= 0.0f) {
+    ca->dof.bokeh_gamma = 1.0f;
+  }
+  if (ca->dof.bokeh_rim_width <= 0.0f) {
+    ca->dof.bokeh_rim_width = 0.12f;
+  }
+  if (ca->dof.bokeh_bubble_width <= 0.0f) {
+    ca->dof.bokeh_bubble_width = 0.22f;
+  }
+
   BLO_read_struct_list(reader, CameraBGImage, &ca->bg_images);
 
   for (CameraBGImage &bgpic : ca->bg_images) {

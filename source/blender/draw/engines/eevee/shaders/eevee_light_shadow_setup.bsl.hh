@@ -207,7 +207,10 @@ struct Resources {
   void cubeface_sync(int tilemap_id,
                      Transform object_to_world,
                      eCubeFace cubeface,
-                     float3 jitter_offset)
+                     float3 jitter_offset,
+                     float2 grid_offset,
+                     float3 crop,
+                     bool shift_grid)
   {
     float3 world_jitter_offset = transform_point(object_to_world, jitter_offset);
     object_to_world.x.w = world_jitter_offset.x;
@@ -217,7 +220,7 @@ struct Resources {
     int clip_index = tilemaps_buf[tilemap_id].clip_data_index;
     /* Avoid qualifier problems on NVidia (see #121968). */
     Transform object_to_world_history = tilemaps_clip_buf[clip_index].object_to_world;
-    if (tilemaps_buf[tilemap_id].is_dirty ||
+    if (shift_grid || tilemaps_buf[tilemap_id].is_dirty ||
         !transform_equal(object_to_world_history, object_to_world))
     {
       /* Set dirty as the light direction changed. */
@@ -253,10 +256,30 @@ struct Resources {
 
     tilemaps_buf[tilemap_id].viewmat = viewmat;
 
-    /* Update corners. */
-    tilemaps_buf[tilemap_id].corners[0].xyz += jitter_offset;
-    tilemaps_buf[tilemap_id].corners[1].xyz += jitter_offset;
-    /* Other corners are deltas. They do not change after jitter. */
+    if (shift_grid || crop.z > 0.0f) {
+      /* Rebuild from the unshifted frustum every sample. Never accumulate offsets. */
+      float extent = (crop.z > 0.0f) ? crop.z : 1.0f;
+      float2 center = crop.xy + grid_offset * extent;
+      float z_near = tilemaps_buf[tilemap_id].clip_near;
+      float z_far = tilemaps_buf[tilemap_id].clip_far;
+      float2 lo = center - extent;
+      float2 hi = center + extent;
+      tilemaps_buf[tilemap_id].half_size = extent * z_near;
+      tilemaps_buf[tilemap_id].center_offset = center * z_near;
+      tilemaps_buf[tilemap_id].winmat = projection_perspective(
+          lo.x * z_near, hi.x * z_near, lo.y * z_near, hi.y * z_near, z_near, z_far);
+      float4x4 inv_view = inverse(viewmat);
+      float tile_width = 2.0f * extent * z_far / float(SHADOW_TILEMAP_RES);
+      tilemaps_buf[tilemap_id].corners[0] = float4(world_jitter_offset, 0.0f);
+      tilemaps_buf[tilemap_id].corners[1] = float4(
+          (inv_view * float4(lo * z_far, -z_far, 1.0f)).xyz, 0.0f);
+      tilemaps_buf[tilemap_id].corners[2] = inv_view[0] * tile_width;
+      tilemaps_buf[tilemap_id].corners[3] = inv_view[1] * tile_width;
+    }
+    else {
+      tilemaps_buf[tilemap_id].corners[0].xyz += jitter_offset;
+      tilemaps_buf[tilemap_id].corners[1].xyz += jitter_offset;
+    }
   }
 };
 
@@ -342,13 +365,25 @@ void shadow_setup_main([[resource_table]] Resources &srt,
       }
     }
 
-    int tilemap_count = light.local_tilemap_count();
-    for (int i = 0; i < tilemap_count; i++) {
-      srt.cubeface_sync(
-          light.tilemap_index + i, light.object_to_world, eCubeFace(i), position_on_light);
+    bool shift_grid = (light.flags & LIGHT_PROJECTION_JITTER) != 0 &&
+                      uni.uniform_buf.shadow.use_jitter;
+    float2 shift = float2(0.0f);
+    if (shift_grid) {
+      shift = (sampling.rng_2D_get(SAMPLING_SHADOW_X) * 2.0f - 1.0f) /
+              float(SHADOW_MAP_MAX_RES);
+    }
+    int face_count = light.local_tilemap_count();
+    for (int i = 0; i < light.local.tilemaps_count; i++) {
+      bool focused = i == face_count;
+      int face = focused ? int(light.shadow_focus.w) : i;
+      float3 crop = focused ? light.shadow_focus.xyz : float3(0.0f);
+      srt.cubeface_sync(light.tilemap_index + i, light.object_to_world, eCubeFace(face),
+                        position_on_light, shift, crop, shift_grid);
     }
 
     LightLocalData local_data = light.local;
+    local_data.projection_shift_x = shift.x;
+    local_data.projection_shift_y = shift.y;
     local_data.local.shadow_position = position_on_light;
     light.local = local_data;
   }

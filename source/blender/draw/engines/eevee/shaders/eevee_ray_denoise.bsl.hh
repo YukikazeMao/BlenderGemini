@@ -286,6 +286,10 @@ void spatial_main([[resource_table]] DenoiseSpatial &srt,
   float3 radiance_accum = float3(0.0f);
   float weight_accum = 0.0f;
   float closest_hit_time = 1.0e10f;
+  bool filter_mirror = (uni.raytrace_buf.hwrt_options & 8) != 0 &&
+                       closure.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID &&
+                       apparent_roughness < 0.05f;
+  float center_t = filter_mirror ? imageLoad(srt.ray_time_img, center_sample_texel).r : 0.0f;
 
   /* In order to avoid costly texture fetches, we assume the neighbors to be on the same plane as
    * the shading point. We compute the fake surface derivatives form the normal. */
@@ -340,6 +344,13 @@ void spatial_main([[resource_table]] DenoiseSpatial &srt,
       continue;
     }
 
+    float edge_weight = 1.0f;
+    if (center_t > 0.0f) {
+      edge_weight = exp(-abs(ray_time - center_t) / max(0.1f * center_t, 0.05f));
+      if (edge_weight < 1e-4f) {
+        continue;
+      }
+    }
     closest_hit_time = min(closest_hit_time, ray_time);
 
     /* Correct ray hit position.
@@ -352,7 +363,7 @@ void spatial_main([[resource_table]] DenoiseSpatial &srt,
      * The ratio estimator is `pdf_local / pdf_ray` instead of `bsdf_local / pdf_ray`. */
     float pdf = closure_evaluate_pdf(closure, ray_direction, V, thickness);
     /* Avoid the weight exploding and summing to infinity. */
-    float weight = min(1e30f, pdf * ray_pdf_inv);
+    float weight = min(1e30f, pdf * ray_pdf_inv) * edge_weight;
 
     float3 log_radiance = colorspace::log_from_scene_linear(ray_radiance.rgb);
 

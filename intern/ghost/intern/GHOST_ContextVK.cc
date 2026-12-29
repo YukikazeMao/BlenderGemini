@@ -2006,6 +2006,11 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.append(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+    /* NVIDIA NGX DLSS / DLAA optional extensions (silently skipped on non-NVIDIA GPUs). */
+    optional_device_extensions.append(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+    optional_device_extensions.append(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    optional_device_extensions.append(VK_NVX_BINARY_IMPORT_EXTENSION_NAME);
+    optional_device_extensions.append(VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME);
 
     if (!instance_vk.select_physical_device(preferred_device_, required_device_extensions)) {
       return GHOST_kFailure;

@@ -55,6 +55,9 @@ enum [[host_shared]] LightFlag : uint32_t {
   LIGHT_CAMERA_HIDDEN = 1u << 0u,
   /* True if the light uses jittered soft shadows. */
   LIGHT_USE_SHADOW_JITTER = 1u << 1u,
+  LIGHT_PROJECTION_JITTER = 1u << 2u,
+  /* Preserve an explicit zero-angle Sun when other lamps need diffuse denoising. */
+  LIGHT_HARD_SUN_IN_VOLUME = 1u << 3u,
 };
 
 #define LIGHT_STYLE_NONE 0
@@ -75,6 +78,28 @@ enum [[host_shared]] LightFlag : uint32_t {
 #define LIGHT_STYLE_FLAG_INVERT (1u << 0u)
 #define LIGHT_STYLE_FLAG_WORLD_SPACE (1u << 1u)
 #define LIGHT_STYLE_FLAG_NO_BORDER_FADE (1u << 2u)
+
+#define LIGHT_BLOCKER_SHAPE_GPU_MESH 0
+#define LIGHT_BLOCKER_SHAPE_GPU_BOX 1
+#define LIGHT_BLOCKER_SHAPE_GPU_SPHERE 2
+#define LIGHT_BLOCKER_SHAPE_GPU_CYLINDER 3
+
+#define LIGHT_BLOCKER_FLAG_GPU_ENABLED (1u << 0u)
+#define LIGHT_BLOCKER_FLAG_GPU_INVERT (1u << 1u)
+
+struct [[host_shared]] LightBlockerData {
+  /** Maps world-space P into blocker local normalized bounds [-1, 1]^3. */
+  float4x4 world_to_normalized;
+  /** x: intensity [0..100], y: softness [0..1], z: shape (0..3), w: flags. */
+  float4 params;
+  /** x: sdf_layer (-1 if none), y: sdf_layer_count, z/w: unused. */
+  float4 sdf_info;
+};
+
+struct [[host_shared]] LightCollectionOverrideData {
+  /** x: collection bit [0..63], y: floatBitsToUint(intensity), z/w: unused. */
+  uint4 data;
+};
 
 static inline bool is_area_light(eLightType type)
 {
@@ -132,8 +157,8 @@ struct [[host_shared]] LightLocalData {
 
   /** Number of allocated tilemap for this local light. */
   int tilemaps_count; /* Leaked from LightLocalCommon because of alignment. */
-  float _pad0;
-  float _pad1;
+  float projection_shift_x;
+  float projection_shift_y;
   float _pad2;
 
   float2 _pad3;
@@ -244,10 +269,14 @@ struct [[host_shared]] LightData {
 
   float4 style_params0;
   float4 style_params1;
-  /** Mapping node transform (offset.xyz + coord_mode.w, rot.xyz, scale.xyz). */
+  /** Mapping node transform (offset.xyz + coord_mode.w, rot.xyz + volume_contrast.w, scale.xyz). */
   float4 style_tex_offset;
   float4 style_tex_rot;
   float4 style_tex_scale;
+  /** x: blocker_offset, y: blocker_count, z: override_offset, w: override_count. */
+  uint4 blocker_and_override;
+  /** Face-space center, half extent (zero disables crop), and cube face index. */
+  float4 shadow_focus;
 
   union {
     LightLocalData local;
@@ -259,6 +288,11 @@ struct [[host_shared]] LightData {
   float3 x_axis() const
   {
     return object_to_world.x_axis();
+  }
+
+  float volume_contrast() const
+  {
+    return style_tex_rot.w;
   }
   float3 y_axis() const
   {

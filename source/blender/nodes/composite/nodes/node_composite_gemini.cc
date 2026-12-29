@@ -3004,23 +3004,111 @@ class GeminiLensDistortionOperation : public NodeOperation {
     const float squeeze = this->get_input("Anamorphic Squeeze").get_single_value_default<float>();
     const bool auto_fit = this->get_input("Auto-Fit Borders").get_single_value_default<bool>();
 
+    const Domain domain = this->compute_domain();
+    const int2 size = domain.data_size;
+    const float eff_squeeze = math::max(squeeze, 0.25f);
+
     float fit_scale = 1.0f;
     if (auto_fit) {
       const float eff_k1 = k1 * strength;
       const float eff_k2 = k2 * strength;
-      const float eff_p = (std::abs(p1) + std::abs(p2)) * std::abs(strength);
-      const float edge_radial = 1.0f + eff_k1 * 2.0f + eff_k2 * 4.0f;
-      if (edge_radial > 1.0f || eff_p > 0.0f) {
-        fit_scale = 1.0f / math::max(1.0f, edge_radial + eff_p * 2.5f);
-      }
-      else if (edge_radial < 1.0f) {
-        fit_scale = math::clamp(1.0f / math::max(0.35f, 1.0f + eff_k1 * 1.15f), 0.4f, 1.0f);
+      const float eff_k3 = k3 * strength;
+      const float eff_p1 = p1 * strength;
+      const float eff_p2 = p2 * strength;
+      const float aspect = (size.x > 0 && size.y > 0) ? (float(size.x) / float(size.y)) :
+                                                        (16.0f / 9.0f);
+      const float a = aspect / eff_squeeze;
+      const float inv_a = eff_squeeze / aspect;
+      const float limit_x = (size.x > 0) ?
+                                math::clamp(1.0f - 2.0f / math::max(float(size.x), 64.0f),
+                                            0.95f,
+                                            0.996f) :
+                                0.996f;
+      const float limit_y = (size.y > 0) ?
+                                math::clamp(1.0f - 2.0f / math::max(float(size.y), 64.0f),
+                                            0.95f,
+                                            0.996f) :
+                                0.996f;
+
+      auto fits_bounds = [&](const float scale) -> bool {
+        auto point_ok = [&](const float px, const float py) -> bool {
+          const float x = px * a;
+          const float y = py;
+          const float x2 = x * x;
+          const float y2 = y * y;
+          const float r2 = x2 + y2;
+          const float r4 = r2 * r2;
+          const float r6 = r4 * r2;
+          const float radial = 1.0f + eff_k1 * r2 + eff_k2 * r4 + eff_k3 * r6;
+          const float drad_dr2 = eff_k1 + 2.0f * eff_k2 * r2 + 3.0f * eff_k3 * r4;
+          const float xy = x * y;
+          const float xd = x * radial + 2.0f * eff_p1 * xy + eff_p2 * (r2 + 2.0f * x2);
+          const float yd = y * radial + eff_p1 * (r2 + 2.0f * y2) + 2.0f * eff_p2 * xy;
+          const float dxd_dx = radial + 2.0f * x2 * drad_dr2 + 2.0f * eff_p1 * y +
+                               6.0f * eff_p2 * x;
+          const float dxd_dy = 2.0f * xy * drad_dr2 + 2.0f * eff_p1 * x + 2.0f * eff_p2 * y;
+          const float dyd_dy = radial + 2.0f * y2 * drad_dr2 + 6.0f * eff_p1 * y +
+                               2.0f * eff_p2 * x;
+          const float det = dxd_dx * dyd_dy - dxd_dy * dxd_dy;
+          return (std::abs(xd * inv_a) <= limit_x) && (std::abs(yd) <= limit_y) &&
+                 (radial > 0.05f) && (dxd_dx > 0.02f) && (dyd_dy > 0.02f) && (det > 0.02f);
+        };
+
+        const float corners[8][2] = {
+            {scale, scale},
+            {scale, -scale},
+            {-scale, scale},
+            {-scale, -scale},
+            {scale, 0.0f},
+            {-scale, 0.0f},
+            {0.0f, scale},
+            {0.0f, -scale},
+        };
+        for (int i = 0; i < 8; i++) {
+          if (!point_ok(corners[i][0], corners[i][1])) {
+            return false;
+          }
+        }
+        constexpr int edge_steps = 64;
+        for (int i = 1; i < edge_steps; i++) {
+          const float t = (-1.0f + 2.0f * float(i) / float(edge_steps)) * scale;
+          if (!point_ok(scale, t) || !point_ok(-scale, t) || !point_ok(t, scale) ||
+              !point_ok(t, -scale))
+          {
+            return false;
+          }
+        }
+        constexpr int interior_steps = 20;
+        for (int i = 1; i < interior_steps; i++) {
+          const float px = (-1.0f + 2.0f * float(i) / float(interior_steps)) * scale;
+          for (int j = 1; j < interior_steps; j++) {
+            const float py = (-1.0f + 2.0f * float(j) / float(interior_steps)) * scale;
+            if (!point_ok(px, py)) {
+              return false;
+            }
+          }
+        }
+        return true;
+      };
+
+      if (!fits_bounds(1.0f)) {
+        float lo = 0.0f;
+        float hi = 1.0f;
+        for (int iter = 0; iter < 26; iter++) {
+          const float mid = 0.5f * (lo + hi);
+          if (fits_bounds(mid)) {
+            lo = mid;
+          }
+          else {
+            hi = mid;
+          }
+        }
+        fit_scale = math::max(lo, 0.02f);
       }
     }
 
     const float4 params0(strength, k1, k2, k3);
-    const float4 params1(p1, p2, squeeze, fit_scale);
-    const Domain domain = this->compute_domain();
+    const float4 params1(p1, p2, eff_squeeze, fit_scale);
 
     if (out_image.should_compute()) {
       execute_gemini_uber(this->context(),

@@ -26,8 +26,19 @@ void cookie_pack_main([[resource_table]] CookiePack &srt,
     return;
   }
 
+  int2 src_size = textureSize(srt.src_tx, 0);
   float2 uv = (float2(texel) + 0.5f) / float2(dst_size);
-  float4 color = textureLod(srt.src_tx, uv, 0.0f);
+  float4 color;
+  if (src_size.x > dst_size.x || src_size.y > dst_size.y) {
+    float2 d = 0.25f / float2(dst_size);
+    color = 0.25f * (textureLod(srt.src_tx, uv + float2(-d.x, -d.y), 0.0f) +
+                     textureLod(srt.src_tx, uv + float2(d.x, -d.y), 0.0f) +
+                     textureLod(srt.src_tx, uv + float2(-d.x, d.y), 0.0f) +
+                     textureLod(srt.src_tx, uv + float2(d.x, d.y), 0.0f));
+  }
+  else {
+    color = textureLod(srt.src_tx, uv, 0.0f);
+  }
   imageStore(srt.dst_tx, int3(texel, srt.dst_layer), color);
 }
 

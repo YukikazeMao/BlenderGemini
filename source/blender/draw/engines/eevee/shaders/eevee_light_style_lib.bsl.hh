@@ -163,35 +163,45 @@ float3 light_style_color(LightData light, float3 P, LightVector lv, sampler2DArr
       float2 sample_uv = is_spherical ? fract(uv) : uv;
       float layer_f = float(light.style_cookie_layer);
 
-      /* Physically-motivated mip LOD combining user softness & light angular radius so
-       * high-contrast gobos filter smoothly without aliasing or shimmering. */
-      float light_radius = is_sun_light(light.type) ? light.sun.shape_radius :
-                                                      light.local.local.shape_radius;
-      float angular_blur = is_sun_light(light.type) ? light_radius :
-                                                      (light_radius / max(lv.dist, 0.05f));
-      if (is_spot_light(light.type)) {
-        angular_blur /= max(light.spot.spot_tan, 0.1f);
-      }
-      float radius_lod = log2(1.0f + angular_blur * 12.0f * scale);
-      float cookie_lod = clamp(softness * 4.5f + radius_lod, 0.0f, 7.0f);
+      /* Resolution-independent UV-space softness driven directly by user Softness:
+       * - softness == 0.0 (and baked light node trees): exact full-resolution mip 0
+       * - softness > 0.0: smooth optical defocus sampled from a sharper mip via a 9-tap
+       *   concentric rotated disk filter to avoid coarse bilinear mipmap blockiness. */
+      float cookie_res = float(max(textureSize(cookie_tx, 0).x, 1));
+      float max_lod = max(log2(cookie_res) - 2.0f, 0.0f);
+      float blur_uv = softness * softness * softness * 0.025f;
+      float cookie_lod = clamp(log2(1.0f + blur_uv * cookie_res), 0.0f, max_lod);
 
       float3 tex_col;
-      if (cookie_lod > 0.25f) {
-        /* 4-tap rotated tent filter at the selected mip level to avoid bilinear blockiness. */
-        float texel_step = exp2(cookie_lod) * (0.5f / float(LIGHT_COOKIE_ATLAS_RES));
-        float2 o0 = float2(0.866f, 0.5f) * texel_step;
-        float2 o1 = float2(-0.5f, 0.866f) * texel_step;
-        float2 uv0 = is_spherical ? fract(sample_uv + o0) : (sample_uv + o0);
-        float2 uv1 = is_spherical ? fract(sample_uv - o0) : (sample_uv - o0);
-        float2 uv2 = is_spherical ? fract(sample_uv + o1) : (sample_uv + o1);
-        float2 uv3 = is_spherical ? fract(sample_uv - o1) : (sample_uv - o1);
-        tex_col = 0.25f * (textureLod(cookie_tx, float3(uv0, layer_f), cookie_lod).rgb +
-                           textureLod(cookie_tx, float3(uv1, layer_f), cookie_lod).rgb +
-                           textureLod(cookie_tx, float3(uv2, layer_f), cookie_lod).rgb +
-                           textureLod(cookie_tx, float3(uv3, layer_f), cookie_lod).rgb);
+      if (cookie_lod > 0.15f) {
+        float sample_lod = max(cookie_lod - 1.25f, 0.0f);
+        float2 d_in0 = float2(0.4619f, 0.1913f) * blur_uv;
+        float2 d_in1 = float2(-0.1913f, 0.4619f) * blur_uv;
+        float2 d_out0 = float2(0.3827f, 0.9239f) * blur_uv;
+        float2 d_out1 = float2(-0.9239f, 0.3827f) * blur_uv;
+
+        float2 uv_i0 = is_spherical ? fract(sample_uv + d_in0) : (sample_uv + d_in0);
+        float2 uv_i1 = is_spherical ? fract(sample_uv - d_in0) : (sample_uv - d_in0);
+        float2 uv_i2 = is_spherical ? fract(sample_uv + d_in1) : (sample_uv + d_in1);
+        float2 uv_i3 = is_spherical ? fract(sample_uv - d_in1) : (sample_uv - d_in1);
+        float2 uv_o0 = is_spherical ? fract(sample_uv + d_out0) : (sample_uv + d_out0);
+        float2 uv_o1 = is_spherical ? fract(sample_uv - d_out0) : (sample_uv - d_out0);
+        float2 uv_o2 = is_spherical ? fract(sample_uv + d_out1) : (sample_uv + d_out1);
+        float2 uv_o3 = is_spherical ? fract(sample_uv - d_out1) : (sample_uv - d_out1);
+
+        float3 c_center = textureLod(cookie_tx, float3(sample_uv, layer_f), sample_lod).rgb;
+        float3 c_in = textureLod(cookie_tx, float3(uv_i0, layer_f), sample_lod).rgb +
+                      textureLod(cookie_tx, float3(uv_i1, layer_f), sample_lod).rgb +
+                      textureLod(cookie_tx, float3(uv_i2, layer_f), sample_lod).rgb +
+                      textureLod(cookie_tx, float3(uv_i3, layer_f), sample_lod).rgb;
+        float3 c_out = textureLod(cookie_tx, float3(uv_o0, layer_f), sample_lod).rgb +
+                       textureLod(cookie_tx, float3(uv_o1, layer_f), sample_lod).rgb +
+                       textureLod(cookie_tx, float3(uv_o2, layer_f), sample_lod).rgb +
+                       textureLod(cookie_tx, float3(uv_o3, layer_f), sample_lod).rgb;
+        tex_col = c_center * 0.20f + c_in * 0.12f + c_out * 0.08f;
       }
       else {
-        tex_col = textureLod(cookie_tx, float3(sample_uv, layer_f), cookie_lod).rgb;
+        tex_col = textureLod(cookie_tx, float3(sample_uv, layer_f), 0.0f).rgb;
       }
 
       if (!is_spherical && !is_sun_light(light.type) &&
@@ -199,8 +209,8 @@ float3 light_style_color(LightData light, float3 P, LightVector lv, sampler2DArr
       {
         /* Fade smoothly outside [0, 1] cookie projection bounds. */
         float2 edge_dist = abs(sample_uv - 0.5f) * 2.0f;
-        float border_fade = 1.0f -
-                            smoothstep(1.0f - softness * 0.25f, 1.0f, max(edge_dist.x, edge_dist.y));
+        float feather = max(softness * 0.25f, 1e-3f);
+        float border_fade = 1.0f - smoothstep(1.0f - feather, 1.0f, max(edge_dist.x, edge_dist.y));
         tex_col *= border_fade;
       }
       pattern = tex_col;

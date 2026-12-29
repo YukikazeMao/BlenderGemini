@@ -19,6 +19,7 @@
 #include "BKE_compositor.hh"
 #include "BKE_scene.hh"
 
+#include "GPU_dlaa.hh"
 #include "GPU_framebuffer.hh"
 #include "GPU_texture.hh"
 
@@ -208,6 +209,14 @@ inline bool operator!=(const FilmData &a, const FilmData &b)
 /* -------------------------------------------------------------------- */
 /** \name Film
  * \{ */
+
+Film::~Film()
+{
+  if (dlaa_handle_ != nullptr) {
+    GPU_dlaa_destroy(dlaa_handle_);
+    dlaa_handle_ = nullptr;
+  }
+}
 
 static eViewLayerEEVEEPassType enabled_passes(const ViewLayer *view_layer)
 {
@@ -547,6 +556,24 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     data_.denoising_specular_albedo_id = pass_index_get(
         EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO);
 
+    data_.oidn_id = -1;
+#ifdef WITH_OPENIMAGEDENOISE
+    const int oidn_flag = inst_.is_viewport() ? SCE_EEVEE_OIDN_VIEWPORT : SCE_EEVEE_OIDN_RENDER;
+    /* Skip the split and the extra buffers entirely for converged offline renders. */
+    const bool live_view = inst_.is_viewport() && !inst_.is_viewport_image_render;
+    if ((scene.eevee.oidn_flags & oidn_flag) && data_.combined_id >= 0 &&
+        is_valid_render_extent_ && (live_view || inst_.sampling.sample_count() < 64))
+    {
+      data_.oidn_id = data_.color_len;
+      data_.color_len += 4;
+    }
+#endif
+    if (!oidn_enabled()) {
+      oidn_.reset();
+      oidn_output_valid_ = false;
+      oidn_filtered_tx_.free();
+      oidn_combined_tx_.free();
+    }
     data_.aov_color_id = data_.color_len;
     data_.aov_value_id = data_.value_len;
 
@@ -561,7 +588,8 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     data_.cryptomatte_material_id = pass_index_get(EEVEE_RENDER_PASS_CRYPTOMATTE_MATERIAL);
   }
   {
-    int2 weight_extent = (inst_.camera.is_panoramic() || (data_.scaling_factor > 1)) ?
+    int2 weight_extent = (inst_.camera.is_panoramic() || inst_.camera.has_brown_conrady() ||
+                          (data_.scaling_factor > 1)) ?
                              data_.extent :
                              int2(1);
 
@@ -595,8 +623,43 @@ void Film::init(const int2 &extent, const rcti *output_rect)
         depth_format,
         (enabled_passes_ & EEVEE_RENDER_PASS_DENOISING_DEPTH) ? data_.extent : int2(1));
 
+    const bool want_dlaa = ((scene.eevee.flag & SCE_EEVEE_DLAA_ENABLED) != 0) &&
+                           !inst_.camera.is_panoramic() && is_valid_render_extent_ &&
+                           (data_.combined_id != -1) && GPU_dlaa_is_supported();
+    if (want_dlaa) {
+      if (dlaa_handle_ == nullptr) {
+        dlaa_handle_ = GPU_dlaa_create();
+      }
+    }
+    else if (dlaa_handle_ != nullptr) {
+      GPU_dlaa_destroy(dlaa_handle_);
+      dlaa_handle_ = nullptr;
+    }
+    const bool enable_dlaa = want_dlaa && (dlaa_handle_ != nullptr);
+    if (assign_if_different(use_dlaa_, enable_dlaa)) {
+      inst_.sampling.reset();
+      reset++;
+    }
+    if (use_dlaa_) {
+      /* Static DLAA needs the depth of the sample closest to the pixel center. */
+      enabled_categories_ |= PASS_CATEGORY_DATA;
+      data_.depth_id = 0;
+      const eGPUTextureUsage dlaa_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_SHADER_WRITE;
+      reset += dlaa_color_tx_.ensure_2d(color_format, data_.extent, dlaa_usage);
+      reset += dlaa_depth_tx_.ensure_2d(depth_format, data_.extent, dlaa_usage);
+      reset += dlaa_mv_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16, data_.extent, dlaa_usage);
+      reset += dlaa_output_tx_.ensure_2d(color_format, data_.extent, dlaa_usage);
+    }
+    else {
+      dlaa_color_tx_.free();
+      dlaa_depth_tx_.free();
+      dlaa_mv_tx_.free();
+      dlaa_output_tx_.free();
+    }
+
     if (reset > 0) {
-      data_.use_history = 0;
+      invalidate_history();
       use_reprojection_ = false;
 
       /* Avoid NaN in uninitialized texture memory making history blending dangerous. */
@@ -626,7 +689,7 @@ void Film::sync()
    */
   /* The fragment shader path below is only safe to call once per frame, so force the
    * compute path for panoramic to avoid a race between accumulate calls. */
-  use_compute_ = !inst_.is_viewport() || inst_.camera.is_panoramic() ||
+  use_compute_ = !inst_.is_viewport() || inst_.camera.is_panoramic() || use_dlaa_ || oidn_enabled() ||
                  GPU_type_matches(GPU_DEVICE_INTEL, GPU_OS_MAC, GPU_DRIVER_ANY) ||
                  GPU_type_matches_ex(
                      GPU_DEVICE_QUALCOMM, GPU_OS_WIN, GPU_DRIVER_ANY, GPU_BACKEND_VULKAN);
@@ -654,6 +717,44 @@ void Film::sync()
     init_pass(copy_ps_, inst_.shaders.static_shader_get(FILM_COPY));
     copy_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     copy_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+  }
+
+  dlaa_prep_ps_.init();
+  dlaa_resolve_ps_.init();
+  if (use_dlaa_) {
+    gpu::Shader *prep_sh = inst_.shaders.static_shader_get(FILM_DLAA_PREP);
+    RenderBuffers &rbuffers = inst_.render_buffers;
+    VelocityModule &velocity = inst_.velocity;
+    eVelocityStep step_next = inst_.is_viewport() ? STEP_PREVIOUS : STEP_NEXT;
+
+    dlaa_prep_ps_.specialize_constant(prep_sh, "scaling_factor", data_.scaling_factor);
+    dlaa_prep_ps_.specialize_constant(prep_sh, "use_reprojection", &use_reprojection_);
+    dlaa_prep_ps_.state_set(DRW_STATE_NO_DRAW);
+    dlaa_prep_ps_.shader_set(prep_sh);
+    dlaa_prep_ps_.bind_resources(inst_.uniform_data);
+    dlaa_prep_ps_.bind_ubo("camera_prev", &(*velocity.camera_steps[STEP_PREVIOUS]));
+    dlaa_prep_ps_.bind_ubo("camera_curr", &(*velocity.camera_steps[STEP_CURRENT]));
+    dlaa_prep_ps_.bind_ubo("camera_next", &(*velocity.camera_steps[step_next]));
+    dlaa_prep_ps_.bind_texture("depth_tx", &rbuffers.depth_tx);
+    dlaa_prep_ps_.bind_texture("combined_tx", &combined_final_tx_);
+    dlaa_prep_ps_.bind_texture("film_color_tx", &pre_dlaa_tx_);
+    dlaa_prep_ps_.bind_texture("native_tx", &combined_tx_.current());
+    dlaa_prep_ps_.push_constant("use_oidn", &oidn_output_valid_);
+    dlaa_prep_ps_.bind_texture("film_depth_tx", &depth_tx_);
+    dlaa_prep_ps_.bind_texture("vector_tx", &rbuffers.vector_tx);
+    dlaa_prep_ps_.bind_image("dlaa_color_img", &dlaa_color_tx_);
+    dlaa_prep_ps_.bind_image("dlaa_depth_img", &dlaa_depth_tx_);
+    dlaa_prep_ps_.bind_image("dlaa_mv_img", &dlaa_mv_tx_);
+    dlaa_prep_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    dlaa_prep_ps_.dispatch(int3(math::divide_ceil(data_.extent, int2(FILM_GROUP_SIZE)), 1));
+
+    gpu::Shader *resolve_sh = inst_.shaders.static_shader_get(FILM_DLAA_RESOLVE);
+    dlaa_resolve_ps_.state_set(DRW_STATE_NO_DRAW);
+    dlaa_resolve_ps_.shader_set(resolve_sh);
+    dlaa_resolve_ps_.bind_texture("film_color_tx", &pre_dlaa_tx_);
+    dlaa_resolve_ps_.bind_image("out_combined_img", &dlaa_output_tx_);
+    dlaa_resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    dlaa_resolve_ps_.dispatch(int3(math::divide_ceil(data_.extent, int2(FILM_GROUP_SIZE)), 1));
   }
 
   const int cryptomatte_layer_count = cryptomatte_layer_len_get();
@@ -708,7 +809,12 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
    * use image binding instead. */
   pass.bind_image("in_weight_img", &weight_tx_.current());
   pass.bind_image("out_weight_img", &weight_tx_.next());
-  pass.bind_texture("in_combined_tx", &combined_tx_.current(), filter);
+  if (&pass == &copy_ps_) {
+    pass.bind_texture("in_combined_tx", &display_combined_tx_, filter);
+  }
+  else {
+    pass.bind_texture("in_combined_tx", &combined_tx_.current(), filter);
+  }
   pass.bind_image("out_combined_img", &combined_tx_.next());
   pass.bind_image("depth_img", &depth_tx_);
   pass.bind_image("color_accum_img", &color_accum_tx_);
@@ -726,7 +832,7 @@ void Film::end_sync()
   /* Just bypass the reprojection and reset the accumulation. */
   if (inst_.is_viewport() && !use_reprojection_ && inst_.sampling.is_reset()) {
     use_reprojection_ = false;
-    data_.use_history = false;
+    invalidate_history();
   }
 
   aovs_info.push_update();
@@ -950,6 +1056,49 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
   combined_tx_.swap();
   weight_tx_.swap();
 
+  /* Interactive frames are temporal inputs. A static render is one independent
+   * image, even when Film takes many samples to produce it. */
+  dlaa_output_valid_ = false;
+  const bool temporal = inst_.is_viewport() && use_reprojection_;
+  const bool complete = inst_.is_viewport() ? inst_.sampling.finished_viewport() :
+                                              inst_.sampling.finished();
+  /* Film stores only the current lighting during reprojection. In a progressive
+   * viewport fade early to avoid running two neural filters on every redraw. */
+  const uint64_t samples = temporal ? 1 : inst_.sampling.sample_index();
+  const bool visible_sample = complete || (inst_.is_viewport() && !inst_.is_viewport_image_render);
+  oidn_output_valid_ = oidn_enabled() && visible_sample &&
+                       denoise_lighting(view, samples);
+  pre_dlaa_tx_ = oidn_output_valid_ ? oidn_combined_tx_ : combined_tx_.current();
+  if (use_dlaa_ && (temporal || complete)) {
+    inst_.manager->submit(dlaa_prep_ps_, view);
+
+    GPUDLAAParams dlaa_params = {};
+    dlaa_params.color_tx = dlaa_color_tx_;
+    dlaa_params.depth_tx = dlaa_depth_tx_;
+    dlaa_params.motion_tx = dlaa_mv_tx_;
+    dlaa_params.output_tx = dlaa_output_tx_;
+    dlaa_params.width = data_.extent.x;
+    dlaa_params.height = data_.extent.y;
+    if (temporal) {
+      dlaa_params.jitter_x = -data_.subpixel_offset.x * data_.scaling_factor;
+      dlaa_params.jitter_y = -data_.subpixel_offset.y * data_.scaling_factor;
+    }
+    /* Lens distortion remaps positions but the velocity buffer is undistorted.
+     * Do not reuse that history until both motion endpoints can be remapped. */
+    dlaa_params.reset = !temporal || !dlaa_history_valid_ || !data_.use_history ||
+                        inst_.camera.camera_changed() || inst_.camera.overscan_changed() ||
+                        inst_.velocity.camera_changed_projection() || inst_.camera.has_brown_conrady();
+
+    dlaa_output_valid_ = GPU_dlaa_evaluate(dlaa_handle_, dlaa_params);
+    if (dlaa_output_valid_) {
+      inst_.manager->submit(dlaa_resolve_ps_, view);
+    }
+  }
+
+  dlaa_history_valid_ = temporal && dlaa_output_valid_;
+  display_combined_tx_ = dlaa_output_valid_ ? static_cast<gpu::Texture *>(dlaa_output_tx_) :
+                                             pre_dlaa_tx_;
+
   /* copy_ps_ reads in_combined_tx so it must run after the swap. */
   inst_.manager->submit(copy_ps_, view);
 
@@ -974,6 +1123,8 @@ void Film::display()
 
   draw::View &drw_view = draw::View::default_get();
 
+  display_combined_tx_ = dlaa_output_valid_ ? dlaa_output_tx_ :
+                         oidn_output_valid_ ? oidn_combined_tx_ : combined_tx_.current();
   display_only_ = true;
   DRW_manager_get()->submit(use_compute_ ? copy_ps_ : accumulate_ps_, drw_view);
 
@@ -1013,7 +1164,8 @@ gpu::Texture *Film::get_pass_texture(eViewLayerEEVEEPassType pass_type, int laye
   const bool is_cryptomatte = storage_type == PASS_STORAGE_CRYPTOMATTE;
 
   Texture &accum_tx = (pass_type == EEVEE_RENDER_PASS_COMBINED) ?
-                          combined_tx_.current() :
+                          (dlaa_output_valid_ ? dlaa_output_tx_ :
+                           oidn_output_valid_ ? oidn_combined_tx_ : combined_tx_.current()) :
                       (pass_type == EEVEE_RENDER_PASS_DEPTH) ?
                           depth_tx_ :
                       (pass_type == EEVEE_RENDER_PASS_DENOISING_DEPTH) ?

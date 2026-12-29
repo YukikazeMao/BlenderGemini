@@ -325,6 +325,14 @@ static void node_declare(NodeDeclarationBuilder &b)
           "that the object in the image has the exact same color as the Emission Color")
       .translation_context(BLT_I18NCONTEXT_AMOUNT);
 #define SOCK_EMISSION_STRENGTH_ID 31
+  emis.add_input<decl::Float>("贡献光照强度"_ustr, "Emission Indirect Strength"_ustr)
+      .default_value(1.0f)
+      .min(0.0f)
+      .max(10.0f)
+      .subtype(PROP_FACTOR)
+      .short_label("贡献光照强度"_ustr)
+      .description("调整自发光对环境光照（DDGI 与间接光探针）的贡献倍率；0 为不照亮环境，1 为默认强度");
+#define SOCK_EMISSION_INDIRECT_STRENGTH_ID 32
 
   /* Panel for Thin Film settings. */
   PanelDeclarationBuilder &film = b.add_panel("Thin Film"_ustr).default_closed(true);
@@ -334,13 +342,13 @@ static void node_declare(NodeDeclarationBuilder &b)
       .max(100000.0f)
       .subtype(PROP_WAVELENGTH)
       .description("Thickness of the film in nanometers");
-#define SOCK_THIN_FILM_THICKNESS_ID 32
+#define SOCK_THIN_FILM_THICKNESS_ID 33
   film.add_input<decl::Float>("Thin Film IOR"_ustr)
       .default_value(1.33f)
       .min(1.0f)
       .max(1000.0f)
       .description("Index of refraction (IOR) of the thin film");
-#define SOCK_THIN_FILM_IOR_ID 33
+#define SOCK_THIN_FILM_IOR_ID 34
 }
 
 static void node_shader_init_principled(bNodeTree * /*ntree*/, bNode *node)
@@ -403,10 +411,13 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
    * 1/(4pi) (e.g., SHD_SUBSURFACE_RANDOM_WALK_LEGACY) */
   GPUNodeLink *subsurface_random_walk_radius_scale = nullptr;
   float random_walk_scale = 1.0f;
-  if (ELEM(node->custom2, SHD_SUBSURFACE_RANDOM_WALK, SHD_SUBSURFACE_RT_THICKNESS)) {
+  if (node->custom2 == SHD_SUBSURFACE_RANDOM_WALK) {
     random_walk_scale = 4.0f * M_PI;
   }
   subsurface_random_walk_radius_scale = GPU_constant(&random_walk_scale);
+  /* RT thickness keeps the radius as specified, like the EEVEE skin and Burley methods. */
+  float rt_thickness_mode = (node->custom2 == SHD_SUBSURFACE_BURLEY) ? 0.0f :
+                            (node->custom2 == SHD_SUBSURFACE_RT_THICKNESS) ? 2.0f : 1.0f;
 
   eGPUMaterialFlag flag = GPU_MATFLAG_GLOSSY;
   if (use_diffuse) {
@@ -483,6 +494,7 @@ static int node_shader_gpu_bsdf_principled(GPUMaterial *mat,
                         out,
                         GPU_constant(&use_multi_scatter),
                         subsurface_random_walk_radius_scale,
+                        GPU_constant(&rt_thickness_mode),
                         GPU_kernel_globals(),
                         GPU_shading_data());
 }

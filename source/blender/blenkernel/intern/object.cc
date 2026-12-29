@@ -483,6 +483,12 @@ static void object_foreach_id(ID *id, LibraryForeachIDData *data)
         data, object->light_linking->receiver_collection, IDWALK_CB_USER);
     BKE_LIB_FOREACHID_PROCESS_IDSUPER(
         data, object->light_linking->blocker_collection, IDWALK_CB_USER);
+    for (LightBlocker &blocker : object->light_linking->light_blockers) {
+      BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, blocker.object, IDWALK_CB_NOP);
+    }
+    for (LightCollectionOverride &ov : object->light_linking->collection_overrides) {
+      BKE_LIB_FOREACHID_PROCESS_IDSUPER(data, ov.collection, IDWALK_CB_USER);
+    }
   }
 
   if (flag & IDWALK_DO_DEPRECATED_POINTERS) {
@@ -862,6 +868,8 @@ static void object_blend_write(BlendWriter *writer, ID *id, const void *id_addre
     writer->write_struct(ob->light_linking, [](BlendStructWriter<LightLinking> &struct_writer) {
       struct_writer.shallow_data.runtime = {};
     });
+    writer->write_struct_list(&ob->light_linking->light_blockers);
+    writer->write_struct_list(&ob->light_linking->collection_overrides);
   }
 
   if (ob->lightprobe_cache) {
@@ -1073,6 +1081,10 @@ static void object_blend_read_data(BlendDataReader *reader, ID *id)
 
   BLO_read_struct(reader, LightgroupMembership, &ob->lightgroup);
   BLO_read_struct(reader, LightLinking, &ob->light_linking);
+  if (ob->light_linking) {
+    BLO_read_struct_list(reader, LightBlocker, &ob->light_linking->light_blockers);
+    BLO_read_struct_list(reader, LightCollectionOverride, &ob->light_linking->collection_overrides);
+  }
 
   BLO_read_struct(reader, LightProbeObjectCache, &ob->lightprobe_cache);
   if (ob->lightprobe_cache) {

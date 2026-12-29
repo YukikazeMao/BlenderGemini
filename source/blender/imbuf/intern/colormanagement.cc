@@ -1891,7 +1891,9 @@ static void display_buffer_apply_get_linear_buffer(DisplayBufferThread *handle,
     const char *from_colorspace = handle->float_colorspace;
     const char *to_colorspace = global_role_scene_linear;
 
-    memcpy(linear_buffer, handle->buffer, buffer_size * sizeof(float));
+    if (linear_buffer != handle->buffer) {
+      memcpy(linear_buffer, handle->buffer, buffer_size * sizeof(float));
+    }
 
     if (!is_data && !is_data_display) {
       IMB_colormanagement_transform_float(
@@ -1907,7 +1909,9 @@ static void display_buffer_apply_get_linear_buffer(DisplayBufferThread *handle,
      * using duplicated buffer here
      */
 
-    memcpy(linear_buffer, handle->buffer, buffer_size * sizeof(float));
+    if (linear_buffer != handle->buffer) {
+      memcpy(linear_buffer, handle->buffer, buffer_size * sizeof(float));
+    }
 
     *is_straight_alpha = false;
   }
@@ -1959,8 +1963,12 @@ static void do_display_buffer_apply_thread(DisplayBufferThread *handle)
   int channels = handle->channels;
   int width = handle->width;
   int height = handle->tot_line;
-  float *linear_buffer = MEM_new_array_uninitialized<float>(
-      size_t(channels) * size_t(width) * size_t(height), "color conversion linear buffer");
+  /* Saving an editable float image already supplies a private, writable destination. */
+  const bool in_place = display_buffer && display_buffer == handle->buffer;
+  float *linear_buffer = in_place ? display_buffer :
+                                    MEM_new_array_uninitialized<float>(
+                                        size_t(channels) * width * height,
+                                        "color conversion linear buffer");
 
   bool is_straight_alpha;
   display_buffer_apply_get_linear_buffer(handle, height, linear_buffer, &is_straight_alpha);
@@ -1986,7 +1994,7 @@ static void do_display_buffer_apply_thread(DisplayBufferThread *handle)
                                handle->start_line);
   }
 
-  if (display_buffer) {
+  if (display_buffer && !in_place) {
     memcpy(display_buffer, linear_buffer, size_t(width) * height * channels * sizeof(float));
 
     if (is_straight_alpha && channels == 4) {
@@ -2000,7 +2008,9 @@ static void do_display_buffer_apply_thread(DisplayBufferThread *handle)
     }
   }
 
-  MEM_delete(linear_buffer);
+  if (!in_place) {
+    MEM_delete(linear_buffer);
+  }
 }
 
 static void display_buffer_apply_threaded(ImBuf *ibuf,

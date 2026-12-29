@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "graph/node.h"
 
 /* included as Object::set_particle_system defined through NODE_SOCKET_API does
@@ -31,6 +33,48 @@ class Scene;
 struct Transform;
 struct UpdateObjectTransformState;
 class ObjectManager;
+
+/* Per-light spatial light blocker (Arnold aiLightBlocker style) and collection override data. */
+struct ObjectLightBlocker {
+  float4 w2n_row0;
+  float4 w2n_row1;
+  float4 w2n_row2;
+  float intensity;
+  float softness;
+  int shape;
+  int flags;
+  int sdf_res;
+  std::shared_ptr<vector<float>> sdf_data;
+
+  bool operator==(const ObjectLightBlocker &other) const
+  {
+    auto eq4 = [](const float4 &a, const float4 &b) {
+      return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+    };
+    return eq4(w2n_row0, other.w2n_row0) && eq4(w2n_row1, other.w2n_row1) &&
+           eq4(w2n_row2, other.w2n_row2) && intensity == other.intensity &&
+           softness == other.softness && shape == other.shape && flags == other.flags &&
+           sdf_res == other.sdf_res && sdf_data.get() == other.sdf_data.get();
+  }
+  bool operator!=(const ObjectLightBlocker &other) const
+  {
+    return !(*this == other);
+  }
+};
+
+struct ObjectLightOverride {
+  uint col_bit;
+  float intensity;
+
+  bool operator==(const ObjectLightOverride &other) const
+  {
+    return col_bit == other.col_bit && intensity == other.intensity;
+  }
+  bool operator!=(const ObjectLightOverride &other) const
+  {
+    return !(*this == other);
+  }
+};
 
 /* Object */
 
@@ -74,6 +118,10 @@ class Object : public Node {
   NODE_SOCKET_API(uint64_t, light_set_membership)
   NODE_SOCKET_API(uint, blocker_shadow_set)
   NODE_SOCKET_API(uint64_t, shadow_set_membership)
+  NODE_SOCKET_API(uint64_t, light_override_collection_mask)
+
+  vector<ObjectLightBlocker> light_blockers;
+  vector<ObjectLightOverride> light_collection_overrides;
 
   /* Set during device update. */
   bool intersects_volume;

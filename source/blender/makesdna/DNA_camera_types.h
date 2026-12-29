@@ -142,6 +142,8 @@ enum eCamera_BGImage_Source : short {
 /* CameraDOFSettings->flag */
 enum eCamera_DOF_Flag : short {
   CAM_DOF_ENABLED = (1 << 0),
+  CAM_DOF_USE_FOCUS_RANGE = (1 << 1),
+  CAM_DOF_DEBUG_FOCUS_RANGE = (1 << 2),
 };
 ENUM_OPERATORS(eCamera_DOF_Flag)
 
@@ -198,6 +200,8 @@ struct CameraDOFSettings {
   int bokeh_dirt_shape = 0;
   int bokeh_dirt_seed = 0;
   float bokeh_outline_strength = 0.0f;
+  float bokeh_rim_width = 0.12f;
+  float bokeh_bubble_width = 0.22f;
   int bokeh_cats_eye_rim_mode = 0;
   int bokeh_dispersion_mode = 0;
   float bokeh_dispersion_strength = 0.0f;
@@ -217,6 +221,9 @@ struct CameraDOFSettings {
   int bokeh_bubble_invert_fg = 0;
   int bokeh_anamorphic_flip_fg = 0;
   int bokeh_preset = 0;
+  /** Total thickness of the optional EEVEE focus region, in scene units. */
+  float focus_range = 0.0f;
+  char _pad_focus[4] = {};
 };
 
 struct Camera_Runtime {

@@ -190,12 +190,22 @@ void combine_frag([[resource_table]] Combine &srt,
               closure_indirect_light *= vbao_factor;
             }
             if (ddgi_enabled && ddgi_scale > 0.0f) {
-              float3 probe_radiance =
-                  ddgi.sample_radiance(P_world, cl.N, V_world, cl.N, true, false).diffuse;
-              float ddgi_vbao_mod = mix(1.0f, vbao_factor, vbao.ddgi_weight());
-              float ddgi_blend = srt.use_fast_gi ? fast_gi_unoccluded : 1.0f;
-              ddgi_diffuse += (probe_radiance * ddgi_scale * ddgi_vbao_mod * ddgi_blend) *
-                              cl.color;
+              float ddgi_blend = srt.use_raytracing ?
+                                     (srt.use_fast_gi ? fast_gi_unoccluded : 0.0f) :
+                                     1.0f;
+              if (ddgi_blend > 0.0f) {
+                float3 probe_radiance =
+                    ddgi.sample_radiance(P_world, cl.N, V_world, cl.N, true, false).diffuse;
+                float ddgi_vbao_mod = mix(1.0f, vbao_factor, vbao.ddgi_weight());
+                float3 ddgi_tint = cl.color;
+                if (cl.type == CLOSURE_BSDF_TRANSLUCENT_ID &&
+                    reader.read_thickness(gbuf.header, texel).value() != 0.0f)
+                {
+                  ddgi_tint *= ddgi_tint;
+                }
+                ddgi_diffuse += (probe_radiance * ddgi_scale * ddgi_vbao_mod * ddgi_blend) *
+                                ddgi_tint;
+              }
             }
             diffuse_color += cl.color;
             diffuse_direct += closure_direct_light * cl.color;
@@ -293,6 +303,15 @@ void combine_frag([[resource_table]] Combine &srt,
   diffuse_indirect *= uni.uniform_buf.clamp.indirect_scale;
   specular_direct *= uni.uniform_buf.clamp.direct_scale;
   specular_indirect *= uni.uniform_buf.clamp.indirect_scale;
+
+  /* Keep the two diffuse contributions separate, including the DDGI term.
+   * Specular, emission and background remain in the original Combined. */
+  int oidn_id = uni.uniform_buf.render_pass.oidn_id;
+  if (oidn_id >= 0) {
+    float coverage = float(reduce_add(diffuse_color) > 0.0f);
+    render_passes.store_color(texel, oidn_id, float4(diffuse_direct, coverage));
+    render_passes.store_color(texel, oidn_id + 1, float4(diffuse_indirect, coverage));
+  }
 
   /* Light passes. */
   if (srt.render_pass_diffuse_light_enabled) {

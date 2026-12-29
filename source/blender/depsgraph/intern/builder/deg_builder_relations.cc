@@ -1376,6 +1376,20 @@ void DepsgraphRelationBuilder::build_object_light_linking(Object *emitter)
 
     build_light_linking_collection(emitter, light_linking.receiver_collection);
     build_light_linking_collection(emitter, light_linking.blocker_collection);
+    for (LightBlocker &blocker : light_linking.light_blockers) {
+      if (blocker.object != nullptr && blocker.object != emitter) {
+        build_object(blocker.object);
+        ComponentKey blocker_transform_key(&blocker.object->id, NodeType::TRANSFORM);
+        add_relation(blocker_transform_key, light_linking_key, "Light Blocker Transform -> Light");
+        if (blocker.object->type == OB_MESH) {
+          ComponentKey blocker_geom_key(&blocker.object->id, NodeType::GEOMETRY);
+          add_relation(blocker_geom_key, light_linking_key, "Light Blocker Geometry -> Light");
+        }
+      }
+    }
+    for (LightCollectionOverride &ov : light_linking.collection_overrides) {
+      build_light_linking_collection(emitter, ov.collection);
+    }
   }
 }
 

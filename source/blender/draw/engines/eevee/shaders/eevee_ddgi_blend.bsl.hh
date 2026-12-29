@@ -50,6 +50,8 @@ struct BlendIrradiance {
   [[sampler(DDGI_PROBE_DATA_TEX_SLOT)]] const sampler2D ddgi_probe_data_tx;
   [[image(0, read_write, SFLOAT_16_16_16_16)]] image2D ddgi_irradiance_img;
   [[shared]] float4 shared_tile[8][8];
+  [[shared]] float4 shared_ray_hits[64];
+  [[shared]] float4 shared_ray_dirs[64];
 };
 
 [[compute, local_size(8, 8, 1)]]
@@ -67,6 +69,7 @@ void blend_irradiance_main([[work_group_id]] const uint3 group_id,
   int probe_idx = probe_coord_to_index(probe_coord, counts);
 
   int2 local_coord = int2(local_id.xy);
+  uint local_idx = local_id.y * 8u + local_id.x;
   int2 atlas_texel = int2(grid_x * DDGI_IRRADIANCE_TILE_RES + local_coord.x,
                           grid_y * DDGI_IRRADIANCE_TILE_RES + local_coord.y);
 
@@ -74,52 +77,69 @@ void blend_irradiance_main([[work_group_id]] const uint3 group_id,
                       local_coord.y >= 1 && local_coord.y <= DDGI_IRRADIANCE_PROBE_RES);
 
   float4 prev_val = imageLoad(srt.ddgi_irradiance_img, atlas_texel);
+  int rays_per_probe = max(srt.ddgi_data.probe_counts_and_rays.w, 1);
+  float probe_inactive = texelFetch(srt.ddgi_probe_data_tx, int2(grid_x, grid_y), 0).w;
+  bool probe_active = (probe_inactive < 0.5f);
 
+  float3 texel_dir = float3(0.0f, 0.0f, 1.0f);
   if (is_interior) {
     float2 oct_uv = ((float2(local_coord - 1) + 0.5f) / float(DDGI_IRRADIANCE_PROBE_RES)) * 2.0f -
                     1.0f;
-    float3 texel_dir = oct_decode(oct_uv);
+    texel_dir = oct_decode(oct_uv);
+  }
 
-    int rays_per_probe = max(srt.ddgi_data.probe_counts_and_rays.w, 1);
-    float probe_inactive = texelFetch(srt.ddgi_probe_data_tx, int2(grid_x, grid_y), 0).w;
+  float3 sum_rad = float3(0.0f);
+  float sum_weight = 0.0f;
 
-    float3 sum_rad = float3(0.0f);
-    float sum_weight = 0.0f;
+  /* Cooperatively cache ray hits & directions in shared memory (64 rays per batch) to avoid
+   * redundant texture fetches and trigonometry across all 36 interior texels. */
+  for (int batch_start = 0; batch_start < rays_per_probe; batch_start += 64) {
+    int ray_r = batch_start + int(local_idx);
+    if (probe_active && ray_r < rays_per_probe) {
+      srt.shared_ray_hits[local_idx] = texelFetch(srt.ddgi_ray_hit_tx, int2(ray_r, probe_idx), 0);
+      srt.shared_ray_dirs[local_idx] = float4(
+          ray_direction(ray_r, rays_per_probe, srt.ddgi_data.random_rotation_quat), 0.0f);
+    }
+    barrier();
 
-    if (probe_inactive < 0.5f) {
-      for (int r = 0; r < rays_per_probe; r++) {
-        float4 hit = texelFetch(srt.ddgi_ray_hit_tx, int2(r, probe_idx), 0);
-        float3 r_dir = ray_direction(r, rays_per_probe, srt.ddgi_data.random_rotation_quat);
-        float w = max(0.0f, dot(texel_dir, r_dir));
+    if (is_interior && probe_active) {
+      int batch_count = min(64, rays_per_probe - batch_start);
+      for (int k = 0; k < batch_count; k++) {
+        float w = max(0.0f, dot(texel_dir, srt.shared_ray_dirs[k].xyz));
         if (w > 1e-4f) {
-          sum_rad += hit.rgb * w;
+          sum_rad += srt.shared_ray_hits[k].rgb * w;
           sum_weight += w;
         }
       }
     }
+    barrier();
+  }
 
+  if (is_interior) {
     float3 out_val = prev_val.rgb;
 
-    if (probe_inactive < 0.5f && sum_weight > 1e-5f) {
+    if (probe_active && sum_weight > 1e-5f) {
       float3 new_irr = sum_rad / sum_weight;
       float gamma = max(srt.ddgi_data.params.y, 1.0f);
       float3 new_encoded = pow(max(new_irr, float3(0.0f)), float3(1.0f / gamma));
 
+      bool first_frame = ((srt.ddgi_data.flags_and_frame.x & DDGI_FLAG_FIRST_FRAME) != 0) ||
+                         (prev_val.a == 0.0f);
       float hysteresis = srt.ddgi_data.params.x;
-      if (srt.ddgi_data.flags_and_frame.y == 0) {
-        hysteresis = 0.0f;
+      if (first_frame) {
+        out_val = new_encoded;
       }
       else {
-        /* Only drop hysteresis on genuine large linear luminance changes to avoid gamma-amplified flicker. */
-        float3 prev_linear = pow(max(prev_val.rgb, float3(0.0f)), float3(gamma));
-        float prev_luma = max(dot(prev_linear, float3(0.2126f, 0.7152f, 0.0722f)), 1e-3f);
-        float new_luma = dot(new_irr, float3(0.2126f, 0.7152f, 0.0722f));
-        float rel_change = abs(new_luma - prev_luma) / max(prev_luma, 0.1f);
-        if (rel_change > 1.5f) {
-          hysteresis = min(hysteresis, 0.85f);
-        }
+        /* Smooth continuous hysteresis adaptation + soft encoded-space step clamp to prevent
+         * strobing/flicker while rotating directional lights (e.g. Sun). */
+        float3 delta = new_encoded - prev_val.rgb;
+        float max_diff = max(abs(delta.r), max(abs(delta.g), abs(delta.b)));
+        float adapt = smoothstep(0.15f, 0.55f, max_diff);
+        hysteresis = mix(hysteresis, min(hysteresis, 0.80f), adapt);
+        float max_step = mix(0.25f, 0.50f, 1.0f - hysteresis);
+        float3 clamped_target = prev_val.rgb + clamp(delta, float3(-max_step), float3(max_step));
+        out_val = mix(clamped_target, prev_val.rgb, hysteresis);
       }
-      out_val = mix(new_encoded, prev_val.rgb, hysteresis);
     }
 
     if (any(isnan(out_val)) || any(isinf(out_val))) {
@@ -152,8 +172,9 @@ struct BlendDistance {
   [[uniform(DDGI_BUF_SLOT)]] const DDGIVolumeData &ddgi_data;
   [[sampler(0)]] const sampler2D ddgi_ray_hit_tx;
   [[sampler(DDGI_PROBE_DATA_TEX_SLOT)]] const sampler2D ddgi_probe_data_tx;
-  [[image(0, read_write, SFLOAT_16_16)]] image2D ddgi_distance_img;
+  [[image(0, read_write, SFLOAT_32_32)]] image2D ddgi_distance_img;
   [[shared]] float2 shared_tile[16][16];
+  [[shared]] float4 shared_ray_dirs_and_dist[64];
 };
 
 [[compute, local_size(16, 16, 1)]]
@@ -171,6 +192,7 @@ void blend_distance_main([[work_group_id]] const uint3 group_id,
   int probe_idx = probe_coord_to_index(probe_coord, counts);
 
   int2 local_coord = int2(local_id.xy);
+  uint local_idx = local_id.y * 16u + local_id.x;
   int2 atlas_texel = int2(grid_x * DDGI_DISTANCE_TILE_RES + local_coord.x,
                           grid_y * DDGI_DISTANCE_TILE_RES + local_coord.y);
 
@@ -178,34 +200,63 @@ void blend_distance_main([[work_group_id]] const uint3 group_id,
                       local_coord.y >= 1 && local_coord.y <= DDGI_DISTANCE_PROBE_RES);
 
   float2 prev_val = imageLoad(srt.ddgi_distance_img, atlas_texel).rg;
+  int rays_per_probe = max(srt.ddgi_data.probe_counts_and_rays.w, 1);
+  float probe_inactive = texelFetch(srt.ddgi_probe_data_tx, int2(grid_x, grid_y), 0).w;
+  bool probe_active = (probe_inactive < 0.5f);
+  /* Clamp distance moments to max_probe_dist so distant misses do not break Chebyshev visibility. */
+  float max_probe_dist = max(srt.ddgi_data.intensity_and_bounce.z, 0.25f);
 
+  float3 texel_dir = float3(0.0f, 0.0f, 1.0f);
   if (is_interior) {
     float2 oct_uv = ((float2(local_coord - 1) + 0.5f) / float(DDGI_DISTANCE_PROBE_RES)) * 2.0f -
                     1.0f;
-    float3 texel_dir = oct_decode(oct_uv);
+    texel_dir = oct_decode(oct_uv);
+  }
 
-    int rays_per_probe = max(srt.ddgi_data.probe_counts_and_rays.w, 1);
-    /* Clamp distance moments to max_probe_dist so distant misses do not break Chebyshev visibility. */
-    float max_probe_dist = max(srt.ddgi_data.intensity_and_bounce.z, 0.25f);
+  float2 sum_moments = float2(0.0f);
+  float sum_weight = 0.0f;
 
-    float2 sum_moments = float2(0.0f);
-    float sum_weight = 0.0f;
-
-    for (int r = 0; r < rays_per_probe; r++) {
-      float hit_t = texelFetch(srt.ddgi_ray_hit_tx, int2(r, probe_idx), 0).w;
-      float d = min(abs(hit_t), max_probe_dist);
-      float3 r_dir = ray_direction(r, rays_per_probe, srt.ddgi_data.random_rotation_quat);
-      float w = pow(max(0.0f, dot(texel_dir, r_dir)), 64.0f);
-      if (w > 1e-6f) {
-        sum_moments += float2(d, d * d) * w;
-        sum_weight += w;
+  /* Cooperatively cache ray directions and clamped distances in shared memory (64 rays/batch). */
+  for (int batch_start = 0; batch_start < rays_per_probe; batch_start += 64) {
+    if (probe_active && local_idx < 64u) {
+      int ray_r = batch_start + int(local_idx);
+      if (ray_r < rays_per_probe) {
+        float hit_t = texelFetch(srt.ddgi_ray_hit_tx, int2(ray_r, probe_idx), 0).w;
+        float d = min(abs(hit_t), max_probe_dist);
+        float3 r_dir = ray_direction(ray_r, rays_per_probe, srt.ddgi_data.random_rotation_quat);
+        srt.shared_ray_dirs_and_dist[local_idx] = float4(r_dir, d);
       }
     }
+    barrier();
 
+    if (is_interior && probe_active) {
+      int batch_count = min(64, rays_per_probe - batch_start);
+      for (int k = 0; k < batch_count; k++) {
+        float4 ray_info = srt.shared_ray_dirs_and_dist[k];
+        float cos_a = max(0.0f, dot(texel_dir, ray_info.xyz));
+        /* Fast exact cos_a^64 via 6 squarings instead of transcendental pow(). */
+        float w = cos_a * cos_a;
+        w = w * w;
+        w = w * w;
+        w = w * w;
+        w = w * w;
+        w = w * w;
+        if (w > 1e-6f) {
+          float d = ray_info.w;
+          sum_moments += float2(d, d * d) * w;
+          sum_weight += w;
+        }
+      }
+    }
+    barrier();
+  }
+
+  if (is_interior) {
     float2 out_val = prev_val;
-    if (sum_weight > 1e-6f) {
+    if (probe_active && sum_weight > 1e-6f) {
       float2 new_moments = sum_moments / sum_weight;
-      float hysteresis = (srt.ddgi_data.flags_and_frame.y == 0) ? 0.0f : srt.ddgi_data.params.x;
+      bool first_frame = (srt.ddgi_data.flags_and_frame.x & DDGI_FLAG_FIRST_FRAME) != 0;
+      float hysteresis = first_frame ? 0.0f : srt.ddgi_data.params.x;
       out_val = mix(new_moments, prev_val, hysteresis);
     }
 

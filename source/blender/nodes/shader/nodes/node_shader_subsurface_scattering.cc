@@ -91,10 +91,12 @@ static int node_shader_gpu_subsurface_scattering(GPUMaterial *mat,
    * 1/(4pi) (e.g., SHD_SUBSURFACE_RANDOM_WALK_LEGACY) */
   GPUNodeLink *random_walk_radius_scale = nullptr;
   float random_walk_scale = 1.0f;
-  if (ELEM(node->custom1, SHD_SUBSURFACE_RANDOM_WALK, SHD_SUBSURFACE_RT_THICKNESS)) {
+  if (node->custom1 == SHD_SUBSURFACE_RANDOM_WALK) {
     random_walk_scale = 4.0f * M_PI;
   }
   random_walk_radius_scale = GPU_constant(&random_walk_scale);
+  float rt_thickness_mode = (node->custom1 == SHD_SUBSURFACE_BURLEY) ? 0.0f :
+                            (node->custom1 == SHD_SUBSURFACE_RT_THICKNESS) ? 2.0f : 1.0f;
 
   return GPU_stack_link(mat,
                         node,
@@ -102,6 +104,7 @@ static int node_shader_gpu_subsurface_scattering(GPUMaterial *mat,
                         in,
                         out,
                         random_walk_radius_scale,
+                        GPU_constant(&rt_thickness_mode),
                         GPU_kernel_globals(),
                         GPU_shading_data());
 }

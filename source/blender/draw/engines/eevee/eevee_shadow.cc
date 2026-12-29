@@ -225,7 +225,7 @@ void ShadowTileMapPool::end_sync(ShadowModule &module)
 
 void ShadowPunctual::release_excess_tilemaps(const Light &light)
 {
-  int tilemaps_needed = light.local_tilemap_count();
+  int tilemaps_needed = light.local_tilemap_count() + int(light.shadow_focus.z > 0.0f);
   if (tilemaps_.size() <= tilemaps_needed) {
     return;
   }
@@ -241,7 +241,7 @@ void ShadowPunctual::end_sync(Light &light)
   float4x4 object_to_world = light.object_to_world;
 
   /* Acquire missing tile-maps. */
-  int tilemaps_needed = light.local_tilemap_count();
+  int tilemaps_needed = light.local_tilemap_count() + int(light.shadow_focus.z > 0.0f);
   while (tilemaps_.size() < tilemaps_needed) {
     tilemaps_.append(tilemap_pool.acquire());
   }
@@ -249,8 +249,18 @@ void ShadowPunctual::end_sync(Light &light)
   float near = int_as_float(light.clip_near);
   float far = int_as_float(light.clip_far);
   for (int i : tilemaps_.index_range()) {
-    eCubeFace face = eCubeFace(Z_NEG + i);
-    tilemaps_[face]->sync_cubeface(
+    const bool focused = i == light.local_tilemap_count();
+    const float4 crop = focused ? light.shadow_focus : float4(0.0f);
+    const eCubeFace face = focused ? eCubeFace(int(crop.w)) : eCubeFace(Z_NEG + i);
+    const bool jitter = (light.flags & LIGHT_PROJECTION_JITTER) != 0 &&
+                        shadows_.get_data().use_jitter;
+    ShadowTileMap &map = *tilemaps_[i];
+    if (map.cached_crop != crop || map.cached_projection_jitter != jitter) {
+      map.set_dirty();
+      map.cached_crop = crop;
+      map.cached_projection_jitter = jitter;
+    }
+    map.sync_cubeface(
         light.type, object_to_world, near, far, face, light.shadow_set_membership);
   }
 
@@ -584,6 +594,7 @@ void ShadowModule::init()
                     (inst_.is_image_render ||
                      (!inst_.is_navigating && !inst_.is_transforming && !inst_.is_playback &&
                       (scene.eevee.flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT)));
+  data_.use_poisson = (scene.eevee.shadow_filter_flags & SCE_EEVEE_SHADOW_POISSON) != 0;
   update_lights |= assign_if_different(enabled_, enable_shadow);
   update_lights |= assign_if_different(data_.use_jitter, bool32_t(use_jitter));
   if (update_lights) {
@@ -802,6 +813,7 @@ void ShadowModule::end_sync()
       light.directional->release_excess_tilemaps(light, inst_.camera);
     }
     else if (light.punctual != nullptr) {
+      inst_.lights.sync_shadow_focus(light);
       light.punctual->release_excess_tilemaps(light);
     }
   }
@@ -1173,7 +1185,40 @@ void ShadowModule::debug_end_sync()
   debug_draw_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 }
 
-bool ShadowModule::shadow_update_finished(int loop_count)
+/* The finalize shader emits at most one view per LOD, including LOD zero.
+ * Directional tile-maps only use LOD zero. */
+static int shadow_view_upper_bound(const ShadowTileMapPool &pool)
+{
+  int views = 0;
+  for (const int i : IndexRange(pool.tilemaps_data.size())) {
+    views += pool.tilemaps_data[i].projection_type == SHADOW_PROJECTION_CUBEFACE ?
+                 SHADOW_TILEMAP_LOD + 1 :
+                 1;
+  }
+  return views;
+}
+
+void ShadowModule::report_page_usage()
+{
+  /* The fast path does not need a view-count readback. Check for page exhaustion
+   * after the final film read instead of draining the queue for each shading pass. */
+  if (!enabled_ || tilemap_pool.tilemaps_data.size() * SHADOW_TILEMAP_LOD <= 2 * SHADOW_VIEW_MAX ||
+      shadow_view_upper_bound(tilemap_pool) > 2 * SHADOW_VIEW_MAX)
+  {
+    return;
+  }
+  statistics_buf_.current().read();
+  const ShadowStatistics &stats = statistics_buf_.current();
+  const int peak = math::max(stats.peak_page_used_count, stats.page_used_count);
+  if (peak > shadow_page_len_) {
+    inst_.info_append_i18n(
+        "Error: Shadow buffer full, may result in missing shadows and lower performance. ({} / {})",
+        peak,
+        shadow_page_len_);
+  }
+}
+
+bool ShadowModule::shadow_update_finished(int loop_count, int max_updated_view_count)
 {
   if (loop_count >= (SHADOW_MAX_TILEMAP * SHADOW_TILEMAP_LOD) / SHADOW_VIEW_MAX) {
     /* We have reach the maximum theoretical number of updates.
@@ -1188,7 +1233,6 @@ bool ShadowModule::shadow_update_finished(int loop_count)
     return true;
   }
 
-  int max_updated_view_count = tilemap_pool.tilemaps_data.size() * SHADOW_TILEMAP_LOD;
   if (max_updated_view_count <= SHADOW_VIEW_MAX * loop_count) {
     /* There is enough shadow views to cover all tile-map updates.
      * No read-back needed as it is guaranteed that all of them will be updated. */
@@ -1202,8 +1246,8 @@ bool ShadowModule::shadow_update_finished(int loop_count)
 
   if (loop_count == 2) {
     /* Read back and check if there is still tile-map to update. */
-    /* TODO: Only the first loop should call `async_flush_to_host()`, but we need to fix the VK and
-     * Metal implementations first. */
+    /* Vulkan retains the first staging copy until read(). Other backends may
+     * require the extra synchronization here. */
     statistics_buf_.current().async_flush_to_host();
     statistics_buf_.current().read();
     ShadowStatistics stats = statistics_buf_.current();
@@ -1321,6 +1365,12 @@ void ShadowModule::render(View &view, int2 extent)
 
   inst_.hiz_buffer.update();
 
+  /* Avoid submitting a staging copy that will never be consumed. The viewport reads
+   * statistics from its swap chain, while offline renders only read after two batches. */
+  const int max_views = (inst_.is_image_render || inst_.is_light_bake) ?
+                            shadow_view_upper_bound(tilemap_pool) :
+                            0;
+  const bool read_stats = inst_.is_viewport() || max_views > 2 * SHADOW_VIEW_MAX;
   needed_views_ = 0;
   int loop_count = 0;
   do {
@@ -1347,12 +1397,19 @@ void ShadowModule::render(View &view, int2 extent)
 
       shadow_multi_view_.compute_procedural_bounds();
 
-      statistics_buf_.current().async_flush_to_host();
+      if (read_stats && (inst_.is_viewport() || loop_count == 0 ||
+                         GPU_backend_get_type() != GPU_BACKEND_VULKAN))
+      {
+        statistics_buf_.current().async_flush_to_host();
+      }
 
-      /* Flush every loop as these passes are very heavy. */
-      bool use_flush = loop_count != 0;
+      /* The bounded Vulkan path needs only one submission for the second batch.
+       * Keep the extra flush for larger updates and for other backends. */
+      const bool use_flush = loop_count != 0;
+      const bool flush_before_draw = use_flush &&
+                                     (read_stats || GPU_backend_get_type() != GPU_BACKEND_VULKAN);
 
-      if (use_flush) {
+      if (flush_before_draw) {
         GPU_flush();
       }
 
@@ -1385,7 +1442,7 @@ void ShadowModule::render(View &view, int2 extent)
 
     loop_count++;
 
-  } while (!shadow_update_finished(loop_count));
+  } while (!shadow_update_finished(loop_count, max_views));
 
   if (prev_fb) {
     GPU_framebuffer_bind(prev_fb);

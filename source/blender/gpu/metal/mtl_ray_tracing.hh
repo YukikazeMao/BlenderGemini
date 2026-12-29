@@ -45,6 +45,7 @@ class MTLTopLevelAS : public TopLevelAS {
     float4x4 transform;
     const MTLBottomLevelAS *blas;
     uint8_t mask;
+    uint32_t custom_index;
   };
 
   id<MTLAccelerationStructure> acceleration_structure_ = nil;

@@ -56,6 +56,10 @@ struct [[host_shared]] DepthOfFieldData {
   /** Max number of sprite in the scatter pass for each ground. */
   uint scatter_max_rect;
   /** Stylized bokeh parameters. */
+  float bokeh_edge_sharpness;
+  int use_bokeh_full_resolution;
+  float bokeh_bubble_width;
+  float bokeh_rim_width;
   float bokeh_bubble;
   float bokeh_cats_eye;
 
@@ -95,9 +99,10 @@ struct [[host_shared]] DepthOfFieldData {
   float bokeh_coma;
 
   int bokeh_anamorphic_flip_fg;
-  int _pad_bokeh0;
-  int _pad_bokeh1;
-  int _pad_bokeh2;
+  float bokeh_inv_area;
+  /** Negative selects the original optical CoC. */
+  float focus_half_range;
+  int show_focus_range;
 };
 
 struct [[host_shared]] ScatterRect {
@@ -111,6 +116,20 @@ struct [[host_shared]] ScatterRect {
 
 static inline float coc_radius_from_camera_depth(DepthOfFieldData dof, float depth)
 {
+  if (dof.focus_half_range >= 0.0f) {
+    /* Signed axial distance beyond the nearest boundary. Retain the optical
+     * slope outside and start at the resolve pass's half-pixel threshold. */
+    const float z = -depth;
+    const float delta = z - dof.focus_distance;
+    const float sign_z = (delta < 0.0f) ? -1.0f : 1.0f;
+    const float excess = delta * sign_z - dof.focus_half_range;
+    /* Allow for roundoff when reconstructing depth on a boundary. */
+    if (excess <= 1.0e-6f * z) {
+      return 0.0f;
+    }
+    const float scale = (dof.camera_type == CAMERA_ORTHO) ? -dof.coc_mul : dof.coc_bias / z;
+    return sign_z * (0.5f + excess * scale);
+  }
   depth = (dof.camera_type != CAMERA_ORTHO) ? 1.0f / depth : depth;
   return dof.coc_mul * depth + dof.coc_bias;
 }

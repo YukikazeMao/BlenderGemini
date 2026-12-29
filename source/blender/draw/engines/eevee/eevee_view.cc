@@ -166,6 +166,7 @@ void ShadingView::render()
 
   inst_.outline.render(render_view_, extent_, rbufs.combined_tx);
 
+  inst_.rt_thickness.draw_debug(render_view_, combined_fb_, extent_);
   inst_.gbuffer.release();
 
   inst_.volume.draw_compute(main_view_, extent_);

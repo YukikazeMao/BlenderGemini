@@ -105,10 +105,12 @@ void node_bsdf_principled(float4 base_color,
                           const float4 sheen_tint,
                           const float4 emission,
                           const float emission_strength,
+                          const float emission_indirect_strength,
                           const float /*thin_film_thickness*/,
                           const float /*thin_film_ior*/,
                           const float do_multiscatter,
                           const float subsurface_random_walk_radius_scale,
+                          const float rt_thickness_mode,
                           [[resource_table]] KernelGlobals &kg,
                           ShadingData &sd,
                           Closure &result)
@@ -120,6 +122,7 @@ void node_bsdf_principled(float4 base_color,
   const float3 clamped_base_color = min(base_color.rgb, float3(1.0f));
 
   Subsurface subsurface;
+  subsurface.rt_thickness_mode = rt_thickness_mode;
   subsurface.tint = clamped_base_color;
   subsurface.anisotropy = clamp(subsurface_anisotropy, -1.0f, 1.0f);
   subsurface.radius = subsurface_radius * subsurface_scale * subsurface_random_walk_radius_scale;
@@ -173,7 +176,11 @@ void node_bsdf_principled(float4 base_color,
   weight = openpbr_eval_transparency(kg, sd, weight, alpha);
   weight = openpbr_eval_fuzz(kg, sd, weight, coat, fuzz, N, V, diffuse_data);
   weight = openpbr_eval_coat(kg, sd, weight, coat, V);
-  weight = openpbr_eval_emission(kg, sd, weight, emission.rgb, emission_strength);
+  const float emission_env_scale = (sd.ray_type == RAY_TYPE_CAMERA) ?
+                                       1.0f :
+                                       clamp(emission_indirect_strength, 0.0f, 10.0f);
+  weight = openpbr_eval_emission(
+      kg, sd, weight, emission.rgb, emission_strength * emission_env_scale);
   weight = openpbr_eval_metal(
       kg, weight, clamped_base_color, specular, metallic, NV, multiggx, reflection_data);
   weight = principled_eval_translucent(

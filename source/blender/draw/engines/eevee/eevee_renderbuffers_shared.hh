@@ -57,7 +57,7 @@ struct [[host_shared]] RenderBuffersInfoData {
   int ambient_occlusion_id;
   int denoising_depth_id;
   int denoising_roughness_id;
-  int _pad0;
+  int oidn_id; /* First of two internal diffuse lighting passes. */
 };
 
 #ifndef GPU_SHADER

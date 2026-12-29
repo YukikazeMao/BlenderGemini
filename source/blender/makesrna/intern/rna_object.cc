@@ -2334,6 +2334,101 @@ static void rna_LightLinking_collection_update(Main *bmain, Scene * /*scene*/, P
   WM_main_add_notifier(NC_OBJECT | ND_DRAW, ptr->owner_id);
 }
 
+static void rna_LightLinking_blockers_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  ListBase *lb = (object && object->light_linking) ?
+                     reinterpret_cast<ListBase *>(&object->light_linking->light_blockers) :
+                     nullptr;
+  rna_iterator_listbase_begin(iter, ptr, lb, nullptr);
+}
+
+static int rna_LightLinking_blockers_length(PointerRNA *ptr)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  if (object == nullptr || object->light_linking == nullptr) {
+    return 0;
+  }
+  return BLI_listbase_count(&object->light_linking->light_blockers);
+}
+
+static int rna_LightLinking_active_blocker_index_get(PointerRNA *ptr)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  return (object && object->light_linking) ? object->light_linking->active_blocker_index : 0;
+}
+
+static void rna_LightLinking_active_blocker_index_set(PointerRNA *ptr, int value)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  if (object == nullptr || object->light_linking == nullptr) {
+    return;
+  }
+  const int count = BLI_listbase_count(&object->light_linking->light_blockers);
+  object->light_linking->active_blocker_index = (count > 0) ? std::clamp(value, 0, count - 1) : 0;
+}
+
+static void rna_LightLinking_active_blocker_index_range(
+    PointerRNA *ptr, int *min, int *max, int * /*softmin*/, int * /*softmax*/)
+{
+  *min = 0;
+  *max = std::max(rna_LightLinking_blockers_length(ptr) - 1, 0);
+}
+
+static bool rna_LightBlocker_object_poll(PointerRNA *ptr, PointerRNA value)
+{
+  Object *emitter = reinterpret_cast<Object *>(ptr->owner_id);
+  Object *candidate = static_cast<Object *>(value.data);
+  return candidate != nullptr && candidate != emitter && candidate->type == OB_MESH;
+}
+
+static void rna_LightLinking_overrides_begin(CollectionPropertyIterator *iter, PointerRNA *ptr)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  ListBase *lb = (object && object->light_linking) ?
+                     reinterpret_cast<ListBase *>(&object->light_linking->collection_overrides) :
+                     nullptr;
+  rna_iterator_listbase_begin(iter, ptr, lb, nullptr);
+}
+
+static int rna_LightLinking_overrides_length(PointerRNA *ptr)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  if (object == nullptr || object->light_linking == nullptr) {
+    return 0;
+  }
+  return BLI_listbase_count(&object->light_linking->collection_overrides);
+}
+
+static int rna_LightLinking_active_override_index_get(PointerRNA *ptr)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  return (object && object->light_linking) ? object->light_linking->active_override_index : 0;
+}
+
+static void rna_LightLinking_active_override_index_set(PointerRNA *ptr, int value)
+{
+  Object *object = reinterpret_cast<Object *>(ptr->owner_id);
+  if (object == nullptr || object->light_linking == nullptr) {
+    return;
+  }
+  const int count = BLI_listbase_count(&object->light_linking->collection_overrides);
+  object->light_linking->active_override_index = (count > 0) ? std::clamp(value, 0, count - 1) : 0;
+}
+
+static void rna_LightLinking_active_override_index_range(
+    PointerRNA *ptr, int *min, int *max, int * /*softmin*/, int * /*softmax*/)
+{
+  *min = 0;
+  *max = std::max(rna_LightLinking_overrides_length(ptr) - 1, 0);
+}
+
+static void rna_LightLinking_param_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
+{
+  DEG_id_tag_update(ptr->owner_id, ID_RECALC_SHADING);
+  WM_main_add_notifier(NC_OBJECT | ND_DRAW, ptr->owner_id);
+}
+
 }  // namespace blender
 
 #else
@@ -3881,10 +3976,99 @@ static void rna_def_object(BlenderRNA *brna)
   RNA_api_object(srna);
 }
 
+static void rna_def_light_blocker(BlenderRNA *brna)
+{
+  static const EnumPropertyItem shape_items[] = {
+      {LIGHT_BLOCKER_SHAPE_MESH, "MESH", 0, "Mesh", "Use exact 3D mesh volume (signed distance)"},
+      {LIGHT_BLOCKER_SHAPE_BOX, "BOX", 0, "Box", "Use mesh bounding box volume"},
+      {LIGHT_BLOCKER_SHAPE_SPHERE, "SPHERE", 0, "Sphere", "Use ellipsoid inscribed in mesh bounds"},
+      {LIGHT_BLOCKER_SHAPE_CYLINDER,
+       "CYLINDER",
+       0,
+       "Cylinder",
+       "Use Z-aligned cylinder inscribed in mesh bounds"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  StructRNA *srna = RNA_def_struct(brna, "LightBlocker", nullptr);
+  RNA_def_struct_ui_text(
+      srna, "Light Blocker", "Spatial mesh volume modifying this light's intensity");
+  RNA_def_struct_sdna(srna, "LightBlocker");
+
+  PropertyRNA *prop = RNA_def_property(srna, "object", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Object");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_pointer_funcs(prop, nullptr, nullptr, nullptr, "rna_LightBlocker_object_poll");
+  RNA_def_property_ui_text(prop, "Mesh Object", "Mesh object defining the blocker region");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_collection_update");
+
+  prop = RNA_def_property(srna, "shape", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, shape_items);
+  RNA_def_property_ui_text(prop, "Shape", "Volume shape evaluated from the blocker object");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_param_update");
+
+  prop = RNA_def_property(srna, "intensity", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, 100.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 100.0f, 5.0, 2);
+  RNA_def_property_ui_text(
+      prop,
+      "Intensity",
+      "Light intensity multiplier inside the blocker region (0 = block, 1 = normal, up to 100x)");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_param_update");
+
+  prop = RNA_def_property(srna, "softness", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Softness", "Edge feathering falloff of the blocker volume");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_param_update");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", LIGHT_BLOCKER_ENABLED);
+  RNA_def_property_ui_text(prop, "Enabled", "Enable this light blocker");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_param_update");
+
+  prop = RNA_def_property(srna, "invert", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", LIGHT_BLOCKER_INVERT);
+  RNA_def_property_ui_text(prop, "Invert", "Apply intensity multiplier outside the volume instead");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_param_update");
+}
+
+static void rna_def_light_collection_override(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "LightCollectionOverride", nullptr);
+  RNA_def_struct_ui_text(
+      srna,
+      "Light Collection Override",
+      "Per-collection light intensity multiplier for this light");
+  RNA_def_struct_sdna(srna, "LightCollectionOverride");
+
+  PropertyRNA *prop = RNA_def_property(srna, "collection", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "Collection");
+  RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
+  RNA_def_property_ui_text(prop, "Collection", "Target collection receiving overridden intensity");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_collection_update");
+
+  prop = RNA_def_property(srna, "intensity", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, 100.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 100.0f, 5.0, 2);
+  RNA_def_property_ui_text(
+      prop,
+      "Intensity",
+      "Light intensity multiplier for objects in this collection (0 = off, 1 = normal, up to 100x)");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_param_update");
+
+  prop = RNA_def_property(srna, "enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", LIGHT_COLLECTION_OVERRIDE_ENABLED);
+  RNA_def_property_ui_text(prop, "Enabled", "Enable this collection intensity override");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_param_update");
+}
+
 static void rna_def_object_light_linking(BlenderRNA *brna)
 {
   StructRNA *srna;
   PropertyRNA *prop;
+
+  rna_def_light_blocker(brna);
+  rna_def_light_collection_override(brna);
 
   srna = RNA_def_struct(brna, "ObjectLightLinking", nullptr);
   RNA_def_struct_ui_text(srna, "Object Light Linking", "");
@@ -3921,6 +4105,52 @@ static void rna_def_object_light_linking(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_LightLinking_collection_update");
 
   RNA_define_lib_overridable(false);
+
+  prop = RNA_def_property(srna, "light_blockers", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "LightBlocker");
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_LightLinking_blockers_begin",
+                                    "rna_iterator_listbase_next",
+                                    "rna_iterator_listbase_end",
+                                    "rna_iterator_listbase_get",
+                                    "rna_LightLinking_blockers_length",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(
+      prop, "Light Blockers", "Mesh volume light blockers affecting this light's intensity");
+
+  prop = RNA_def_property(srna, "active_blocker_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_funcs(prop,
+                             "rna_LightLinking_active_blocker_index_get",
+                             "rna_LightLinking_active_blocker_index_set",
+                             "rna_LightLinking_active_blocker_index_range");
+  RNA_def_property_ui_text(prop, "Active Light Blocker Index", "");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, nullptr);
+
+  prop = RNA_def_property(srna, "collection_overrides", PROP_COLLECTION, PROP_NONE);
+  RNA_def_property_struct_type(prop, "LightCollectionOverride");
+  RNA_def_property_collection_funcs(prop,
+                                    "rna_LightLinking_overrides_begin",
+                                    "rna_iterator_listbase_next",
+                                    "rna_iterator_listbase_end",
+                                    "rna_iterator_listbase_get",
+                                    "rna_LightLinking_overrides_length",
+                                    nullptr,
+                                    nullptr,
+                                    nullptr);
+  RNA_def_property_ui_text(
+      prop,
+      "Collection Intensity Overrides",
+      "Per-collection light intensity multipliers for this light");
+
+  prop = RNA_def_property(srna, "active_override_index", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_funcs(prop,
+                             "rna_LightLinking_active_override_index_get",
+                             "rna_LightLinking_active_override_index_set",
+                             "rna_LightLinking_active_override_index_range");
+  RNA_def_property_ui_text(prop, "Active Collection Override Index", "");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, nullptr);
 }
 
 void RNA_def_object(BlenderRNA *brna)

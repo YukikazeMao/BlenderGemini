@@ -191,6 +191,7 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
           }
 
           if (updated_geometry) {
+            blocker_sdf_cache.erase(blender::DEG_get_original(b_ob));
             if (!b_ob->particlesystem.is_empty()) {
               particle_system_map.set_recalc(b_ob);
             }
@@ -218,6 +219,7 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
     }
     /* Mesh */
     else if (b_id->id_type() == blender::ID_ME) {
+      blocker_sdf_cache.clear();
       geometry_map.set_recalc(b_id);
     }
     /* World */

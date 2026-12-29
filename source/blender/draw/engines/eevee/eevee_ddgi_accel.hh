@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <string>
+
 #include "BLI_map.hh"
 #include "BLI_vector.hh"
 
@@ -18,8 +20,10 @@
 #include "GPU_index_buffer.hh"
 #include "GPU_ray_tracing.hh"
 #include "GPU_vertex_buffer.hh"
+#include "draw_pass.hh"
 
 #include "eevee_ddgi_shared.hh"
+#include "eevee_sync.hh"
 
 namespace blender {
 struct Mesh;
@@ -29,51 +33,140 @@ struct Material;
 
 namespace blender::eevee {
 
+class LightModule;
+class Instance;
+
 using namespace draw;
 
 using DDGIInstanceBuf = draw::StorageVectorBuffer<uint4, 64>;
 using DDGIMaterialBuf = draw::StorageVectorBuffer<DDGIMaterial, 64>;
-using DDGITriNormalBuf = draw::StorageVectorBuffer<float4, 1024>;
+using DDGITriNormalBuf = draw::StorageVectorBuffer<uint4, 1024>;
 using DDGILightBuf = draw::StorageVectorBuffer<DDGILight, 32>;
+using DDGIProcGoboBuf = draw::StorageVectorBuffer<DDGIProcGoboParams, 16>;
+using DDGIInstOverrideMaskBuf = draw::StorageVectorBuffer<uint2, 64>;
 
-class DDGIRayTraceBackend {
+class RTSceneModule {
  private:
+  struct TextureCache;
+  std::unique_ptr<TextureCache> textures_;
+  void sync_textures(bool mesh_dirty);
+  void prepare_textures();
+  Instance &inst_;
+  bool enabled_ = false;
+  bool proc_gobo_dirty_ = false;
+  Texture proc_cookie_tx_ = {"rt_scene_proc_cookie_tx"};
+  Texture dummy_white_cookie_tx_ = {"rt_scene_dummy_white_cookie_tx"};
+  PassSimple gobo_bake_ps_ = {"RTScene.GoboBake"};
+
+  /* Object-linked material slots may filter different faces of the same evaluated mesh.
+   * Empty masks share the ordinary unfiltered BLAS. Compare the complete mask on hash ties. */
+  struct MeshKey {
+    const Mesh *mesh;
+    uint session_uid;
+    std::string volume_slots;
+
+    uint64_t hash() const
+    {
+      return get_default_hash(mesh, session_uid, volume_slots);
+    }
+
+    bool operator==(const MeshKey &other) const = default;
+  };
+
   struct MeshBLASCache {
     gpu::VertBufPtr vert_buf;
     gpu::IndexBufPtr index_buf;
     gpu::BottomLevelASPtr blas;
-    Vector<float4> tri_normals;
+    Vector<uint> geometric_normals;
+    Vector<int> source_tri_indices;
     int vert_count = 0;
+    int raw_tri_count = 0;
     int tri_count = 0;
+    uint64_t pos_hash = 0;
+    uint64_t version = 0;
     int tri_offset = -1;
   };
 
-  Map<const Mesh *, std::unique_ptr<MeshBLASCache>> blas_cache_;
+  struct PendingMeshInfo {
+    bool recalc_geom = false;
+  };
+
+  struct InstanceRecord {
+    const Object *ob = nullptr;
+    MeshKey key = {};
+    const MeshBLASCache *blas_cache = nullptr;
+    uint64_t blas_version = 0;
+    float4x4 transform = float4x4::identity();
+    uint32_t material_offset = 0;
+    uint32_t material_count = 1;
+    uint32_t neg_scale = 0;
+
+    bool geometry_matches(const InstanceRecord &other) const
+    {
+      return blas_version == other.blas_version && transform == other.transform &&
+             neg_scale == other.neg_scale;
+    }
+  };
+
+  struct PendingLight {
+    const Object *ob = nullptr;
+    ObjectKey key = {};
+    float4x4 object_to_world = float4x4::identity();
+  };
+
+  Map<MeshKey, std::unique_ptr<MeshBLASCache>> blas_cache_;
   gpu::TopLevelASPtr tlas_;
+  uint64_t next_blas_version_ = 1;
+
+  Vector<InstanceRecord> pending_instances_;
+  Vector<InstanceRecord> prev_instances_;
+  Map<MeshKey, PendingMeshInfo> pending_meshes_;
+  Vector<PendingLight> pending_lights_;
 
   DDGIInstanceBuf instance_buf_ = {"DDGIInstanceBuf"};
   DDGIMaterialBuf material_buf_ = {"DDGIMaterialBuf"};
-  Map<const Material *, DDGIMaterial> material_cache_;
+  Map<const blender::Material *, DDGIMaterial> material_cache_;
+  Map<const blender::Material *, bool> volume_material_cache_;
   DDGITriNormalBuf tri_normal_buf_ = {"DDGITriNormalBuf"};
   DDGILightBuf light_buf_ = {"DDGILightBuf"};
+  DDGIProcGoboBuf proc_gobo_buf_ = {"DDGIProcGoboBuf"};
+  DDGIInstOverrideMaskBuf inst_override_mask_buf_ = {"DDGIInstOverrideMaskBuf"};
+  Vector<DDGILight> previous_lights_;
+  Vector<DDGIProcGoboParams> previous_proc_gobos_;
+  uint64_t previous_cookie_signature_ = 0;
+  uint64_t previous_emissive_signature_ = 0;
 
   int instance_count_ = 0;
   int light_count_ = 0;
+  int proc_gobo_count_ = 0;
   bool tlas_valid_ = false;
 
-  static DDGIMaterial extract_simple_material(const Material *material);
-  MeshBLASCache *get_or_build_blas(const Mesh *mesh);
+  static uint64_t compute_position_fingerprint(Span<float3> positions);
+  static bool is_volume_only_material(const blender::Material *material);
+  static DDGIMaterial extract_simple_material(const blender::Material *material,
+                                              float4 *raw = nullptr);
+  MeshBLASCache *get_or_build_blas(const MeshKey &key, const PendingMeshInfo &info);
+
+  void sync_mesh_object(const Object *ob, const float4x4 &object_to_world);
+  void sync_light_object(const Object *ob, const ObjectKey &key, const float4x4 &object_to_world);
 
  public:
-  DDGIRayTraceBackend() = default;
-  ~DDGIRayTraceBackend() = default;
+  struct Changes {
+    bool lights = false;
+    bool irradiance_reset = false;
+  };
 
+  explicit RTSceneModule(Instance &inst);
+  ~RTSceneModule();
+  bool textures_ready() const;
+  void bind_textures(PassSimple &pass);
   static bool is_supported();
-
-  void begin_sync();
-  void sync_mesh_object(const Object *ob, const float4x4 &object_to_world);
-  void sync_light_object(const Object *ob, const float4x4 &object_to_world);
-  void end_sync();
+  void begin_sync(bool requested);
+  void sync_object(const ObjectRef &ob_ref);
+  Changes end_sync(const float4x4 *volume_transform);
+  /** Submit at most once before consumers read the procedural light cookies. */
+  void prepare(View &view);
+  void bind_resources(PassSimple &pass);
 
   bool is_valid() const
   {
@@ -95,6 +188,11 @@ class DDGIRayTraceBackend {
     return light_count_;
   }
 
+  int proc_gobo_count() const
+  {
+    return proc_gobo_count_;
+  }
+
   DDGIInstanceBuf &instance_buf()
   {
     return instance_buf_;
@@ -113,6 +211,16 @@ class DDGIRayTraceBackend {
   DDGILightBuf &light_buf()
   {
     return light_buf_;
+  }
+
+  DDGIProcGoboBuf &proc_gobo_buf()
+  {
+    return proc_gobo_buf_;
+  }
+
+  DDGIInstOverrideMaskBuf &inst_override_mask_buf()
+  {
+    return inst_override_mask_buf_;
   }
 };
 

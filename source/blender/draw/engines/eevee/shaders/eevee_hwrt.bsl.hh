@@ -1,0 +1,332 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+#pragma once
+
+#include "draw_view.bsl.hh"
+#include "eevee_closure.bsl.hh"
+#include "eevee_colorspace_lib.bsl.hh"
+#include "eevee_gbuffer_read.bsl.hh"
+#include "eevee_lightprobe.bsl.hh"
+#include "eevee_reverse_z_lib.bsl.hh"
+#include "eevee_rt_shading_lib.bsl.hh"
+#include "eevee_uniform.bsl.hh"
+
+namespace eevee::hwrt {
+
+/* The first three words are a DispatchCommand. Word 3 stores the exact live count.
+ * The host clears all four before the producer and checks the single-axis limit. */
+struct Compact {
+  [[storage(5, read)]] const uint (&tiles_coord_buf)[];
+  [[storage(7, write)]] uint (&pixel_buf)[];
+  [[storage(9, read_write)]] uint (&out_cmd)[];
+  [[image(1, read, RAYTRACE_RAYTIME_FORMAT)]] const image2D ray_time_img;
+  [[shared]] uint count;
+  [[shared]] uint base_index;
+};
+
+[[compute, local_size(64, 1, 1)]]
+void compact([[resource_table]] Compact &srt,
+             [[work_group_id]] const uint3 group_id,
+             [[local_invocation_index]] const uint lane)
+{
+  uint2 tile = unpackUvec2x16(srt.tiles_coord_buf[group_id.x]);
+  int2 px = int2(tile * 8u + uint2(lane % 8u, lane / 8u));
+  int2 size = imageSize(srt.ray_time_img).xy;
+  if (lane == 0u) {
+    srt.count = 0u;
+  }
+  barrier();
+  bool active_ray = all(lessThan(px, size)) && imageLoad(srt.ray_time_img, px).r < 0.0f;
+  uint rank = 0u;
+  if (active_ray) {
+    rank = atomicAdd(srt.count, 1u);
+  }
+  barrier();
+  if (lane == 0u && srt.count > 0u) {
+    srt.base_index = atomicAdd(srt.out_cmd[3], srt.count);
+    atomicMax(srt.out_cmd[0], (srt.base_index + srt.count + 63u) / 64u);
+    if (srt.base_index == 0u) {
+      atomicExchange(srt.out_cmd[1], 1u);
+      atomicExchange(srt.out_cmd[2], 1u);
+    }
+  }
+  barrier();
+  if (active_ray) {
+    srt.pixel_buf[srt.base_index + rank] = uint(px.y * size.x + px.x);
+  }
+}
+
+struct Trace {
+  [[specialization_constant(false)]] bool second;
+  [[storage(5, read)]] const uint (&tiles_coord_buf)[];
+  [[storage(7, read)]] const uint (&pixel_buf)[];
+  [[storage(8, read_write)]] uint4 (&bounce_buf)[];
+  [[storage(9, read_write)]] uint (&out_cmd)[];
+  [[storage(10, read)]] const uint (&in_cmd)[];
+  [[storage(11, read)]] const uint4 (&hit_uv)[];
+  [[storage(12, read)]] const float4 (&hit_params)[];
+  [[sampler(2)]] sampler2DArray hit_repeat_tx;
+  [[sampler(3)]] sampler2DArray hit_clamp_tx;
+  [[sampler(1)]] sampler2DDepth depth_tx;
+  [[image(0, read, SFLOAT_16_16_16_16)]] const image2D ray_data_img;
+  [[image(1, read_write, RAYTRACE_RAYTIME_FORMAT)]] image2D ray_time_img;
+  [[image(2, read_write, RAYTRACE_RADIANCE_FORMAT)]] image2D ray_radiance_img;
+};
+
+/* The two sampler states share the same array. Use the hardware repeat path for
+ * seamless interpolation across integer UVs. Extend, Clip and Mirror clamp at edges. */
+float3 sample_channel(const Trace &srt, uint base, int c, float layer, float2 uv, float lod)
+{
+  float4 u = srt.hit_params[base + 4u + 2u * uint(c)];
+  float4 v = srt.hit_params[base + 5u + 2u * uint(c)];
+  float2 st = float2(dot(u.xyz, float3(uv, 1.0f)), dot(v.xyz, float3(uv, 1.0f)));
+  int flags = int(u.w);
+  int extend = flags & 3;
+  int channel = (flags >> 2) & 7;
+  if (extend == 2 && (any(lessThan(st, float2(0.0f))) || any(greaterThan(st, float2(1.0f))))) {
+    return float3(0.0f);
+  }
+  if (extend == 3) {
+    st = 1.0f - abs(fract(st * 0.5f) * 2.0f - 1.0f);
+  }
+  float level = clamp(lod + v.w, 0.0f, 8.0f);
+  if ((flags & 32) != 0) {
+    level = floor(level + 0.5f);
+    float dim = exp2(8.0f - level);
+    st = (floor(st * dim) + 0.5f) / dim;
+  }
+  float4 color = extend == 0 ? textureLod(srt.hit_repeat_tx, float3(st, layer), level) :
+                               textureLod(srt.hit_clamp_tx, float3(st, layer), level);
+  return (channel == 0 ? color.rgb : float3(color[clamp(channel - 1, 0, 3)])) *
+         srt.hit_params[base + 2u][c];
+}
+
+DDGIMaterial sample_material(const Trace &srt,
+                             DDGIMaterial mat,
+                             uint slot,
+                             uint triangle,
+                             float2 bary,
+                             float area_inv,
+                             float footprint)
+{
+  uint base = slot * 12u;
+  float4 layers = srt.hit_params[base + 3u];
+  if (all(lessThan(layers, float4(0.0f)))) {
+    return mat;
+  }
+  uint4 packed_uv = srt.hit_uv[triangle];
+  if (packed_uv.w == 0xffffffffu || !(area_inv > 1e-18f)) {
+    return mat;
+  }
+  float2 uv = unpackHalf2x16(packed_uv.x) * (1.0f - bary.x - bary.y) +
+              unpackHalf2x16(packed_uv.y) * bary.x + unpackHalf2x16(packed_uv.z) * bary.y;
+  float lod = log2(max(1e-8f, footprint * 256.0f)) +
+              0.5f * (uintBitsToFloat(packed_uv.w) + log2(area_inv));
+  if (layers.x >= 0.0f || layers.z >= 0.0f) {
+    float4 raw = srt.hit_params[base];
+    float4 dielectric = srt.hit_params[base + 1u];
+    float3 albedo = raw.rgb;
+    float metal = raw.w;
+    if (layers.x >= 0.0f) {
+      albedo = saturate(sample_channel(srt, base, 0, layers.x, uv, lod));
+    }
+    if (layers.z >= 0.0f) {
+      metal = saturate(dot(sample_channel(srt, base, 2, layers.z, uv, lod),
+                           float3(0.2126f, 0.7152f, 0.0722f)));
+    }
+    float3 f0 = saturate(mix(dielectric.rgb, albedo, metal));
+    mat.specular_f0_and_f90 = float4(f0, saturate(max(metal, 50.0f * max(f0.x, max(f0.y, f0.z)))));
+    mat.diffuse_and_roughness.rgb = albedo * (1.0f - metal) * dielectric.w;
+  }
+  if (layers.y >= 0.0f) {
+    mat.diffuse_and_roughness.w = saturate(dot(sample_channel(srt, base, 1, layers.y, uv, lod),
+                                               float3(0.2126f, 0.7152f, 0.0722f)));
+  }
+  if (layers.w >= 0.0f) {
+    mat.emissive.rgb = max(float3(0.0f), sample_channel(srt, base, 3, layers.w, uv, lod));
+  }
+  return mat;
+}
+
+
+[[compute, local_size(64, 1, 1)]]
+void trace([[resource_table]] Trace &srt,
+           [[resource_table]] const ddgi::RayTrace &scene,
+           [[resource_table]] const ddgi::DDGIResources &gi,
+           [[resource_table]] const LightprobeRenderData &probes,
+           [[resource_table]] const Uniform &uni,
+           [[resource_table]] const draw::View &views,
+           [[resource_table]] const gbuffer::Reader &reader,
+           [[work_group_id]] const uint3 group_id,
+           [[local_invocation_index]] const uint lane)
+{
+  const RayTraceData rt = uni.raytrace_buf;
+  int2 size = imageSize(srt.ray_time_img).xy;
+  uint idx = group_id.x * 64u + lane;
+  bool use_queue = (rt.hwrt_options & 1) != 0;
+  bool debug_hit = (rt.hwrt_options & 4) != 0;
+  float3 origin;
+  float3 direction;
+  float3 throughput = float3(1.0f);
+  float roughness;
+  float cone = 0.0f;
+  int2 px;
+  if (srt.second) {
+    if (idx >= min(srt.in_cmd[3], uint(rt.hwrt_queue_limit))) {
+      return;
+    }
+    uint4 a = srt.bounce_buf[2u * idx];
+    uint4 b = srt.bounce_buf[2u * idx + 1u];
+    origin = uintBitsToFloat(a.xyz);
+    direction = ddgi::oct_decode(unpackSnorm2x16(a.w));
+    px = int2(b.x % uint(size.x), b.x / uint(size.x));
+    float2 blue_roughness = unpackHalf2x16(b.z);
+    throughput = float3(unpackHalf2x16(b.y), blue_roughness.x);
+    roughness = blue_roughness.y;
+    cone = uintBitsToFloat(b.w);
+  }
+  else {
+    if (use_queue) {
+      if (idx >= srt.in_cmd[3]) {
+        return;
+      }
+      uint coord = srt.pixel_buf[idx];
+      px = int2(coord % uint(size.x), coord / uint(size.x));
+    }
+    else {
+      uint2 tile = unpackUvec2x16(srt.tiles_coord_buf[group_id.x]);
+      px = int2(tile * 8u + uint2(lane % 8u, lane / 8u));
+      if (any(greaterThanEqual(px, size)) || imageLoad(srt.ray_time_img, px).r >= 0.0f) {
+        return;
+      }
+    }
+    int2 full_px = px * rt.trace_pixel_scale + rt.trace_pixel_offset;
+    float depth = reverse_z::read(texelFetch(srt.depth_tx, full_px, 0).r);
+    float2 uv = (float2(full_px) + 0.5f) * rt.full_resolution_inv;
+    const ViewMatrices view = views.get(0);
+    origin = view.point_screen_to_world(float3(uv, depth));
+    direction = safe_normalize(imageLoadFast(srt.ray_data_img, px).xyz);
+    ClosureUndetermined cl = reader.read_bin(full_px, rt.closure_index);
+    roughness = closure_apparent_roughness_get(cl);
+    float bias = max(0.0005f, 0.00001f * length(origin));
+    origin += cl.N * bias;
+  }
+
+  rayQuery q;
+  rayQueryInitialize(q, scene.scene_as, gpu_RayFlagsOpaque, 0xFFu, origin, 0.0005f,
+                     direction, rt.hwrt_max_distance);
+  while (rayQueryProceed(q)) {
+  }
+  bool hit = rayQueryGetIntersectionType(q, true) != gpu_RayQueryCommittedIntersectionNone;
+  float distance_out = 10000.0f;
+  float3 radiance = float3(0.0f);
+  if (!hit) {
+    LightProbeSample sky = probes.load(float2(px), origin, direction, -direction);
+    radiance = probes.eval_direction(sky, origin, direction, roughness);
+  }
+  else {
+    distance_out = rayQueryGetIntersectionT(q, true);
+    uint inst_id = rayQueryGetIntersectionInstanceId(q, true);
+    uint prim_id = rayQueryGetIntersectionPrimitiveIndex(q, true);
+    uint4 instance = scene.instance_buf[min(inst_id, uint(rt.hwrt_instances - 1))];
+    uint4 tri = scene.tri_normal_buf[instance.x + prim_id];
+    DDGIMaterial mat = scene.material_buf[instance.y + min(tri.w & 65535u, instance.z - 1u)];
+    float2 bary = rayQueryGetIntersectionBarycentrics(q, true);
+    float3 local_n = ddgi::oct_decode(unpackSnorm2x16(tri.x)) * (1.0f - bary.x - bary.y) +
+                     ddgi::oct_decode(unpackSnorm2x16(tri.y)) * bary.x +
+                     ddgi::oct_decode(unpackSnorm2x16(tri.z)) * bary.y;
+    float4x3 inv = rayQueryGetIntersectionWorldToObject(q, true);
+    float3x3 normal_matrix = transpose(float3x3(inv[0], inv[1], inv[2]));
+    float3 area_normal = normal_matrix * ddgi::oct_decode(unpackSnorm4x8(tri.w).zw);
+    float3 Ng = safe_normalize(area_normal);
+    float3 N = safe_normalize(normal_matrix * local_n);
+    if (dot(Ng, direction) > 0.0f) {
+      Ng = -Ng;
+      N = -N;
+    }
+    float3 V = -direction;
+    N = safe_normalize(N + max(1e-4f - dot(N, V), 0.0f) * V);
+    float3 P = origin + direction * distance_out;
+    if ((rt.hwrt_options & 16) != 0) {
+      const ViewMatrices camera = views.get(0);
+      float pixel = 2.0f * rt.full_resolution_inv.x * float(rt.trace_pixel_scale) /
+                    max(abs(camera.winmat[0][0]), 1e-6f);
+      if (camera.is_perspective()) {
+        cone += pixel * (distance_out + (srt.second ? 0.0f :
+                              abs((camera.viewmat * float4(origin, 1.0f)).z)));
+      }
+      else if (!srt.second) {
+        cone = pixel;
+      }
+      cone += distance_out * min(roughness * roughness, 0.25f);
+      float inv_area = abs(dot(normal_matrix[0], cross(normal_matrix[1], normal_matrix[2]))) /
+                       max(length(area_normal), 1e-16f);
+      mat = sample_material(srt, mat, instance.y + min(tri.w & 65535u, instance.z - 1u),
+                            instance.x + prim_id, bary, inv_area, cone / max(dot(Ng, V), 0.1f));
+    }
+    float r = mat.diffuse_and_roughness.w;
+    float3 F = ddgi::reflection_fresnel(mat.specular_f0_and_f90, dot(N, V));
+    float3 diff = mat.diffuse_and_roughness.rgb * (1.0f - F);
+    uint seed = uint(rt.hwrt_sample) * 65537u + uint(rt.closure_index) * 131u +
+                (srt.second ? 8191u : 0u);
+    radiance = ddgi::eval_direct_lights(scene, rt.hwrt_lights, inst_id, P, N, Ng, V, diff,
+                                        mat.specular_f0_and_f90, r, uint3(uint2(px), seed),
+                                        rt.hwrt_shadow_samples);
+    radiance += mat.emissive.rgb;
+    LightProbeSample samp = probes.load(float2(px), P, Ng, V);
+    if (any(greaterThan(diff, float3(1e-5f)))) {
+      float3 indirect = samp.volume_irradiance.evaluate_lambert(N).rgb;
+      if (gi.is_enabled()) {
+        indirect += gi.sample_radiance(P, N, V, N, true, false).diffuse *
+                    gi.ddgi_data.intensity_and_bounce.x;
+      }
+      radiance += diff * indirect;
+    }
+    float3 R = bxdf_ggx_dominant_direction_reflection(N, V, r);
+    bool queued = false;
+    if (!srt.second && rt.hwrt_queue_limit > 0 && r < 0.25f &&
+        max(F.x, max(F.y, F.z)) > 0.15f && dot(R, Ng) > 0.0f) {
+      uint slot = atomicAdd(srt.out_cmd[3], 1u);
+      if (slot < uint(rt.hwrt_queue_limit)) {
+        float3 start = P + Ng * max(0.0005f, 0.00001f * length(P));
+        srt.bounce_buf[2u * slot] = uint4(floatBitsToUint(start), packSnorm2x16(ddgi::oct_encode(R)));
+        srt.bounce_buf[2u * slot + 1u] = uint4(uint(px.y * size.x + px.x),
+                                                packHalf2x16(F.xy), packHalf2x16(float2(F.z, r)), floatBitsToUint(cone));
+        if ((slot & 63u) == 0u) {
+          atomicMax(srt.out_cmd[0], slot / 64u + 1u);
+          if (slot == 0u) {
+            atomicExchange(srt.out_cmd[1], 1u);
+            atomicExchange(srt.out_cmd[2], 1u);
+          }
+        }
+        queued = true;
+      }
+    }
+    if (!queued) {
+      radiance += F * probes.eval_direction(samp, P, R, r);
+    }
+  }
+  if (srt.second) {
+    radiance = imageLoadFast(srt.ray_radiance_img, px).rgb + throughput * radiance;
+  }
+  else {
+    imageStoreFast(srt.ray_time_img, px, float4(distance_out));
+  }
+  if (any(isnan(radiance)) || any(isinf(radiance))) {
+    radiance = float3(0.0f);
+  }
+  radiance = colorspace::brightness_clamp_max(max(radiance, float3(0.0f)),
+                                             uni.uniform_buf.clamp.surface_indirect);
+  if (debug_hit) {
+    radiance = srt.second ? float3(3.0f, 0.65f, 0.02f) :
+                           (hit ? float3(0.02f, 2.0f, 0.1f) : float3(0.05f, 0.25f, 3.0f));
+  }
+  imageStoreFast(srt.ray_radiance_img, px, float4(radiance, 0.0f));
+}
+
+}  // namespace eevee::hwrt
+
+PipelineCompute eevee_hwrt_compact(eevee::hwrt::compact);
+PipelineCompute eevee_hwrt_trace(eevee::hwrt::trace);

@@ -1108,11 +1108,15 @@ static void convert_buffer(void *dst_memory,
       });
       break;
     }
-    case ConversionType::HALF_TO_FLOAT:
-      math::half_to_float_array(static_cast<const uint16_t *>(src_memory),
-                                static_cast<float *>(dst_memory),
-                                to_component_len(device_format) * buffer_size);
+    case ConversionType::HALF_TO_FLOAT: {
+      const int64_t count = to_component_len(device_format) * buffer_size;
+      threading::parallel_for(IndexRange(count), 256 * 1024, [&](const IndexRange range) {
+        math::half_to_float_array(static_cast<const uint16_t *>(src_memory) + range.start(),
+                                  static_cast<float *>(dst_memory) + range.start(),
+                                  range.size());
+      });
       break;
+    }
 
     case ConversionType::FLOAT_TO_B10F_G11F_R11F:
       convert_per_pixel<B10F_G11G_R11F, FLOAT3>(dst_memory, src_memory, buffer_size);

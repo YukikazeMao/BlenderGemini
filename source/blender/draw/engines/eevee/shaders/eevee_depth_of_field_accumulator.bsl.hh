@@ -178,6 +178,7 @@ struct Accumulator {
     float bubble_eff = dof_buf.bokeh_bubble * stylize_fade;
     float dirt_eff = dof_buf.bokeh_dirt_strength * stylize_fade;
 
+    float base_weight = w;
     if (outline_eff > 0.0f) {
       w *= dof_outline_rim_weight(sdf_comb,
                                   sdf_vig_outer,
@@ -186,13 +187,16 @@ struct Accumulator {
                                   dof_buf.bokeh_cats_eye_rim_mode,
                                   is_fg,
                                   dof_buf.bokeh_cats_eye_invert_fg,
-                                  0.22f,
+                                  dof_buf.bokeh_rim_width,
                                   outline_eff);
     }
 
     if (bubble_eff != 0.0f) {
-      w *= dof_bubble_weight(
-          saturate(length(k_eval)), bubble_eff, is_fg, dof_buf.bokeh_bubble_invert_fg);
+      w += base_weight * (dof_bubble_weight(sdf_main,
+                                            bubble_eff,
+                                            dof_buf.bokeh_bubble_width,
+                                            is_fg,
+                                            dof_buf.bokeh_bubble_invert_fg) - 1.0f);
     }
 
     if (dirt_eff > 0.0f) {
@@ -231,6 +235,7 @@ struct Accumulator {
     float energy_comp = dof_stylized_energy_compensation(dof_buf.bokeh_dirt_shape,
                                                          dirt_eff,
                                                          outline_eff,
+                                                         dof_buf.bokeh_rim_width,
                                                          dof_buf.bokeh_cats_eye,
                                                          dof_buf.bokeh_cats_eye_rim_mode,
                                                          dof_buf.bokeh_donut_radius,
@@ -326,6 +331,7 @@ struct Accumulator {
     }
 
     float w = coma_weight;
+    float base_weight = w;
     if (outline_eff > 0.0f) {
       w *= dof_outline_rim_weight(sdf_comb,
                                   sdf_vig_outer,
@@ -334,13 +340,16 @@ struct Accumulator {
                                   dof_buf.bokeh_cats_eye_rim_mode,
                                   is_fg,
                                   dof_buf.bokeh_cats_eye_invert_fg,
-                                  0.22f,
+                                  dof_buf.bokeh_rim_width,
                                   outline_eff);
     }
 
     if (bubble_eff != 0.0f) {
-      w *= dof_bubble_weight(
-          saturate(length(k_eval)), bubble_eff, is_fg, dof_buf.bokeh_bubble_invert_fg);
+      w += base_weight * (dof_bubble_weight(sdf_main,
+                                            bubble_eff,
+                                            dof_buf.bokeh_bubble_width,
+                                            is_fg,
+                                            dof_buf.bokeh_bubble_invert_fg) - 1.0f);
     }
 
     if (dirt_eff > 0.0f) {

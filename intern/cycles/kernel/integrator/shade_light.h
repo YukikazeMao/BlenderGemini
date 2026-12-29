@@ -58,7 +58,15 @@ ccl_device_inline ShaderEvalResult integrate_light_forward(
   if (eval_result == SHADER_EVAL_CACHE_MISS) {
     return SHADER_EVAL_CACHE_MISS;
   }
-  const float3 eval = shader_eval * light_eval.eval_fac;
+  float blocker_fac = 1.0f;
+  if (!(path_visibility & PATH_RAY_VISIBILITY_CAMERA)) {
+    const int receiver_obj = light_link_receiver_forward(kg, state);
+    blocker_fac = light_blocker_and_override_eval(kg, isect.prim, ray_P, receiver_obj);
+    if (blocker_fac <= 0.0f) {
+      return SHADER_EVAL_EMPTY;
+    }
+  }
+  const float3 eval = shader_eval * (light_eval.eval_fac * blocker_fac);
   if (is_zero(eval)) {
     return SHADER_EVAL_EMPTY;
   }

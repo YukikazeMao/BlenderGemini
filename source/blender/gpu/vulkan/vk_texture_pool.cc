@@ -415,16 +415,40 @@ Texture *VKTexturePool::acquire_texture_impl(int3 extent,
   /* Info object describing the VkImage and its backing allocation. */
   VKImageInfo image_info = {.create_info = create_info};
 
-  /* Find a compatible segment of allocated memory. */
-  for (AllocationHandle allocation_handle : allocations_) {
-    std::optional<VKMemorySegment> segment_opt = allocation_handle.acquire(requirements);
-    if (segment_opt) {
-      image_info.allocation = allocation_handle.allocation;
-      image_info.segment = segment_opt.value();
-      allocation_handle.unused_cycles_count = 0;
-      allocations_.add_overwrite(allocation_handle);
+  /* Avoid copying each allocation's segment list just to test it. For background
+   * renders prefer the tightest fit, leaving large spans available for full-size
+   * targets. Use the same first compatible segment as AllocationHandle::acquire. */
+  const AllocationHandle *candidate = nullptr;
+  VkDeviceSize best_size = UINT64_MAX;
+  for (const AllocationHandle &handle : allocations_) {
+    const uint32_t type = handle.allocation_info.memoryType;
+    if (type != 0 && !(requirements.memoryTypeBits & (1u << type))) {
+      continue;
+    }
+    for (const VKMemorySegment &segment : handle.segments) {
+      if (segment.size < requirements.size) {
+        continue;
+      }
+      const VkDeviceSize aligned = ceil_to_multiple_ul(segment.offset, requirements.alignment);
+      if (aligned - segment.offset > segment.size - requirements.size) {
+        continue;
+      }
+      if (segment.size < best_size) {
+        candidate = &handle;
+        best_size = segment.size;
+      }
       break;
     }
+    if (candidate && (!G.background || best_size == requirements.size)) {
+      break;
+    }
+  }
+  if (candidate) {
+    AllocationHandle handle = *candidate;
+    image_info.segment = handle.acquire(requirements).value();
+    image_info.allocation = handle.allocation;
+    handle.unused_cycles_count = 0;
+    allocations_.add_overwrite(handle);
   }
 
   /* If no compatible region was found, allocate new memory. */

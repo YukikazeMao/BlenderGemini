@@ -235,13 +235,31 @@ void Sampling::step()
     uint64_t leap = 13;
     uint3 primes = {5, 7, 11};
     BLI_halton_3d(primes, offset, sample_raytrace * leap + 1, r);
-    data_.dimensions[SAMPLING_SHADOW_U] = r[0];
-    data_.dimensions[SAMPLING_SHADOW_V] = r[1];
-    data_.dimensions[SAMPLING_SHADOW_W] = r[2];
-    /* TODO de-correlate. */
     data_.dimensions[SAMPLING_RAYTRACE_U] = r[0];
     data_.dimensions[SAMPLING_RAYTRACE_V] = r[1];
     data_.dimensions[SAMPLING_RAYTRACE_W] = r[2];
+
+    /* The first four leaped base-7 samples cluster around the angular seam. With
+     * one shadow ray and a short accumulation, take the bit-reversed prefix of
+     * eight samples to cover opposite sectors early. Keep longer sequences intact. */
+    if (sample_count_ <= 4 && inst_.scene->eevee.shadow_ray_count == 1 &&
+        (sample_raytrace == 1 || sample_raytrace == 3))
+    {
+      offset = double3(0.0);
+      BLI_halton_3d(primes, offset, (sample_raytrace + 3) * leap + 1, r);
+    }
+    /* Rotate the whole disk by fractions of one sector. The first two and
+     * four samples interleave the ray sets, even for an even ray count. */
+    const int rays = inst_.scene->eevee.shadow_ray_count;
+    if (sample_count_ <= 4 && rays > 1 &&
+        (inst_.scene->eevee.shadow_filter_flags & SCE_EEVEE_SHADOW_POISSON))
+    {
+      constexpr double rotation[4] = {0.0, 0.5, 0.25, 0.75};
+      r[1] = (1.0 / 7.0) + rotation[sample_raytrace % 4] / double(rays);
+    }
+    data_.dimensions[SAMPLING_SHADOW_U] = r[0];
+    data_.dimensions[SAMPLING_SHADOW_V] = r[1];
+    data_.dimensions[SAMPLING_SHADOW_W] = r[2];
   }
   {
     double3 r, offset = {0, 0, 0};

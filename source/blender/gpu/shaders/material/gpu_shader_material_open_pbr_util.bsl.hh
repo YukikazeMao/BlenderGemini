@@ -96,6 +96,7 @@ struct Transmission {
 };
 
 struct Subsurface {
+  float rt_thickness_mode;
   packed_float3 tint;
   float anisotropy;
   packed_float3 radius;
@@ -281,6 +282,7 @@ float3 openpbr_eval_subsurface(KernelGlobals &kg,
     ClosureSubsurface sss_data;
     sss_data.N = N;
     sss_data.sss_radius = subsurface.radius;
+    sss_data.rt_thickness_mode = subsurface.rt_thickness_mode;
     sss_data.color = subsurface.weight * weight * subsurface.tint;
     closure_eval(kg, sd, sss_data);
   }
