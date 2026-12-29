@@ -240,7 +240,7 @@ void PortalModule::set_view(const draw::View & /*main_view*/, int2 main_view_ext
 
   const int2 extent = math::max(int2(1), math::min(main_view_extent, int2(1024)));
   const int layer_count = int(portals_.size());
-  const int max_bounces = math::clamp(inst_.scene->eevee.portal_max_bounces, 1, 8);
+  const int max_bounces = math::clamp(inst_.settings().portal_max_bounces, 1, 8);
   const gpu::TextureFormat depth_format = gpu::TextureFormat::SFLOAT_32_DEPTH;
 
   inst_.render_buffers.acquire(extent, depth_format);

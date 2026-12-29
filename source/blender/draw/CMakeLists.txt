@@ -102,6 +102,7 @@ set(SRC
   engines/eevee/eevee_cycles_dof.cc
   engines/eevee/eevee_depth_of_field.cc
   engines/eevee/eevee_engine.cc
+  engines/eevee_hwrt/hwrt_engine.cc
   engines/eevee/eevee_film.cc
   engines/eevee/eevee_oidn.cc
   engines/eevee/eevee_hizbuffer.cc
@@ -215,6 +216,7 @@ set(SRC
   engines/eevee/eevee_cryptomatte.hh
   engines/eevee/eevee_depth_of_field.hh
   engines/eevee/eevee_engine.h
+  engines/eevee_hwrt/hwrt_engine.hh
   engines/eevee/eevee_film.hh
   engines/eevee/eevee_gbuffer.hh
   engines/eevee/eevee_hizbuffer.hh

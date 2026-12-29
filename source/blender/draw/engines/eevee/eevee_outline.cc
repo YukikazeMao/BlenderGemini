@@ -31,7 +31,7 @@ void OutlineModule::begin_sync()
 
 void OutlineModule::sync_object(Object *ob, ResourceHandleRange res_handle)
 {
-  if ((inst_.scene->eevee.flag & SCE_EEVEE_OUTLINE_ENABLED) == 0) {
+  if ((inst_.settings().flag & SCE_EEVEE_OUTLINE_ENABLED) == 0) {
     return;
   }
   if ((ob->base_flag & BASE_HOLDOUT) || (ob->visibility_flag & OB_HOLDOUT)) {
@@ -49,7 +49,7 @@ void OutlineModule::sync_object(Object *ob, ResourceHandleRange res_handle)
 void OutlineModule::sync()
 {
   const bool previous_enabled = enabled_;
-  const bool scene_outline_enabled = (inst_.scene->eevee.flag & SCE_EEVEE_OUTLINE_ENABLED) != 0;
+  const bool scene_outline_enabled = (inst_.settings().flag & SCE_EEVEE_OUTLINE_ENABLED) != 0;
   enabled_ = scene_outline_enabled && has_outline_materials_ &&
              (GPU_max_images() > OUTLINE_INFO_SLOT);
 

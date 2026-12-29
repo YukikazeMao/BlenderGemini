@@ -63,7 +63,7 @@ static uint2 random_in_tile(uint sample_id, uint tile_size)
 
 void RayTraceModule::init()
 {
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
 
   ray_tracing_options_ = sce_eevee.ray_tracing_options;
   if ((sce_eevee.flag & SCE_EEVEE_FAST_GI_ENABLED) == 0) {
@@ -509,7 +509,7 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
 
   const int resolution_scale = max_ii(1, power_of_2_max_i(options.resolution_scale));
   const int fast_gi_resolution_scale = max_ii(
-      1, power_of_2_max_i(inst_.scene->eevee.fast_gi_resolution));
+      1, power_of_2_max_i(inst_.settings().fast_gi_resolution));
 
   const int2 group_size(RAYTRACE_GROUP_SIZE);
   const int2 extent = inst_.film.render_extent_get();

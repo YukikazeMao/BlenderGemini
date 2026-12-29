@@ -30,7 +30,7 @@ void SubsurfaceModule::end_sync()
    * harmonics or rays before SSS evaluation. */
   use_split_radiance_ = inst_.uniform_data.data.clamp.direct_scale != 1.0f ||
                         inst_.uniform_data.data.clamp.indirect_scale != 1.0f ||
-                        inst_.scene->eevee.clamp_surface_direct != 0.0f;
+                        inst_.settings().clamp_surface_direct != 0.0f;
 
   {
     gpu::Shader *sh = inst_.shaders.static_shader_get(SUBSURFACE_SETUP);

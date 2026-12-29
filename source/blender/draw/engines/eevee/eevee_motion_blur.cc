@@ -40,7 +40,7 @@ void MotionBlurModule::init()
   }
 
   /* Take into account the steps needed for fx motion blur. */
-  int steps_count = max_ii(1, scene->eevee.motion_blur_steps) * 2 + 1;
+  int steps_count = max_ii(1, inst_.settings().motion_blur_steps) * 2 + 1;
 
   time_steps_.resize(steps_count);
 
@@ -50,7 +50,7 @@ void MotionBlurModule::init()
   shutter_position_ = scene->r.motion_blur_position;
   shutter_time_ = scene->r.motion_blur_shutter;
 
-  data_.depth_scale = scene->eevee.motion_blur_depth_scale;
+  data_.depth_scale = inst_.settings().motion_blur_depth_scale;
   motion_blur_fx_enabled_ = true; /* TODO(fclem): UI option. */
 
   /* Viewport stops here. We only do Post-FX motion blur. */

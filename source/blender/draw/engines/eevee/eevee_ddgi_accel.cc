@@ -635,7 +635,7 @@ void RTSceneModule::begin_sync(const bool requested)
   pending_meshes_.clear();
   pending_lights_.clear();
   if (enabled_ && inst_.raytracing.wants_hwrt()) {
-    const bool use_images = (inst_.scene->eevee.ray_tracing_options.flag &
+    const bool use_images = (inst_.settings().ray_tracing_options.flag &
                              RAYTRACE_EEVEE_HWRT_TEXTURES) != 0;
     if (textures_ && textures_->enabled != use_images) {
       textures_.reset();

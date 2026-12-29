@@ -17,7 +17,7 @@ namespace blender::eevee {
 
 int SphereProbeModule::probe_render_extent() const
 {
-  return instance_.scene->eevee.gi_cubemap_resolution / 2;
+  return instance_.settings().gi_cubemap_resolution / 2;
 }
 
 void SphereProbeModule::init()

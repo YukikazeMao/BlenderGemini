@@ -53,13 +53,13 @@ float4 DDGIModule::random_unit_quaternion(int frame_index)
 void DDGIModule::init()
 {
   ensure_dummy_textures();
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
 
   /* Respect panoramic camera raytracing disablement & hardware ray query capability. */
   const bool is_panoramic = inst_.camera.is_panoramic();
-  enabled_ = (sce_eevee.ddgi_flags & SCE_EEVEE_DDGI_ENABLED) != 0 &&
+  enabled_ = !inst_.is_hwrt_engine && (sce_eevee.ddgi_flags & SCE_EEVEE_DDGI_ENABLED) != 0 &&
              RTSceneModule::is_supported() && !is_panoramic;
-  debug_probes_ = (sce_eevee.ddgi_flags & SCE_EEVEE_DDGI_DEBUG_PROBES) != 0;
+  debug_probes_ = !inst_.is_hwrt_engine && (sce_eevee.ddgi_flags & SCE_EEVEE_DDGI_DEBUG_PROBES) != 0;
 
   rays_per_probe_ = std::clamp(sce_eevee.ddgi_rays_per_probe, 32, 256);
 }
@@ -303,7 +303,7 @@ bool DDGIModule::ensure_atlas_textures()
 
 DDGIVolumeData DDGIModule::volume_data() const
 {
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
 
   /* Volume local space spans [-1, 1]^3 matching Blender LightProbe box transform. */
   const float3 local_origin(-1.0f, -1.0f, -1.0f);

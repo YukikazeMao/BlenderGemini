@@ -15,6 +15,7 @@ from bl_ui.space_view3d import (
     VIEW3D_PT_shading_cavity,
 )
 from bl_ui.utils import PresetPanel
+from bl_ui.properties_render_hwrt import raster_settings
 
 
 class RenderButtonsPanel:
@@ -406,7 +407,7 @@ class RENDER_PT_eevee_motion_blur(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         scene = context.scene
         props = scene.render
-        eevee_props = scene.eevee
+        eevee_props = raster_settings(scene)
 
         layout.active = props.use_motion_blur
         col = layout.column()
@@ -461,7 +462,7 @@ class RENDER_PT_eevee_depth_of_field(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column()
         col.prop(props, "bokeh_max_size")
@@ -494,7 +495,7 @@ class RENDER_PT_eevee_volumes(RenderButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column(align=True)
         col.prop(props, "volumetric_tile_size", text="Resolution")
@@ -517,12 +518,12 @@ class RENDER_PT_eevee_volumes_range(RenderButtonsPanel, Panel):
 
     def draw_header(self, context):
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
         self.layout.prop(props, "use_volume_custom_range", text="")
 
     def draw(self, context):
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         layout = self.layout
         layout.active = props.use_volume_custom_range
@@ -551,15 +552,17 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
         return (context.engine in cls.COMPAT_ENGINES)
 
     def draw_header(self, context):
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         self.layout.prop(props, "use_raytracing", text="")
 
     def draw_header_preset(self, _context):
-        RENDER_PT_eevee_raytracing_presets.draw_panel_header(self.layout)
+        # Legacy preset scripts address scene.eevee directly.
+        if _context.engine != 'BLENDER_EEVEE_HWRT':
+            RENDER_PT_eevee_raytracing_presets.draw_panel_header(self.layout)
 
     def draw(self, context):
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         layout = self.layout
         layout.active = props.use_raytracing
@@ -569,7 +572,7 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
         col = layout.column()
         col.prop(props, "ray_tracing_method", text="Method")
 
-        options = context.scene.eevee.ray_tracing_options
+        options = raster_settings(context.scene).ray_tracing_options
 
         col.prop(options, "resolution_scale")
         if props.ray_tracing_method in {'HYBRID', 'HARDWARE'}:
@@ -578,7 +581,10 @@ class RENDER_PT_eevee_raytracing(RenderButtonsPanel, Panel):
                 col.prop(options, "hwrt_" + key)
             import gpu
             if gpu.platform.backend_type_get() != 'VULKAN':
-                col.label(text="Using Screen on this backend", icon='INFO')
+                if context.engine == 'BLENDER_EEVEE_HWRT':
+                    col.label(text="Vulkan hardware ray queries required", icon='ERROR')
+                else:
+                    col.label(text="Using Screen on this backend", icon='INFO')
 
 
 class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
@@ -593,16 +599,16 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
 
     def draw(self, context):
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         layout = self.layout
         layout.active = props.use_raytracing
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        props = context.scene.eevee.ray_tracing_options
+        props = raster_settings(context.scene).ray_tracing_options
 
-        use_screen_trace = (context.scene.eevee.ray_tracing_method != 'PROBE')
+        use_screen_trace = (raster_settings(context.scene).ray_tracing_method != 'PROBE')
 
         col = layout.column()
         sub = col.column(align=False)
@@ -613,7 +619,7 @@ class RENDER_PT_eevee_screen_trace(RenderButtonsPanel, Panel):
         col = col.column(align=False, heading="Backface")
         row = col.row(align=True)
         sub = row.row(align=True)
-        sub.active = use_screen_trace or context.scene.eevee.use_fast_gi
+        sub.active = use_screen_trace or raster_settings(context.scene).use_fast_gi
         sub.prop(props, "use_backface_hit", text="")
         sub = sub.row(align=True)
         sub.active = props.use_backface_hit
@@ -631,14 +637,14 @@ class RENDER_PT_eevee_gi_approximation(RenderButtonsPanel, Panel):
         return (context.engine in cls.COMPAT_ENGINES)
 
     def draw_header(self, context):
-        self.layout.active = context.scene.eevee.use_raytracing
-        props = context.scene.eevee
+        self.layout.active = raster_settings(context.scene).use_raytracing
+        props = raster_settings(context.scene)
         self.layout.prop(props, "use_fast_gi", text="")
 
     def draw(self, context):
         scene = context.scene
-        props = scene.eevee
-        options = scene.eevee.ray_tracing_options
+        props = raster_settings(scene)
+        options = raster_settings(scene).ray_tracing_options
 
         layout = self.layout
         layout.use_property_split = True
@@ -673,7 +679,7 @@ class RENDER_PT_eevee_outline(RenderButtonsPanel, Panel):
     COMPAT_ENGINES = {'BLENDER_EEVEE'}
 
     def draw_header(self, context):
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         self.layout.prop(props, "use_outline", text="")
 
     def draw(self, context):
@@ -694,7 +700,7 @@ class RENDER_PT_eevee_portal(RenderButtonsPanel, Panel):
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         col = layout.column()
         col.prop(props, "portal_max_bounces", text="画中画嵌套次数")
 
@@ -710,19 +716,19 @@ class RENDER_PT_eevee_denoise(RenderButtonsPanel, Panel):
         return (context.engine in cls.COMPAT_ENGINES)
 
     def draw_header(self, context):
-        self.layout.active = context.scene.eevee.use_raytracing
-        props = context.scene.eevee.ray_tracing_options
+        self.layout.active = raster_settings(context.scene).use_raytracing
+        props = raster_settings(context.scene).ray_tracing_options
         self.layout.prop(props, "use_denoise", text="")
 
     def draw(self, context):
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         layout = self.layout
         layout.active = props.use_raytracing
         layout.use_property_split = True
         layout.use_property_decorate = False
-        props = context.scene.eevee.ray_tracing_options
+        props = raster_settings(context.scene).ray_tracing_options
 
         col = layout.column(align=True)
 
@@ -749,7 +755,7 @@ class RENDER_PT_eevee_ddgi(RenderButtonsPanel, Panel):
         return (context.engine in cls.COMPAT_ENGINES)
 
     def draw_header(self, context):
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         self.layout.prop(props, "use_ddgi", text="")
 
     def draw(self, context):
@@ -757,7 +763,7 @@ class RENDER_PT_eevee_ddgi(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         layout.active = props.use_ddgi
 
         col = layout.column()
@@ -787,7 +793,7 @@ class RENDER_PT_eevee_vbao(RenderButtonsPanel, Panel):
         return (context.engine in cls.COMPAT_ENGINES)
 
     def draw_header(self, context):
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         self.layout.prop(props, "use_vbao", text="")
 
     def draw(self, context):
@@ -795,7 +801,7 @@ class RENDER_PT_eevee_vbao(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         layout.active = props.use_vbao
 
         col = layout.column()
@@ -810,7 +816,8 @@ class RENDER_PT_eevee_vbao(RenderButtonsPanel, Panel):
         col.prop(props, "vbao_use_denoise", text="Denoise")
 
         col.separator()
-        col.prop(props, "vbao_ddgi_weight", text="DDGI Weight")
+        if context.engine == 'BLENDER_EEVEE':
+            col.prop(props, "vbao_ddgi_weight", text="DDGI Weight")
 
 
 class RENDER_PT_eevee_rt_thickness(RenderButtonsPanel, Panel):
@@ -823,7 +830,7 @@ class RENDER_PT_eevee_rt_thickness(RenderButtonsPanel, Panel):
         return (context.engine in cls.COMPAT_ENGINES)
 
     def draw_header(self, context):
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
         self.layout.prop(props, "use_rt_thickness", text="")
 
     def draw(self, context):
@@ -831,7 +838,7 @@ class RENDER_PT_eevee_rt_thickness(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
 
-        props = context.scene.eevee
+        props = raster_settings(context.scene)
 
         col = layout.column()
         col.label(text="[开发中待测试] 比例尺与原版 EEVEE 不同需缩小，多光源可能存在隐藏问题", icon='ERROR')
@@ -883,7 +890,7 @@ class RENDER_PT_eevee_clamping_surface(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column(align=True)
         col.prop(props, "clamp_surface_direct", text="Direct Light")
@@ -904,7 +911,7 @@ class RENDER_PT_eevee_clamping_volume(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column(align=True)
         col.prop(props, "clamp_volume_direct", text="Direct Light")
@@ -925,7 +932,7 @@ class RENDER_PT_eevee_light_paths_intensity(RenderButtonsPanel, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column(align=True)
         col.prop(props, "direct_light_intensity", text="Direct Light")
@@ -944,12 +951,12 @@ class RENDER_PT_eevee_sampling_shadows(RenderButtonsPanel, Panel):
 
     def draw_header(self, context):
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
         self.layout.prop(props, "use_shadows", text="")
 
     def draw(self, context):
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         layout = self.layout
         layout.active = props.use_shadows
@@ -1008,7 +1015,7 @@ class RENDER_PT_eevee_sampling_viewport(RenderButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column()
         col.prop(props, "taa_samples", text="Samples")
@@ -1037,7 +1044,7 @@ class RENDER_PT_eevee_sampling_render(RenderButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column(align=True)
         col.prop(props, "taa_render_samples", text="Samples")
@@ -1067,7 +1074,7 @@ class RENDER_PT_eevee_sampling_advanced(RenderButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column()
         col.prop(props, "light_threshold")
@@ -1088,7 +1095,7 @@ class RENDER_PT_eevee_film(RenderButtonsPanel, Panel):
 
         scene = context.scene
         rd = scene.render
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column()
         col.prop(rd, "filter_size")
@@ -1224,7 +1231,7 @@ class RENDER_PT_eevee_performance_memory(RenderButtonsPanel, Panel):
         layout.use_property_decorate = False
 
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         layout.prop(props, "shadow_pool_size", text="Shadow Pool")
         layout.prop(props, "gi_irradiance_pool_size", text="Light Probes Volume Pool")

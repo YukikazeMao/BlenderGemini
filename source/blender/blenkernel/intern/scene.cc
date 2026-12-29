@@ -180,6 +180,7 @@ static void scene_init_data(ID *id)
   CurveMapping *mblur_shutter_curve;
 
   INIT_DEFAULT_STRUCT_AFTER(scene, id);
+  scene->hwrt.raster.ray_tracing_method = RAYTRACE_EEVEE_METHOD_HARDWARE;
 
   STRNCPY(scene->r.bake.filepath, U.renderdir);
 
@@ -1372,6 +1373,14 @@ static void scene_blend_read_data(BlendDataReader *reader, ID *id)
 {
   Scene *sce = id_cast<Scene *>(id);
 
+  /* Files predating the independent engine have no HWRT block. Never use the
+   * user-edited EEVEE settings or rename an existing engine when loading them. */
+  if (sce->hwrt.schema == 0) {
+    const SceneHWRT defaults{};
+    sce->hwrt = dna::shallow_copy(defaults);
+    sce->hwrt.raster.ray_tracing_method = RAYTRACE_EEVEE_METHOD_HARDWARE;
+  }
+
   sce->depsgraph_hash = nullptr;
   sce->fps_info = nullptr;
 
@@ -1715,6 +1724,7 @@ int Scene::playback_end() const
 /** \} */
 
 const char *RE_engine_id_BLENDER_EEVEE = "BLENDER_EEVEE";
+const char *RE_engine_id_BLENDER_EEVEE_HWRT = "BLENDER_EEVEE_HWRT";
 const char *RE_engine_id_BLENDER_EEVEE_NEXT = "BLENDER_EEVEE_NEXT";
 const char *RE_engine_id_BLENDER_WORKBENCH = "BLENDER_WORKBENCH";
 const char *RE_engine_id_CYCLES = "CYCLES";
@@ -1912,6 +1922,7 @@ void BKE_scene_copy_data_eevee(Scene *sce_dst, const Scene *sce_src)
 {
   /* Copy eevee data between scenes. */
   sce_dst->eevee = dna::shallow_copy(sce_src->eevee);
+  sce_dst->hwrt = dna::shallow_copy(sce_src->hwrt);
 }
 
 Scene *BKE_scene_duplicate(Main *bmain,
@@ -3076,7 +3087,8 @@ bool BKE_scene_use_spherical_stereo(Scene *scene)
 
 bool BKE_scene_uses_blender_eevee(const Scene *scene)
 {
-  return STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE);
+  return STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE) ||
+         STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE_HWRT);
 }
 
 bool BKE_scene_uses_blender_workbench(const Scene *scene)

@@ -829,10 +829,10 @@ bool DeferredLayer::do_modify_radiance(const Instance &inst)
 
 static int diffuse_shadow_filters(const Instance &inst)
 {
-  if (!(inst.scene->eevee.flag & SCE_EEVEE_SHADOW_ENABLED)) {
+  if (!(inst.settings().flag & SCE_EEVEE_SHADOW_ENABLED)) {
     return 0;
   }
-  const int flags = inst.scene->eevee.shadow_filter_flags;
+  const int flags = inst.settings().shadow_filter_flags;
   int filters = flags & (SCE_EEVEE_SHADOW_BILATERAL | SCE_EEVEE_SHADOW_ATROUS);
   /* Film accumulates static and offline samples. Only reuse shadow history in
    * interactive views with a projection that supports reprojection. */
@@ -1130,8 +1130,8 @@ static void filter_diffuse_shadows(Instance &inst,
   const int pass_count = int(base_pass) + (atrous ? 2 : 0);
   constexpr auto format = gpu::TextureFormat::SFLOAT_16_16_16_16;
   constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
-  const int settings = flags | (inst.scene->eevee.shadow_ray_count << 8) |
-                       (inst.scene->eevee.shadow_step_count << 12);
+  const int settings = flags | (inst.settings().shadow_ray_count << 8) |
+                       (inst.settings().shadow_step_count << 12);
   bool valid = false;
   if (temporal) {
     bool resized = history.frames[0].ensure_2d_array(format, extent, 2, usage);

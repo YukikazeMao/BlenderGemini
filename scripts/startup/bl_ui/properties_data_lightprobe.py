@@ -135,6 +135,9 @@ class DATA_PT_lightprobe_eevee(DataButtonsPanel, Panel):
             col.prop(probe, "parallax_distance", text="Parallax")
             pass
         elif probe.type == 'DDGI':
+            if context.engine == 'BLENDER_EEVEE_HWRT':
+                layout.label(text="DDGI volume preserved for EEVEE", icon='INFO')
+                return
             col = layout.column()
             col.label(text="[开发中待测试] 仅参考漫反射和光泽间接光，金属等表面待开发", icon='INFO')
             col.prop(probe, "ddgi_resolution", text="Resolution")

@@ -94,7 +94,7 @@ RTThicknessModule::MeshBLASCache *RTThicknessModule::get_or_build_blas(const Mes
 
 void RTThicknessModule::init()
 {
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
   const bool new_global = (sce_eevee.rt_thickness_flags & SCE_EEVEE_RT_THICKNESS_ENABLED) != 0;
   const bool new_denoise = (sce_eevee.rt_thickness_flags & SCE_EEVEE_RT_THICKNESS_DENOISE) != 0;
   const bool new_debug = (sce_eevee.rt_thickness_flags & SCE_EEVEE_RT_THICKNESS_DEBUG) != 0;

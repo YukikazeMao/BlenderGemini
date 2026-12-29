@@ -561,7 +561,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     const int oidn_flag = inst_.is_viewport() ? SCE_EEVEE_OIDN_VIEWPORT : SCE_EEVEE_OIDN_RENDER;
     /* Skip the split and the extra buffers entirely for converged offline renders. */
     const bool live_view = inst_.is_viewport() && !inst_.is_viewport_image_render;
-    if ((scene.eevee.oidn_flags & oidn_flag) && data_.combined_id >= 0 &&
+    if ((inst_.settings().oidn_flags & oidn_flag) && data_.combined_id >= 0 &&
         is_valid_render_extent_ && (live_view || inst_.sampling.sample_count() < 64))
     {
       data_.oidn_id = data_.color_len;
@@ -623,7 +623,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
         depth_format,
         (enabled_passes_ & EEVEE_RENDER_PASS_DENOISING_DEPTH) ? data_.extent : int2(1));
 
-    const bool want_dlaa = ((scene.eevee.flag & SCE_EEVEE_DLAA_ENABLED) != 0) &&
+    const bool want_dlaa = ((inst_.settings().flag & SCE_EEVEE_DLAA_ENABLED) != 0) &&
                            !inst_.camera.is_panoramic() && is_valid_render_extent_ &&
                            (data_.combined_id != -1) && GPU_dlaa_is_supported();
     if (want_dlaa) {

@@ -7,6 +7,7 @@ from bpy.app.translations import contexts as i18n_contexts
 from bpy.types import Panel
 from rna_prop_ui import PropertyPanel
 from bl_ui.space_properties import PropertiesAnimationMixin
+from bl_ui.properties_render_hwrt import raster_settings
 
 
 class DataButtonsPanel:
@@ -211,7 +212,7 @@ class DATA_PT_EEVEE_light_shadow(DataButtonsPanel, Panel):
         layout = self.layout
         light = context.light
         layout.use_property_split = True
-        layout.active = context.scene.eevee.use_shadows and light.use_shadow
+        layout.active = raster_settings(context.scene).use_shadows and light.use_shadow
 
         col = layout.column(align=False, heading="Jitter")
         row = col.row(align=True)
@@ -250,7 +251,7 @@ class DATA_PT_EEVEE_light_shadow_focus(DataButtonsPanel, Panel):
         light = context.light
         layout = self.layout
         layout.use_property_split = True
-        layout.active = context.scene.eevee.use_shadows and light.use_shadow and light.use_shadow_focus
+        layout.active = raster_settings(context.scene).use_shadows and light.use_shadow and light.use_shadow_focus
         layout.prop(light, "shadow_focus_collection", text="目标集合")
         layout.prop(light, "shadow_focus_margin", text="额外边距")
         if light.shadow_focus_collection is None:

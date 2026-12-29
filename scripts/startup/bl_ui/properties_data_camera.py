@@ -22,7 +22,7 @@ class CameraButtonsPanel:
 
 
 def camera_dof_panorama_unsupported(context, cam):
-    return context.engine == 'BLENDER_EEVEE' and cam.type == 'PANO'
+    return context.engine in {'BLENDER_EEVEE', 'BLENDER_EEVEE_HWRT'} and cam.type == 'PANO'
 
 
 class CAMERA_PT_presets(PresetPanel, Panel):
@@ -114,7 +114,7 @@ class DATA_PT_lens(CameraButtonsPanel, Panel):
 
         elif cam.type == 'PANO':
             engine = context.engine
-            if engine in {'CYCLES', 'BLENDER_EEVEE'}:
+            if engine in {'CYCLES', 'BLENDER_EEVEE', 'BLENDER_EEVEE_HWRT'}:
                 col.prop(cam, "panorama_type")
                 if cam.panorama_type == 'FISHEYE_EQUIDISTANT':
                     col.prop(cam, "fisheye_fov")
@@ -145,7 +145,7 @@ class DATA_PT_lens(CameraButtonsPanel, Panel):
                     sub = col.column(align=True)
                     sub.prop(cam, "central_cylindrical_radius", text="Cylinder Radius")
 
-            elif engine in {'BLENDER_RENDER', 'BLENDER_EEVEE', 'BLENDER_WORKBENCH'}:
+            elif engine in {'BLENDER_RENDER', 'BLENDER_EEVEE', 'BLENDER_EEVEE_HWRT', 'BLENDER_WORKBENCH'}:
                 if cam.lens_unit == 'MILLIMETERS':
                     col.prop(cam, "lens")
                 elif cam.lens_unit == 'FOV':
@@ -177,7 +177,7 @@ class DATA_PT_lens(CameraButtonsPanel, Panel):
         sub.prop(cam, "clip_start", text="Clip Start")
         sub.prop(cam, "clip_end", text="End", text_ctxt=i18n_contexts.id_camera)
 
-        if cam.type == 'PERSP' and context.engine == 'BLENDER_EEVEE':
+        if cam.type == 'PERSP' and context.engine in {'BLENDER_EEVEE', 'BLENDER_EEVEE_HWRT'}:
             col.separator()
             col.prop(cam, "brown_conrady_enable", text="Brown-Conrady 镜头畸变")
             if cam.brown_conrady_enable:
@@ -324,7 +324,7 @@ class DATA_PT_camera_dof(CameraButtonsPanel, Panel):
             text="",
         ).prop_data_path = "scene.camera.data.dof.focus_distance"
 
-        if context.engine == 'BLENDER_EEVEE':
+        if context.engine in {'BLENDER_EEVEE', 'BLENDER_EEVEE_HWRT'}:
             col.prop(dof, "use_focus_range")
             sub = col.column()
             sub.active = dof.use_focus_range

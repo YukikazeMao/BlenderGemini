@@ -1322,14 +1322,23 @@ void rna_Scene_compositing_node_group_update(Main *bmain, Scene * /*scene*/, Poi
   }
 }
 
-static std::optional<std::string> rna_SceneEEVEE_path(const PointerRNA * /*ptr*/)
+static std::optional<std::string> rna_SceneHWRT_path(const PointerRNA * /*ptr*/)
 {
-  return "eevee";
+  return "hwrt";
 }
 
-static std::optional<std::string> rna_RaytraceEEVEE_path(const PointerRNA * /*ptr*/)
+static std::optional<std::string> rna_SceneEEVEE_path(const PointerRNA *ptr)
 {
-  return "eevee.ray_tracing_options";
+  const Scene *scene = reinterpret_cast<const Scene *>(ptr->owner_id);
+  return scene && ptr->data == &scene->hwrt.raster ? "hwrt.raster" : "eevee";
+}
+
+static std::optional<std::string> rna_RaytraceEEVEE_path(const PointerRNA *ptr)
+{
+  const Scene *scene = reinterpret_cast<const Scene *>(ptr->owner_id);
+  return scene && ptr->data == &scene->hwrt.raster.ray_tracing_options ?
+             "hwrt.raster.ray_tracing_options" :
+             "eevee.ray_tracing_options";
 }
 
 static std::optional<std::string> rna_SceneGpencil_path(const PointerRNA * /*ptr*/)
@@ -8527,6 +8536,18 @@ static void rna_def_raytrace_eevee(BlenderRNA *brna)
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 }
 
+static void rna_def_scene_hwrt(BlenderRNA *brna)
+{
+  StructRNA *srna = RNA_def_struct(brna, "SceneHWRT", nullptr);
+  RNA_def_struct_path_func(srna, "rna_SceneHWRT_path");
+  RNA_def_struct_ui_text(srna, "EEVEE HWRT", "Hardware lighting and shared raster settings");
+
+  PropertyRNA *prop = RNA_def_property(srna, "raster", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "SceneEEVEE");
+  RNA_def_property_flag(prop, PROP_NEVER_NULL);
+  RNA_def_property_ui_text(prop, "Raster", "Independent EEVEE settings for HWRT");
+}
+
 static void rna_def_scene_eevee(BlenderRNA *brna)
 {
   StructRNA *srna;
@@ -10296,6 +10317,11 @@ void RNA_def_scene(BlenderRNA *brna)
   RNA_def_property_struct_type(prop, "SceneEEVEE");
   RNA_def_property_ui_text(prop, "EEVEE", "EEVEE settings for the scene");
 
+  prop = RNA_def_property(srna, "hwrt", PROP_POINTER, PROP_NONE);
+  RNA_def_property_struct_type(prop, "SceneHWRT");
+  RNA_def_property_flag(prop, PROP_NEVER_NULL);
+  RNA_def_property_ui_text(prop, "EEVEE HWRT", "Settings for the hardware ray query engine");
+
   /* Grease Pencil */
   prop = RNA_def_property(srna, "grease_pencil_settings", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "SceneGpencil");
@@ -10324,6 +10350,7 @@ void RNA_def_scene(BlenderRNA *brna)
   rna_def_scene_display(brna);
   rna_def_raytrace_eevee(brna);
   rna_def_scene_eevee(brna);
+  rna_def_scene_hwrt(brna);
   rna_def_scene_hydra(brna);
   rna_def_view_layer_aov(brna);
   rna_def_view_layer_lightgroup(brna);

@@ -462,8 +462,8 @@ void Camera::init(const int2 &film_extent)
 
   float overscan = 0.0f;
   has_brown_conrady_ = false;
-  if ((inst_.scene->eevee.flag & SCE_EEVEE_OVERSCAN) && (inst_.drw_view || inst_.render)) {
-    overscan = inst_.scene->eevee.overscan / 100.0f;
+  if ((inst_.settings().flag & SCE_EEVEE_OVERSCAN) && (inst_.drw_view || inst_.render)) {
+    overscan = inst_.settings().overscan / 100.0f;
   }
   if (camera_eval && camera_eval->type == OB_CAMERA && (inst_.drw_view || inst_.render)) {
     const blender::Camera *cam = reinterpret_cast<const blender::Camera *>(camera_eval->data);

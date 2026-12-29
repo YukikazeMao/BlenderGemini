@@ -23,6 +23,7 @@
 #include "DEG_depsgraph.hh"
 
 #include "DNA_lightprobe_types.h"
+#include "DNA_scene_types.h"
 
 #include "DRW_cycles_dof.hh"
 #include "DRW_render.hh"
@@ -115,6 +116,10 @@ class Instance : public DrawEngine {
   std::string info_ = "";
 
  public:
+  /** Selected by the owning draw engine, never by an animated, evaluated Scene ID. */
+  const bool is_hwrt_engine;
+  const SceneEEVEE &settings() const;
+
   ShaderModule &shaders;
   SyncModule sync;
   UniformDataModule uniform_data;
@@ -209,8 +214,9 @@ class Instance : public DrawEngine {
   eDebugMode debug_mode = eDebugMode::DEBUG_NONE;
 
  public:
-  Instance()
-      : shaders(*ShaderModule::module_get()),
+  explicit Instance(bool hwrt = false)
+      : is_hwrt_engine(hwrt),
+        shaders(*ShaderModule::module_get()),
         sync(*this),
         materials(*this),
         subsurface(*this),
@@ -248,7 +254,7 @@ class Instance : public DrawEngine {
 
   StringRefNull name_get() final
   {
-    return "EEVEE";
+    return is_hwrt_engine ? "EEVEE HWRT" : "EEVEE";
   }
 
   bool uses_render_border() const final

@@ -63,6 +63,11 @@ void *Instance::debug_scope_irradiance_sample = nullptr;
  * Any attempt to do so will likely produce use after free situations.
  * \{ */
 
+const SceneEEVEE &Instance::settings() const
+{
+  return is_hwrt_engine ? scene->hwrt.raster : scene->eevee;
+}
+
 void Instance::init()
 {
   this->draw_ctx = DRW_context_get();
@@ -200,7 +205,7 @@ void Instance::init(const int2 &output_res,
     if (is_painting) {
       sampling.reset();
     }
-    if (is_navigating && scene->eevee.flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT) {
+    if (is_navigating && settings().flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT) {
       sampling.reset();
     }
     if (is_playback) {

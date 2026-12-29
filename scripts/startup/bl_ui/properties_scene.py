@@ -17,6 +17,7 @@ from bl_ui.properties_physics_common import (
 )
 
 from bpy.app.translations import pgettext_iface as iface_
+from bl_ui.properties_render_hwrt import raster_settings
 
 
 class SCENE_UL_keying_set_paths(UIList):
@@ -437,7 +438,7 @@ class SCENE_PT_eevee_light_probes(SceneButtonsPanel, Panel):
         layout.use_property_decorate = False  # No animation.
 
         scene = context.scene
-        props = scene.eevee
+        props = raster_settings(scene)
 
         col = layout.column()
 
@@ -445,6 +446,8 @@ class SCENE_PT_eevee_light_probes(SceneButtonsPanel, Panel):
         col.prop(props, "gi_cubemap_resolution", text="Spheres Resolution")
 
         row = col.row(align=True)
+        if context.engine == 'BLENDER_EEVEE_HWRT':
+            return
         row.operator("object.lightprobe_cache_bake", text="Bake All Light Probe Volumes").subset = 'ALL'
         row.operator("object.lightprobe_cache_free", text="", icon='TRASH').subset = 'ALL'
 

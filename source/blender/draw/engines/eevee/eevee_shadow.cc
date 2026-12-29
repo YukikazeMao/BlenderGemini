@@ -583,18 +583,18 @@ void ShadowModule::init()
 {
   blender::Scene &scene = *inst_.scene;
 
-  global_lod_bias_ = (1.0f - scene.eevee.shadow_resolution_scale) * SHADOW_TILEMAP_LOD;
+  global_lod_bias_ = (1.0f - inst_.settings().shadow_resolution_scale) * SHADOW_TILEMAP_LOD;
 
   do_full_update_ |= assign_if_different(
       data_.use_debug_cost, bool32_t(inst_.debug_mode == eDebugMode::DEBUG_SHADOW_ATOMIC_COST));
 
   bool update_lights = false;
-  bool enable_shadow = (scene.eevee.flag & SCE_EEVEE_SHADOW_ENABLED) != 0;
+  bool enable_shadow = (inst_.settings().flag & SCE_EEVEE_SHADOW_ENABLED) != 0;
   bool use_jitter = enable_shadow &&
                     (inst_.is_image_render ||
                      (!inst_.is_navigating && !inst_.is_transforming && !inst_.is_playback &&
-                      (scene.eevee.flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT)));
-  data_.use_poisson = (scene.eevee.shadow_filter_flags & SCE_EEVEE_SHADOW_POISSON) != 0;
+                      (inst_.settings().flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT)));
+  data_.use_poisson = (inst_.settings().shadow_filter_flags & SCE_EEVEE_SHADOW_POISSON) != 0;
   update_lights |= assign_if_different(enabled_, enable_shadow);
   update_lights |= assign_if_different(data_.use_jitter, bool32_t(use_jitter));
   if (update_lights) {
@@ -605,8 +605,8 @@ void ShadowModule::init()
   }
 
   if (enabled_) {
-    data_.ray_count = clamp_i(scene.eevee.shadow_ray_count, 1, SHADOW_MAX_RAY);
-    data_.step_count = clamp_i(scene.eevee.shadow_step_count, 1, SHADOW_MAX_STEP);
+    data_.ray_count = clamp_i(inst_.settings().shadow_ray_count, 1, SHADOW_MAX_RAY);
+    data_.step_count = clamp_i(inst_.settings().shadow_step_count, 1, SHADOW_MAX_STEP);
   }
   else {
     data_.ray_count = 1;
@@ -614,7 +614,7 @@ void ShadowModule::init()
   }
 
   /* Pool size is in MBytes. */
-  const size_t pool_byte_size = enabled_ ? size_t(scene.eevee.shadow_pool_size) * square_i(1024) :
+  const size_t pool_byte_size = enabled_ ? size_t(inst_.settings().shadow_pool_size) * square_i(1024) :
                                            1;
   const size_t page_byte_size = square_i(shadow_page_size_) * sizeof(int);
   shadow_page_len_ = int(divide_ceil_ul(pool_byte_size, page_byte_size));

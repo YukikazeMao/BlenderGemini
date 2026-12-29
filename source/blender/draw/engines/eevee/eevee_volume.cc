@@ -25,13 +25,12 @@ void VolumeModule::init()
 {
   enabled_ = false;
 
-  const Scene *scene_eval = inst_.scene;
 
   /* The froxel grid's aspect ratio must match the view it will be sampled against in
    * `VolumeModule::set_view`, otherwise `coord_scale` ends up sampling outside the valid tile
    * range. */
   const int2 extent = inst_.film.render_extent_get();
-  int tile_size = clamp_i(scene_eval->eevee.volumetric_tile_size, 1, 16);
+  int tile_size = clamp_i(inst_.settings().volumetric_tile_size, 1, 16);
 
   int3 tex_size;
   /* Try to match resolution setting but fall back to lower resolution
@@ -39,7 +38,7 @@ void VolumeModule::init()
   for (; tile_size <= 16; tile_size *= 2) {
     /* Find Froxel Texture resolution. */
     tex_size = int3(math::divide_ceil(extent, int2(tile_size)), 0);
-    tex_size.z = std::max(1, scene_eval->eevee.volumetric_samples);
+    tex_size.z = std::max(1, inst_.settings().volumetric_samples);
 
     if (math::reduce_max(tex_size) < GPU_max_texture_3d_size()) {
       /* Fits hardware limits. */
@@ -47,12 +46,12 @@ void VolumeModule::init()
     }
   }
 
-  if (tile_size != scene_eval->eevee.volumetric_tile_size) {
+  if (tile_size != inst_.settings().volumetric_tile_size) {
     inst_.info_append_i18n(
         "Warning: Volume rendering data could not be allocated. Now using a resolution of 1:{} "
         "instead of 1:{}.",
         tile_size,
-        scene_eval->eevee.volumetric_tile_size);
+        inst_.settings().volumetric_tile_size);
   }
 
   data_.tile_size = tile_size;
@@ -60,13 +59,13 @@ void VolumeModule::init()
   data_.tex_size = tex_size;
   data_.inv_tex_size = 1.0f / float3(tex_size);
 
-  const bool shadow_enabled = (scene_eval->eevee.flag & SCE_EEVEE_VOLUMETRIC_SHADOWS) != 0;
-  data_.shadow_steps = (shadow_enabled) ? scene_eval->eevee.volumetric_shadow_samples : 0;
+  const bool shadow_enabled = (inst_.settings().flag & SCE_EEVEE_VOLUMETRIC_SHADOWS) != 0;
+  data_.shadow_steps = (shadow_enabled) ? inst_.settings().volumetric_shadow_samples : 0;
 
-  data_.light_clamp = scene_eval->eevee.volumetric_light_clamp;
+  data_.light_clamp = inst_.settings().volumetric_light_clamp;
   data_.light_clamp = (data_.light_clamp > 0.0) ? data_.light_clamp : 1e20;
 
-  use_reprojection_ = (scene_eval->eevee.flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
+  use_reprojection_ = (inst_.settings().flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
 }
 
 void VolumeModule::begin_sync()
@@ -113,13 +112,12 @@ void VolumeModule::end_sync()
   /* Save reset state. */
   viewport_sampling_is_reset_ = inst_.is_viewport() && inst_.sampling.is_reset();
 
-  const Scene *scene_eval = inst_.scene;
 
-  const bool custom_range = scene_eval->eevee.flag & SCE_EEVEE_VOLUME_CUSTOM_RANGE;
+  const bool custom_range = inst_.settings().flag & SCE_EEVEE_VOLUME_CUSTOM_RANGE;
   const float camera_clip_start = inst_.camera.data_get().clip_near;
   const float camera_clip_end = inst_.camera.data_get().clip_far;
-  float integration_start = custom_range ? scene_eval->eevee.volumetric_start : camera_clip_start;
-  float integration_end = custom_range ? scene_eval->eevee.volumetric_end : camera_clip_end;
+  float integration_start = custom_range ? inst_.settings().volumetric_start : camera_clip_start;
+  float integration_end = custom_range ? inst_.settings().volumetric_end : camera_clip_end;
 
   if (!inst_.camera.is_camera_object() && inst_.camera.is_orthographic()) {
     integration_start = -integration_end;
@@ -155,7 +153,7 @@ void VolumeModule::end_sync()
 
   if (!inst_.camera.is_orthographic()) {
     /* Must match GPU's `ViewMatrices::is_perspective()`, true for panoramic subviews too. */
-    float sample_distribution = scene_eval->eevee.volumetric_sample_distribution;
+    float sample_distribution = inst_.settings().volumetric_sample_distribution;
     sample_distribution = 4.0f * math::max(1.0f - sample_distribution, 1e-2f);
 
     data_.depth_near = (far - near * exp2(1.0f / sample_distribution)) / (far - near);
@@ -232,7 +230,7 @@ void VolumeModule::end_sync()
     int2 hit_list_size = int2(1);
     int hit_list_layer = 1;
     if (inst_.pipelines.volume.use_hit_list()) {
-      hit_list_layer = clamp_i(inst_.scene->eevee.volumetric_ray_depth, 1, 16);
+      hit_list_layer = clamp_i(inst_.settings().volumetric_ray_depth, 1, 16);
       hit_list_size = data_.tex_size.xy();
     }
     hit_depth_tx_.ensure_3d(

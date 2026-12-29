@@ -36,7 +36,7 @@ void AmbientOcclusion::init()
 {
   render_pass_enabled_ = inst_.film.enabled_passes_get() & EEVEE_RENDER_PASS_AO;
 
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
 
   /* AO node uses its own number of samples. */
   data_.lod_factor_ao = 1.0f / (1.0f + sce_eevee.fast_gi_quality * 4.0f);
@@ -55,7 +55,7 @@ void AmbientOcclusion::init()
 
 void AmbientOcclusion::sync()
 {
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
   const ViewLayerEEVEE &view_layer_eevee = inst_.view_layer->eevee;
   /* Needs camera to be synced first. */
   float max_distance = inst_.camera.bound_radius() * 2.0f;

@@ -461,7 +461,9 @@ void RE_engine_end_result(
       /* A completed offline EEVEE view owns its full-size CPU pass buffers.
        * Share them until the temporary result is released instead of copying each row. */
       if (G.background && (engine->flag & RE_ENGINE_ANIMATION) &&
-          STREQ(engine->type->idname, "BLENDER_EEVEE") && result->tilerect.xmin == 0 &&
+          (STREQ(engine->type->idname, "BLENDER_EEVEE") ||
+           STREQ(engine->type->idname, "BLENDER_EEVEE_HWRT")) &&
+          result->tilerect.xmin == 0 &&
           result->tilerect.ymin == 0 && result->rectx == re->result->rectx &&
           result->recty == re->result->recty)
       {

@@ -25,7 +25,7 @@ void VBAOModule::ensure_dummy_texture()
 void VBAOModule::init()
 {
   ensure_dummy_texture();
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
   enabled_ = (sce_eevee.vbao_flags & SCE_EEVEE_VBAO_ENABLED) != 0;
   use_denoise_ = (sce_eevee.vbao_flags & SCE_EEVEE_VBAO_DENOISE) != 0;
   resolution_scale_ = (sce_eevee.vbao_resolution_scale == 1) ? 1 : 2;

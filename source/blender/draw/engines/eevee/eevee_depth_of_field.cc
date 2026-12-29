@@ -49,7 +49,7 @@ namespace blender::eevee {
 
 void DepthOfField::init()
 {
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
   const Object *camera_object_eval = inst_.camera_eval_object;
   const blender::Camera *camera = (camera_object_eval && camera_object_eval->type == OB_CAMERA) ?
                                       reinterpret_cast<const blender::Camera *>(

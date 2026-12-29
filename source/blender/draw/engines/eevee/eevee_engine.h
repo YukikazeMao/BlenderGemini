@@ -17,6 +17,8 @@ extern RenderEngineType DRW_engine_viewport_eevee_type;
 
 namespace eevee {
 
+void render_to_image(RenderEngine *engine, Depsgraph *depsgraph, bool hwrt);
+
 struct Engine : public DrawEngine::Pointer {
   DrawEngine *create_instance() final;
 

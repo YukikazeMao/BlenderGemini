@@ -2840,6 +2840,35 @@ struct SceneEEVEE {
   int shadow_filter_flags = 0;
 };
 
+/**
+ * Engine-local settings. The raster block shares the field definitions, never the
+ * storage, of EEVEE. The DDGI members of the raster block have no effect in HWRT.
+ * Keep this pointer-free so scene copies and library overrides own no external state.
+ */
+struct SceneHWRT {
+  DNA_DEFINE_CXX_METHODS(SceneHWRT)
+
+  struct SceneEEVEE raster;
+  int schema = 1;
+  /** World-space reference plane for directional cookies, independent of probes. */
+  float sun_origin[3] = {0.0f, 0.0f, 0.0f};
+  float sun_size = 10.39230485f;
+  /** Independent budgets for primary visibility, diffuse transport and reconstruction. */
+  int shadow_mode = 0;
+  int shadow_samples = 1;
+  int shadow_limit = 0;
+  int gi_mode = 0;
+  int gi_samples = 1;
+  int gi_secondary = 1;
+  int gi_reconstruction = 0;
+  float gi_distance = 100.0f;
+  float gi_clamp = 0.0f;
+  int cache_mode = 0;
+  float cache_spacing = 0.25f;
+  int debug_mode = 0;
+  int quality = 0;
+};
+
 struct SceneGpencil {
   float smaa_threshold = 1.0f;
   float smaa_threshold_render = 0.25f;
@@ -3079,6 +3108,7 @@ struct Scene {
 
   struct SceneDisplay display;
   struct SceneEEVEE eevee;
+  struct SceneHWRT hwrt;
   struct SceneGpencil grease_pencil_settings;
   struct SceneHydra hydra;
 
@@ -3110,6 +3140,7 @@ struct Scene {
 
 /** #RenderData::engine (scene.cc) */
 extern const char *RE_engine_id_BLENDER_EEVEE;
+extern const char *RE_engine_id_BLENDER_EEVEE_HWRT;
 extern const char *RE_engine_id_BLENDER_WORKBENCH;
 extern const char *RE_engine_id_CYCLES;
 /** Only used for versioning. Was used during the transition period between 4.2 and 5.0. */

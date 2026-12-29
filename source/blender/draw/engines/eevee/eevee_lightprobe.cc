@@ -60,14 +60,14 @@ static eLightProbeResolution resolution_to_probe_resolution_enum(int resolution)
 
 void LightProbeModule::init()
 {
-  const SceneEEVEE &sce_eevee = inst_.scene->eevee;
+  const SceneEEVEE &sce_eevee = inst_.settings();
   sphere_object_resolution_ = resolution_to_probe_resolution_enum(sce_eevee.gi_cubemap_resolution);
 }
 
 void LightProbeModule::begin_sync()
 {
   auto_bake_enabled_ = inst_.is_viewport() &&
-                       (inst_.scene->eevee.flag & SCE_EEVEE_GI_AUTOBAKE) != 0;
+                       (inst_.settings().flag & SCE_EEVEE_GI_AUTOBAKE) != 0;
 }
 
 void LightProbeModule::sync_volume(const ObjectRef &ob_ref)

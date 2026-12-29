@@ -54,6 +54,7 @@ _modules = [
     "properties_physics_fluid",
     "properties_physics_softbody",
     "properties_render",
+    "properties_render_hwrt",
     "properties_output",
     "properties_view_layer",
     "properties_scene",
@@ -121,6 +122,7 @@ def register():
     for cls in classes:
         register_class(cls)
     for mod in _modules_loaded:
+        properties_render_hwrt.share_panels(mod)
         for cls in mod.classes:
             register_class(cls)
 

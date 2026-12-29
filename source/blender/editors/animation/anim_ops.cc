@@ -752,7 +752,10 @@ static bool need_extra_redraw_after_scrubbing_ends(bContext *C)
     return true;
   }
   Scene *scene = CTX_data_scene(C);
-  if (scene->eevee.taa_samples != 1) {
+  const SceneEEVEE &settings = STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE_HWRT) ?
+                                   scene->hwrt.raster :
+                                   scene->eevee;
+  if (settings.taa_samples != 1) {
     return true;
   }
   return false;

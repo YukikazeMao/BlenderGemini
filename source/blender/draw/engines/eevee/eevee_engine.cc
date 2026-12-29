@@ -8,6 +8,9 @@
 
 #include "BLI_rect.hh"
 
+#include "BKE_report.hh"
+#include "DNA_windowmanager_types.h"
+
 #include "GPU_capabilities.hh"
 #include "GPU_context.hh"
 #include "GPU_framebuffer.hh"
@@ -25,6 +28,7 @@
 #include "draw_view_data.hh"
 
 #include "eevee_instance.hh"
+#include "engines/eevee_hwrt/hwrt_engine.hh"
 
 namespace blender {
 
@@ -48,13 +52,19 @@ using namespace blender::eevee;
 struct EEVEEFrameCache final : RenderEngineFrameCache {
   draw::Texture shadow_atlas{"shadow_atlas_tx_"};
   GPUContext *context = nullptr;
+  bool hwrt = false;
 };
 
-static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
+void eevee::render_to_image(RenderEngine *engine, Depsgraph *depsgraph, const bool hwrt)
 {
   Instance *instance = nullptr;
 
   auto eevee_render_to_image = [&](RenderEngine *engine, RenderLayer *layer, const rcti /*rect*/) {
+    if (hwrt && !eevee_hwrt::supported()) {
+      RE_engine_report(engine, RPT_ERROR, eevee_hwrt::unsupported_message);
+      RE_engine_set_error_message(engine, eevee_hwrt::unsupported_message);
+      return;
+    }
     Render *render = engine->re;
     Object *camera_original_ob = RE_GetCamera(engine->re);
     const char *viewname = RE_GetActiveRenderView(engine->re);
@@ -64,7 +74,7 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
     delete instance;
     /* WORKAROUND: Fails if created in the parent scope. Must be because of lack of active
      * `DRWContext`. To be revisited. */
-    instance = new Instance();
+    instance = new Instance(hwrt);
 
     /* Only reuse backing storage. Page mappings, visibility and sampling history stay
      * local to each new instance. The shadow module checks size and format on init. */
@@ -76,12 +86,13 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
         engine->frame_cache = new EEVEEFrameCache();
       }
       cache = static_cast<EEVEEFrameCache *>(engine->frame_cache);
-      if (cache->context == GPU_context_active_get()) {
+      if (cache->hwrt == hwrt && cache->context == GPU_context_active_get()) {
         instance->shadows.swap_atlas(cache->shadow_atlas);
       }
       else {
         cache->shadow_atlas.free();
         cache->context = GPU_context_active_get();
+        cache->hwrt = hwrt;
       }
     }
 
@@ -104,7 +115,9 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
   };
 
   auto eevee_store_metadata = [&](RenderResult *render_result) {
-    instance->store_metadata(render_result);
+    if (instance) {
+      instance->store_metadata(render_result);
+    }
   };
 
   DRW_render_to_image(engine, depsgraph, eevee_render_to_image, eevee_store_metadata);
@@ -116,6 +129,11 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
   if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
     GPU_flush();
   }
+}
+
+static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph)
+{
+  eevee::render_to_image(engine, depsgraph, false);
 }
 
 static void eevee_render_update_passes(RenderEngine *engine, Scene *scene, ViewLayer *view_layer)
