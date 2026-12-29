@@ -656,7 +656,16 @@ void ForwardPipeline::render(View &view,
   inst_.hiz_buffer.set_dirty();
   inst_.hiz_buffer.update();
 
-  inst_.shadows.render(view, extent);
+  /* Transparent geometry has its own conservative bounds pass. Re-tagging the entire
+   * underlying opaque layer would reintroduce requests already served by ray queries. */
+  const bool covered_by_bounds = inst_.wants_hwrt_shadows() &&
+                                 inst_.rt_scene.shadow_coverage_complete() &&
+                                 !BLI_getenv("BLENDER_HWRT_REFERENCE_VSM");
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr, "HWRTForward opaque=%d transparent=%d\n",
+                 int(has_opaque_), int(has_transparent_));
+  }
+  inst_.shadows.render(view, extent, covered_by_bounds);
   inst_.volume_probes.set_view(view);
   inst_.sphere_probes.set_view(view);
 
@@ -1288,8 +1297,9 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   /* Keep VSM for thickness, transmission, node light queries, linked lights and
    * candidate-level opacity fallback. Transparent bounds and volume tagging stay live. */
   const bool skip_primary = !is_refraction_layer && inst_.wants_hwrt_shadows() &&
+                            !BLI_getenv("BLENDER_HWRT_REFERENCE_VSM") &&
                             inst_.lights.hwrt_shadow_count() > 0 &&
-                            !(closure_bits_ & (CLOSURE_TRANSMISSION | CLOSURE_SHADER_TO_RGBA)) &&
+                            !(closure_bits_ & CLOSURE_SHADER_TO_RGBA) &&
                             inst_.rt_scene.shadow_coverage_complete();
   if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
     std::fprintf(stderr,
@@ -1298,10 +1308,27 @@ gpu::Texture *DeferredLayer::render(View &render_view,
                  int(bool(closure_bits_ & CLOSURE_SHADER_TO_RGBA)),
                  int(inst_.rt_scene.shadow_coverage_complete()), int(skip_primary));
   }
-  inst_.shadows.render(render_view, extent, skip_primary);
+  const bool map_refraction = is_refraction_layer && inst_.wants_hwrt_shadows() &&
+                              inst_.lights.hwrt_shadow_count() > 0 &&
+                              !(closure_bits_ & CLOSURE_SHADER_TO_RGBA) &&
+                              inst_.rt_scene.shadow_coverage_complete() &&
+                              !BLI_getenv("BLENDER_HWRT_REFERENCE_VSM");
+  const bool map_transmission = map_refraction ||
+                                (skip_primary && (closure_bits_ & CLOSURE_TRANSMISSION));
+  if (!map_transmission) {
+    inst_.shadows.render(render_view, extent, skip_primary);
+  }
 
   inst_.gbuffer.bind(gbuffer_fb);
   inst_.manager->submit(gbuffer_ps_, render_view);
+
+  if (map_transmission) {
+    /* Plain deferred materials produce their G-buffer without consulting VSM. Wait for
+     * the header, then service only those pixels that actually need transmission. */
+    GPU_framebuffer_bind(prepass_fb);
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_FRAMEBUFFER);
+    inst_.shadows.render(render_view, extent, skip_primary, inst_.gbuffer.header_tx);
+  }
 
   /* Update hardware RT SSS thickness and VBAO after G-Buffer & Hi-Z are ready. */
   if (closure_bits_ & CLOSURE_SSS) {

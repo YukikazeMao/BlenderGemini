@@ -151,6 +151,7 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
 {
   bool has_volume = false;
   bool is_alpha_blend = false;
+  bool forward_receiver = false;
   bool has_transparent_shadows = false;
   bool has_time_dependent_shadows = false;
   bool has_shadow_offset = false;
@@ -172,6 +173,10 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
                                                              GPU_MATFLAG_SHADOW_OFFSET);
 
     is_alpha_blend |= material->is_alpha_blend_transparent;
+    /* Forward opaque and transparent passes both need a conservative set of pages
+     * when the underlying deferred layer traces the same lights. */
+    forward_receiver |= inst_.wants_hwrt_shadows() &&
+                        bl_material->surface_render_method == MA_SURFACE_METHOD_FORWARD;
     has_transparent_shadows |= material->has_transparent_shadows;
     has_shadow_offset |= mat_has_shadow_offset;
     has_time_dependent_shadows |= has_time_node && (material->has_transparent_shadows ||
@@ -210,7 +215,7 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
   inst_.portals.sync_object(ob_handle, materials);
 
   inst_.shadows.sync_object(ob_handle,
-                            is_alpha_blend,
+                            is_alpha_blend || forward_receiver,
                             has_transparent_shadows,
                             has_time_dependent_shadows,
                             has_shadow_offset);

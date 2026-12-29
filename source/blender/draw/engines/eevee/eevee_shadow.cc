@@ -726,7 +726,12 @@ void ShadowModule::begin_sync()
     {
       /* Use depth buffer to tag needed shadow pages for opaque geometry. */
       PassMain::Sub &sub = pass.sub("Opaque");
-      sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_OPAQUE));
+      const bool hwrt = inst_.wants_hwrt_shadows();
+      sub.shader_set(inst_.shaders.static_shader_get(
+          hwrt ? SHADOW_TILEMAP_TAG_USAGE_HWRT : SHADOW_TILEMAP_TAG_USAGE_OPAQUE));
+      if (hwrt) {
+        sub.bind_texture("receiver_header_tx", &receiver_header_tx_);
+      }
       sub.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
       sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
       sub.bind_texture("depth_tx", &src_depth_tx_);
@@ -1345,7 +1350,10 @@ void ShadowModule::set_view(View &view, int2 extent)
   data_.film_pixel_radius = view.screen_pixel_radius(extent);
 }
 
-void ShadowModule::render(View &view, int2 extent, bool skip_hwrt_opaque)
+void ShadowModule::render(View &view,
+                          int2 extent,
+                          bool skip_hwrt_opaque,
+                          gpu::Texture *receiver_header)
 {
   if (enabled_ == false) {
     /* All lights have been tagged to have no shadow. */
@@ -1353,7 +1361,9 @@ void ShadowModule::render(View &view, int2 extent, bool skip_hwrt_opaque)
   }
 
   input_depth_extent_ = extent;
-  skip_hwrt_opaque_ = int(skip_hwrt_opaque);
+  /* The unsigned atlas is a valid dummy. Only modes 2 and 3 read a header. */
+  receiver_header_tx_ = receiver_header ? receiver_header : atlas_tx_.gpu_texture();
+  skip_hwrt_opaque_ = receiver_header ? (skip_hwrt_opaque ? 2 : 3) : int(skip_hwrt_opaque);
   if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
     std::fprintf(stderr,
                  "HWRTMaps skip_opaque=%d boxes=%d volume=%d traced=%d\n",

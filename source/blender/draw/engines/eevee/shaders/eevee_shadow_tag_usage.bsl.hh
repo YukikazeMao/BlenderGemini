@@ -11,6 +11,7 @@
 #pragma once
 
 #include "eevee_defines.hh"
+#include "eevee_gbuffer_types.bsl.hh"
 #include "eevee_hiz.bsl.hh"
 #include "eevee_light_iter.bsl.hh"
 #include "eevee_light_lib.bsl.hh"
@@ -310,6 +311,58 @@ void tag_usage_opaque([[resource_table]] TagUsageOpaque &srt,
   light::foreach_visible(tag.light_data, float2(global_id.xy), vP.z, ctx, tag);
 }
 
+struct TagUsageHWRT {
+  [[sampler(GBUF_HEADER_TEX_SLOT)]] usampler2DArray receiver_header_tx;
+  [[push_constant]] int2 input_depth_extent;
+  [[push_constant]] int skip_hwrt_opaque;
+};
+
+/**
+ * This pass scan the depth buffer and tag all tiles that are needed for light shadowing as
+ * needed.
+ */
+[[compute, local_size(SHADOW_DEPTH_SCAN_GROUP_SIZE, SHADOW_DEPTH_SCAN_GROUP_SIZE)]]
+void tag_usage_hwrt([[resource_table]] TagUsageHWRT &srt,
+                      [[resource_table]] const HiZ &hiz,
+                      [[resource_table]] const draw::View &views,
+                      [[resource_table]] TagUsage &tag,
+                      [[global_invocation_id]] const uint3 global_id)
+{
+  int2 texel = int2(global_id.xy);
+  int2 tex_size = srt.input_depth_extent;
+
+  if (!in_range_inclusive(texel, int2(0), int2(tex_size - 1))) {
+    return;
+  }
+
+  float depth = texelFetch(hiz.hiz_tx, texel, 0).r;
+  if (depth == 1.0f) {
+    return;
+  }
+
+  const ViewMatrices view = views.get(0);
+
+  float2 uv = (float2(texel) + 0.5f) / float2(tex_size);
+  float3 vP = view.point_screen_to_view(float3(uv, depth));
+
+  bool skip = srt.skip_hwrt_opaque != 0;
+  if (srt.skip_hwrt_opaque >= 2) {
+    uint bits = texelFetch(srt.receiver_header_tx, int3(texel, 0), 0).r;
+    ::gbuffer::Header header = ::gbuffer::Header::from_data(bits);
+    /* Transmission and thickness from shadow both resolve through the original maps. */
+    skip = srt.skip_hwrt_opaque == 3 ? (header.closure_len() == 0u) : !header.has_transmission();
+  }
+  TagPixelCtx ctx = {
+      .P = view.point_view_to_world(vP),
+      .V = float3(0.0f),
+      .radius = 0.0f,
+      .lod_bias = 0,
+      .skip_hwrt = skip,
+  };
+
+  light::foreach_visible(tag.light_data, float2(global_id.xy), vP.z, ctx, tag);
+}
+
 struct TagUsageSurfel {
   [[push_constant]] int directional_level;
 };
@@ -406,6 +459,7 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
 namespace eevee::shadow {
 
 PipelineCompute tag_usage_opaque(usage::tag_usage_opaque);
+PipelineCompute tag_usage_hwrt(usage::tag_usage_hwrt);
 PipelineCompute tag_usage_surfels(usage::tag_usage_surfel);
 PipelineCompute tag_usage_volume(usage::tag_usage_volume);
 
