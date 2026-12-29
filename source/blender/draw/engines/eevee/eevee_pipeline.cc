@@ -14,6 +14,8 @@
 #include "GPU_capabilities.hh"
 
 #include "eevee_instance.hh"
+#include "BLI_path_utils.hh"
+#include <cstdio>
 #include "eevee_pipeline.hh"
 
 #include "BKE_global.hh"
@@ -1154,6 +1156,15 @@ static void filter_diffuse_shadows(Instance &inst,
     valid = !resized && history.settings == settings && inst.film.get_data().use_history &&
             !inst.camera.camera_changed() && !inst.camera.overscan_changed() &&
             !inst.velocity.camera_changed_projection() && !inst.is_transforming;
+  }
+  if (inst.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr,
+                 "HWRTShadowFilter temporal=%d valid=%d bilateral=%d atrous=%d frame=%d\n",
+                 int(temporal),
+                 int(valid),
+                 int(bilateral),
+                 int(atrous),
+                 inst.scene->r.cfra);
   }
   if (temporal && (G.debug & G_DEBUG)) {
     printf("EEVEE shadow history %s %dx%d\n", valid ? "reuse" : "reset", extent.x, extent.y);

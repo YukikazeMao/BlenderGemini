@@ -1767,7 +1767,7 @@ bool RTSceneModule::textures_ready() const
   return textures_ && textures_->shading && textures_->ready;
 }
 
-void RTSceneModule::bind_shadow_inputs(PassSimple &pass)
+void RTSceneModule::bind_shadow_inputs(PassSimple::Sub &pass)
 {
   BLI_assert(textures_ && consumers_.shadows);
   TextureCache &t = *textures_;
@@ -1782,7 +1782,7 @@ void RTSceneModule::bind_shadow_inputs(PassSimple &pass)
   pass.bind_ssbo(12, &t.uv_buf);
   GPUSamplerState repeat{GPU_SAMPLER_FILTERING_LINEAR};
   repeat.extend_x = repeat.extend_yz = GPU_SAMPLER_EXTEND_MODE_REPEAT;
-  Texture *atlas = t.atlas.is_valid() ? &t.atlas : &dummy_white_cookie_tx_;
+  gpu::Texture **atlas = t.atlas.is_valid() ? &t.atlas : &dummy_white_cookie_tx_;
   pass.bind_texture(8, atlas, repeat);
   pass.bind_texture(9, atlas, GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
   pass.push_constant("hwrt_coverage_mode", t.coverage_mode);
