@@ -53,8 +53,8 @@ _modules = [
     "properties_physics_rigidbody_constraint",
     "properties_physics_fluid",
     "properties_physics_softbody",
-    "properties_render",
     "properties_render_hwrt",
+    "properties_render",
     "properties_output",
     "properties_view_layer",
     "properties_scene",
@@ -127,6 +127,7 @@ def register():
             register_class(cls)
 
     space_filebrowser.register_props()
+    properties_render_hwrt.register_fields()
     properties_paint_common.register()
 
     from bpy.props import (
@@ -185,6 +186,7 @@ def register():
 def unregister():
     from bpy.utils import unregister_class
 
+    properties_render_hwrt.unregister_fields()
     properties_paint_common.unregister()
 
     for mod in reversed(_modules_loaded):

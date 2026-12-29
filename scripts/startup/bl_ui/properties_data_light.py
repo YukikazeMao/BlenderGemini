@@ -215,9 +215,9 @@ class DATA_PT_EEVEE_light_shadow(DataButtonsPanel, Panel):
         layout.active = raster_settings(context.scene).use_shadows and light.use_shadow
 
         if context.engine == 'BLENDER_EEVEE_HWRT':
-            layout.prop(light, "use_hwrt_shadow")
+            layout.prop(light, "hwrt_ui_use_hwrt_shadow")
             if light.type == 'SUN' and light.use_hwrt_shadow:
-                layout.prop(light, "hwrt_primary_sun")
+                layout.prop(light, "hwrt_ui_hwrt_primary_sun")
 
         col = layout.column(align=False, heading="Jitter")
         row = col.row(align=True)
