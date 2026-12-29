@@ -326,6 +326,27 @@ void trace_impl(Trace &srt,
   imageStoreFast(srt.ray_radiance_img, px, float4(radiance, 0.0f));
 }
 
+template void trace_impl<eevee::ddgi::DDGIResources>(
+    Trace &,
+    const ddgi::RayTrace &,
+    const eevee::ddgi::DDGIResources &,
+    const LightprobeRenderData &,
+    const Uniform &,
+    const draw::View &,
+    const gbuffer::Reader &,
+    const uint3,
+    const uint);
+template void trace_impl<eevee::ddgi::NoVolume>(
+    Trace &,
+    const ddgi::RayTrace &,
+    const eevee::ddgi::NoVolume &,
+    const LightprobeRenderData &,
+    const Uniform &,
+    const draw::View &,
+    const gbuffer::Reader &,
+    const uint3,
+    const uint);
+
 [[compute, local_size(64, 1, 1)]]
 void trace([[resource_table]] Trace &srt,
            [[resource_table]] const ddgi::RayTrace &scene,

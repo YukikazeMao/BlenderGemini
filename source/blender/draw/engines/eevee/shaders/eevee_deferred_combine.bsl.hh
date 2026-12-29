@@ -375,6 +375,31 @@ void combine_frag_impl(Combine &srt,
   frag_out.combined = colorspace::safe_color(frag_out.combined);
 }
 
+template void combine_frag_impl<eevee::ddgi::DDGIResources>(
+    Combine &,
+    RenderPassOutput &,
+    const draw::View &,
+    const Uniform &,
+    const HiZ &,
+    const ::gbuffer::Reader &,
+    const eevee::vbao::VBAOResources &,
+    const eevee::ddgi::DDGIResources &,
+    const float4,
+    const CombineVertOut &,
+    CombineFragOut &);
+template void combine_frag_impl<eevee::ddgi::NoVolume>(
+    Combine &,
+    RenderPassOutput &,
+    const draw::View &,
+    const Uniform &,
+    const HiZ &,
+    const ::gbuffer::Reader &,
+    const eevee::vbao::VBAOResources &,
+    const eevee::ddgi::NoVolume &,
+    const float4,
+    const CombineVertOut &,
+    CombineFragOut &);
+
 [[fragment, early_fragment_tests]]
 void combine_frag([[resource_table]] Combine &srt,
                   [[resource_table]] RenderPassOutput &render_passes,
