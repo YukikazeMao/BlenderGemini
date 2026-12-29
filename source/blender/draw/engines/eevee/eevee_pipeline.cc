@@ -1156,6 +1156,12 @@ static void filter_diffuse_shadows(Instance &inst,
     valid = !resized && history.settings == settings && inst.film.get_data().use_history &&
             !inst.camera.camera_changed() && !inst.camera.overscan_changed() &&
             !inst.velocity.camera_changed_projection() && !inst.is_transforming;
+    if (inst.is_hwrt_engine) {
+      const int frame = inst.scene->r.cfra;
+      valid &= (frame == history.frame || frame - 1 == history.frame) &&
+               history.camera == inst.camera_orig_object &&
+               history.illumination_version == inst.rt_scene.radiance_version();
+    }
   }
   if (inst.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
     std::fprintf(stderr,
@@ -1214,6 +1220,11 @@ static void filter_diffuse_shadows(Instance &inst,
   if (temporal) {
     history.index = 1 - history.index;
     history.settings = settings;
+    if (inst.is_hwrt_engine) {
+      history.frame = inst.scene->r.cfra;
+      history.camera = inst.camera_orig_object;
+      history.illumination_version = inst.rt_scene.radiance_version();
+    }
     history.projection = view.persmat();
     const float4x4 &m = view.viewmat();
     history.depth_row = -float4(m[0][2], m[1][2], m[2][2], m[3][2]);
@@ -1274,7 +1285,20 @@ gpu::Texture *DeferredLayer::render(View &render_view,
 
   inst_.volume_probes.set_view(render_view);
   inst_.sphere_probes.set_view(render_view);
-  inst_.shadows.render(render_view, extent);
+  /* Keep VSM for thickness, transmission, node light queries, linked lights and
+   * candidate-level opacity fallback. Transparent bounds and volume tagging stay live. */
+  const bool skip_primary = !is_refraction_layer && inst_.wants_hwrt_shadows() &&
+                            inst_.lights.hwrt_shadow_count() > 0 &&
+                            !(closure_bits_ & (CLOSURE_TRANSMISSION | CLOSURE_SHADER_TO_RGBA)) &&
+                            inst_.rt_scene.shadow_coverage_complete();
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr,
+                 "HWRTReceiver refract=%d transmit=%d node=%d complete=%d skip_primary=%d\n",
+                 int(is_refraction_layer), int(bool(closure_bits_ & CLOSURE_TRANSMISSION)),
+                 int(bool(closure_bits_ & CLOSURE_SHADER_TO_RGBA)),
+                 int(inst_.rt_scene.shadow_coverage_complete()), int(skip_primary));
+  }
+  inst_.shadows.render(render_view, extent, skip_primary);
 
   inst_.gbuffer.bind(gbuffer_fb);
   inst_.manager->submit(gbuffer_ps_, render_view);

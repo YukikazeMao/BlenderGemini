@@ -74,6 +74,7 @@ class RTSceneModule {
   Consumers consumers_{};
   bool enabled_ = false;
   bool proc_gobo_dirty_ = false;
+  uint64_t radiance_version_ = 0;
   Texture proc_cookie_tx_ = {"rt_scene_proc_cookie_tx"};
   Texture dummy_white_cookie_tx_ = {"rt_scene_dummy_white_cookie_tx"};
   PassSimple gobo_bake_ps_ = {"RTScene.GoboBake"};
@@ -106,6 +107,7 @@ class RTSceneModule {
     uint64_t version = 0;
     int tri_offset = -1;
     bool payload_dirty = false;
+    bool uv_complete = false;
   };
 
   struct PendingMeshInfo {
@@ -186,8 +188,13 @@ class RTSceneModule {
   explicit RTSceneModule(Instance &inst);
   ~RTSceneModule();
   bool textures_ready() const;
+  uint64_t radiance_version() const
+  {
+    return radiance_version_;
+  }
   void bind_textures(PassSimple &pass);
   void bind_shadow_inputs(PassSimple::Sub &pass);
+  bool shadow_coverage_complete() const;
   static bool is_supported();
   void begin_sync(Consumers consumers);
   void sync_object(const ObjectRef &ob_ref);

@@ -11,6 +11,7 @@
 #include "draw_debug.hh"
 
 #include "BLI_path_utils.hh"
+#include "BLI_hash_c.hh"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -1249,7 +1250,10 @@ void LightModule::end_sync()
     if (trace) {
       if (const bool *soft = traced_lights.lookup_ptr(&light)) {
         LightData &gpu_light = light_buf_[dst_idx];
-        gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SHADOW);
+        /* This copy lives only on the new engine's light buffer. Linking changes resource
+         * handles, so scramble alpha/soft visibility by persistent emitter name instead. */
+        const uint scramble = BLI_hash_string(light.emitter_object->id.name + 2) & 255u;
+        gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SHADOW | (scramble << 16u));
         if (*soft) {
           gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SOFT);
         }

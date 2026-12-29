@@ -65,6 +65,9 @@ struct RayTraceBuffer {
     float4 depth_row = float4(0.0f);
     int index = 0;
     int settings = -1;
+    int frame = 0;
+    const Object *camera = nullptr;
+    uint64_t illumination_version = 0;
 
     void release()
     {

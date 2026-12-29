@@ -217,7 +217,7 @@ struct RayLightIterator {
         if (coverage < 0.0f) {
           return -1.0f;
         }
-        float xi = fract(alpha + float(object & 255u) * 0.56984029f +
+        float xi = fract(alpha + float(floatBitsToUint(shadow_coverage[object].w) & 255u) * 0.56984029f +
                          float(primitive & 255u) * 0.75487767f);
         if (coverage > xi) {
           rayQueryConfirmIntersection(q);
@@ -248,7 +248,7 @@ struct RayLightIterator {
       }
     }
     float3 scramble = fract(noise + shift +
-                            float(lamp.resource_id & 255u) * float3(0.75487767f, 0.56984029f, 0.41f));
+                            float((uint(lamp.flags) >> 16u) & 255u) * float3(0.75487767f, 0.56984029f, 0.41f));
     if (!soft) {
       return ray_visibility(P, Ng, lv.L, lv.dist, sun, scramble.z);
     }

@@ -9,6 +9,8 @@
 #include "eevee_light.hh"
 
 #include "BLI_path_utils.hh"
+#include <atomic>
+#include "BLI_hash_c.hh"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -73,6 +75,7 @@ struct RTSceneModule::TextureCache {
   Vector<float4> previous_coverage;
   bool shading = false;
   int coverage_mode = 0;
+  bool coverage_complete = false;
   Texture atlas = {"HWRT.HitAtlas"};
   draw::StorageArrayBuffer<uint4, 1> uv_buf = {"HWRT.HitUV"};
   draw::StorageArrayBuffer<float4, 1> param_buf = {"HWRT.HitMaterial"};
@@ -702,6 +705,7 @@ void RTSceneModule::begin_sync(const Consumers consumers)
     textures_->layers.clear();
     textures_->shading = surface_images;
     textures_->coverage_mode = 0;
+    textures_->coverage_complete = false;
     textures_->slots.clear();
     textures_->ready = false;
   }
@@ -1408,6 +1412,9 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
   const int64_t override_bytes = upload_table(inst_override_mask_buf_, last_override_data_, reuse);
   sync_textures(mesh_data_dirty, incremental, dirty_ranges);
   const int64_t material_bytes = upload_table(material_buf_, last_material_data_, reuse);
+  if (reuse && (lights_changed || override_bytes || material_bytes)) {
+    radiance_version_++;
+  }
   if (trace_sync && reuse) {
     std::fprintf(stderr,
                  "HWRTUpload instances=%lld overrides=%lld materials=%lld lights=%lld\n",
@@ -1475,6 +1482,7 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
   t.unavailable = 0;
   int no_uv = 0, unsupported_surface = 0;
   const int64_t count = tri_normal_buf_.size();
+  Vector<const Mesh *, 8> coverage_meshes;
   const int64_t param_count = 12 * t.slots.size();
   const int64_t limit = int64_t(GPU_max_storage_buffer_size()) / 16;
   /* No candidate may read a partial table. A size failure selects native visibility. */
@@ -1496,6 +1504,10 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
     for (int i : IndexRange(directory)) {
       uint4 inst = instance_buf_[i];
       inst.y = uint(directory) + inst.y * 3u;
+      /* The shadow directory owns .w. Do not overwrite the shared normal orientation. */
+      inst.w = i < pending_instances_.size() ?
+                   BLI_hash_string(pending_instances_[i].ob->id.name + 2) & 255u :
+                   0u;
       std::memcpy(&t.coverage_buf[i], &inst, sizeof(uint4));
     }
     for (int i : t.slots.index_range()) {
@@ -1550,6 +1562,7 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
           args[0].y = mapping[3].x;
           args[1] = mapping[4];
           args[2] = mapping[5];
+          coverage_meshes.append_non_duplicates(slot.mesh);
           mapped++;
         }
         else {
@@ -1567,8 +1580,10 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
       }
     }
     t.coverage_mode = int(cutouts + culled + mapped + unsupported > 0);
+    t.coverage_complete = (unsupported == 0);
     /* Vulkan still needs a bound buffer for the fully opaque branch. */
     const int64_t bytes = upload_table(t.coverage_buf, t.previous_coverage, true);
+    radiance_version_ += uint64_t(bytes != 0);
     if (BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
       std::fprintf(stderr,
                    "HWRTCoverage mode=%d constant=%d cull=%d mapped=%d fallback=%d bytes=%lld\n",
@@ -1646,6 +1661,7 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
     return;
   }
   const int64_t bytes = upload_table(t.param_buf, t.previous_params, inst_.is_hwrt_engine);
+  radiance_version_ += uint64_t(bytes != 0);
   if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
     std::fprintf(stderr, "HWRTParams bytes=%lld\n", static_cast<long long>(bytes));
   }
@@ -1663,11 +1679,12 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
       if (!entry || !*entry || (*entry)->tri_offset < 0) {
         continue;
       }
-      const MeshBLASCache &cache = **entry;
+      MeshBLASCache &cache = **entry;
       const Mesh &mesh = *key.mesh;
       if (patch && !cache.payload_dirty) {
         continue;
       }
+      std::atomic<bool> uv_complete{true};
       const char *name = mesh.default_uv_map_name().c_str();
       const Span<int3> tris = mesh.corner_tris();
       const Span<int> verts = mesh.corner_verts();
@@ -1681,8 +1698,13 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
               pack_hit_uv(uv[tri.x], uv[tri.y], uv[tri.z],
                           pos[verts[tri.x]], pos[verts[tri.y]], pos[verts[tri.z]]) :
               uint4(0, 0, 0, 0xffffffffu);
+          if (t.uv_buf[cache.tri_offset + i].w == 0xffffffffu &&
+              uv_complete.load(std::memory_order_relaxed)) {
+            uv_complete.store(false, std::memory_order_relaxed);
+          }
         }
       });
+      cache.uv_complete = uv_complete.load(std::memory_order_relaxed);
     }
     int64_t uv_bytes = 0;
     if (patch) {
@@ -1699,6 +1721,15 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
                    static_cast<long long>(uv_bytes));
     }
     t.has_uv = true;
+  }
+  if (t.coverage_complete && !coverage_meshes.is_empty()) {
+    /* Degenerate UVs make the per-triangle opacity path fall back to VSM. */
+    for (const InstanceRecord &rec : pending_instances_) {
+      if (!rec.blas_cache->uv_complete && coverage_meshes.contains(rec.key.mesh)) {
+        t.coverage_complete = false;
+        break;
+      }
+    }
   }
   const int size = TextureCache::resolution;
   const int layers = int(t.layers.size());
@@ -1742,6 +1773,7 @@ void RTSceneModule::prepare_textures()
     updates++;
   }
   if (updates) {
+    radiance_version_++;
     t.pack.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
     inst_.manager->submit(t.pack);
     static_assert(TextureCache::resolution == GPU_TEXTURE_MIPMAP_UPDATE_CHUNK_SIZE);
@@ -1765,6 +1797,11 @@ void RTSceneModule::prepare_textures()
 bool RTSceneModule::textures_ready() const
 {
   return textures_ && textures_->shading && textures_->ready;
+}
+
+bool RTSceneModule::shadow_coverage_complete() const
+{
+  return is_valid() && consumers_.shadows && textures_ && textures_->coverage_complete;
 }
 
 void RTSceneModule::bind_shadow_inputs(PassSimple::Sub &pass)

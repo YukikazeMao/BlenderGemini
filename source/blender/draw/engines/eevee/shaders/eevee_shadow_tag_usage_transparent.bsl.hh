@@ -280,6 +280,7 @@ void tag_usage_frag([[resource_table]] TagUsageTransparent &srt,
         .V = view.world_incident_vector(P),
         .radius = step_radius,
         .lod_bias = 0,
+        .skip_hwrt = false,
     };
 
     light::foreach_visible(tag.light_data, pixel, vP.z, ctx, tag);

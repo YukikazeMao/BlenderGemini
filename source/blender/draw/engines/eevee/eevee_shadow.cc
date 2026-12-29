@@ -15,6 +15,8 @@
 
 #include "GPU_context.hh"
 #include "eevee_instance.hh"
+#include "BLI_path_utils.hh"
+#include <cstdio>
 
 #include "GPU_debug.hh"
 #include "draw_cache.hh"
@@ -684,6 +686,7 @@ void ShadowModule::begin_sync()
   curr_casters_updated_.clear();
   curr_casters_.clear();
   jittered_transparent_casters_.clear();
+  has_box_requests_ = false;
   update_casters_ = true;
 
   if (box_batch_ == nullptr) {
@@ -728,6 +731,7 @@ void ShadowModule::begin_sync()
       sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
       sub.bind_texture("depth_tx", &src_depth_tx_);
       sub.push_constant("input_depth_extent", &input_depth_extent_);
+      sub.push_constant("skip_hwrt_opaque", &skip_hwrt_opaque_);
       sub.bind_resources(inst_.lights);
       sub.bind_resources(inst_.uniform_data);
       sub.bind_resources(inst_.hiz_buffer.front);
@@ -764,6 +768,7 @@ void ShadowModule::sync_object(const ObjectHandle &ob_handle,
 {
   if ((is_alpha_blend && !inst_.is_baking()) || has_offset_shadows) {
     tilemap_usage_transparent_ps_->draw(box_batch_, ob_handle.res_handle);
+    has_box_requests_ = true;
   }
 
   bool is_shadow_caster = !(ob_handle.object->visibility_flag & OB_HIDE_SHADOW);
@@ -1340,7 +1345,7 @@ void ShadowModule::set_view(View &view, int2 extent)
   data_.film_pixel_radius = view.screen_pixel_radius(extent);
 }
 
-void ShadowModule::render(View &view, int2 extent)
+void ShadowModule::render(View &view, int2 extent, bool skip_hwrt_opaque)
 {
   if (enabled_ == false) {
     /* All lights have been tagged to have no shadow. */
@@ -1348,6 +1353,13 @@ void ShadowModule::render(View &view, int2 extent)
   }
 
   input_depth_extent_ = extent;
+  skip_hwrt_opaque_ = int(skip_hwrt_opaque);
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr,
+                 "HWRTMaps skip_opaque=%d boxes=%d volume=%d traced=%d\n",
+                 skip_hwrt_opaque_, int(has_box_requests_),
+                 int(inst_.volume.needs_shadow_tagging()), inst_.lights.hwrt_shadow_count());
+  }
 
   gpu::FrameBuffer *prev_fb = GPU_framebuffer_active_get();
 

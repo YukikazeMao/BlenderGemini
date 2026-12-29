@@ -257,6 +257,9 @@ class ShadowModule {
   int usage_tag_fb_lod_ = 5;
   int max_view_per_tilemap_ = 1;
   int2 input_depth_extent_;
+  /** Omit only primary opaque requests for lights traced by this deferred pass. */
+  int skip_hwrt_opaque_ = 0;
+  bool has_box_requests_ = false;
 
   /* Statistics that are read back to CPU after a few frame (to avoid stall). */
   SwapChain<ShadowStatisticsBuf, 5> statistics_buf_;
@@ -373,7 +376,7 @@ class ShadowModule {
    * If called multiple time for the same view, it will only do the depth buffer scanning
    * to check any new opaque surfaces.
    * Needs to be called after `LightModule::set_view();` and after `ShadowModule::set_view();`. */
-  void render(View &view, int2 extent);
+  void render(View &view, int2 extent, bool skip_hwrt_opaque = false);
 
   void debug_end_sync();
   void debug_draw(View &view, gpu::FrameBuffer *view_fb);

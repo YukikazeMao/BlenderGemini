@@ -214,14 +214,21 @@ struct TagPixelCtx {
   float3 V;
   float radius;
   int lod_bias;
+  bool skip_hwrt;
 
-  void eval_directional(TagUsage &srt, uint index, LightData /*light*/)
+  void eval_directional(TagUsage &srt, uint index, LightData light)
   {
+    if (skip_hwrt && (light.flags & LIGHT_HWRT_SHADOW) != 0) {
+      return;
+    }
     srt.shadow_tag_usage_tilemap_directional(index, P, V, radius, lod_bias);
   }
 
-  void eval_local(TagUsage &srt, uint index, LightData /*light*/)
+  void eval_local(TagUsage &srt, uint index, LightData light)
   {
+    if (skip_hwrt && (light.flags & LIGHT_HWRT_SHADOW) != 0) {
+      return;
+    }
     srt.tag_usage_tilemap_punctual(index, P, radius, lod_bias);
   }
 };
@@ -261,6 +268,7 @@ namespace eevee::shadow::usage {
 
 struct TagUsageOpaque {
   [[push_constant]] int2 input_depth_extent;
+  [[push_constant]] int skip_hwrt_opaque;
 };
 
 /**
@@ -296,6 +304,7 @@ void tag_usage_opaque([[resource_table]] TagUsageOpaque &srt,
       .V = float3(0.0f),
       .radius = 0.0f,
       .lod_bias = 0,
+      .skip_hwrt = srt.skip_hwrt_opaque != 0,
   };
 
   light::foreach_visible(tag.light_data, float2(global_id.xy), vP.z, ctx, tag);
@@ -386,6 +395,7 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
       .V = view.world_incident_vector(P),
       .radius = 0.01f,
       .lod_bias = bias,
+      .skip_hwrt = false,
   };
 
   light::foreach_visible(tag.light_data, pixel, vP.z, ctx, tag);
