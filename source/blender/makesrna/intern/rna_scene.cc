@@ -8553,13 +8553,22 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
        "SUN",
        0,
        "Primary Sun",
-       "Use a hardware visibility ray for one eligible sun, with the preferred sun first"},
+       "Trace a hard shadow from one sun, with the preferred sun first"},
       {2, "ALL", 0, "All Eligible", "Trace eligible lights. Other lights keep their shadow maps"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   prop = RNA_def_property(srna, "shadow_mode", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, hwrt_shadow_modes);
   RNA_def_property_ui_text(prop, "Direct Shadows", "Visibility for the opaque deferred surface");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "shadow_limit", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 0, 4096);
+  RNA_def_property_ui_range(prop, 0, 32, 1, 0);
+  RNA_def_property_ui_text(prop,
+                           "Traced Lights",
+                           "Maximum traced lights. Zero traces all eligible lights. Other lights "
+                           "use shadow maps. Suns are prioritized, then power and name");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "shadow_samples", PROP_INT, PROP_NONE);

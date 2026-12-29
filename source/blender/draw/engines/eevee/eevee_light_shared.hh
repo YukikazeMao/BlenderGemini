@@ -60,6 +60,7 @@ enum [[host_shared]] LightFlag : uint32_t {
   LIGHT_HARD_SUN_IN_VOLUME = 1u << 3u,
   /** Only used by the deferred HWRT shader. Keep VSM allocations for all other paths. */
   LIGHT_HWRT_SHADOW = 1u << 4u,
+  LIGHT_HWRT_SOFT = 1u << 5u,
 };
 
 #define LIGHT_STYLE_NONE 0

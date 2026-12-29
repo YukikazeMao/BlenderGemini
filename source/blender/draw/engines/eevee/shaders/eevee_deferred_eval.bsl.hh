@@ -118,25 +118,177 @@ struct RayLightIterator {
   [[resource_table]] LightRenderData light_data;
   [[acceleration_structure(0)]] const accelerationStructure shadow_as;
 
-  float hard_visibility(float3 P, float3 Ng, float3 L) const
+  [[push_constant]] const int hwrt_shadow_samples;
+  [[push_constant]] const int hwrt_coverage_mode;
+  [[storage(5, read)]] const uint4 (&shadow_triangles)[];
+  [[storage(7, read)]] const float4 (&shadow_coverage)[];
+  [[storage(12, read)]] const uint4 (&shadow_uv)[];
+  [[sampler(8)]] sampler2DArray opacity_repeat_tx;
+  [[sampler(9)]] sampler2DArray opacity_clamp_tx;
+
+  float opacity(uint object, uint primitive, float2 bary, bool front) const
   {
-    const float bias = max(0.00012f, reduce_max(abs(P)) * 0.0000015f);
+    uint4 inst = floatBitsToUint(shadow_coverage[object]);
+    uint tri = inst.x + primitive;
+    uint slot = min(shadow_triangles[tri].w & 65535u, inst.z - 1u);
+    uint offset = inst.y + slot * 3u;
+    float4 info = shadow_coverage[offset];
+    /* Vulkan reports object-space faces. Match the raster pipeline that reverses
+     * winding on mirrored objects, without inverting the authored face twice. */
+    if (info.z != 0.0f && !front) {
+      return 0.0f;
+    }
+    if (info.w != 0.0f) {
+      return -1.0f;
+    }
+    if (info.y < 0.0f) {
+      return saturate(info.x);
+    }
+    uint4 uv_tri = shadow_uv[tri];
+    if (uv_tri.w == 0xffffffffu) {
+      return -1.0f;
+    }
+    float2 uv = unpackHalf2x16(uv_tri.x) * (1.0f - bary.x - bary.y) +
+                unpackHalf2x16(uv_tri.y) * bary.x + unpackHalf2x16(uv_tri.z) * bary.y;
+    float4 u = shadow_coverage[offset + 1u];
+    float4 v = shadow_coverage[offset + 2u];
+    float2 st = float2(dot(u.xyz, float3(uv, 1.0f)), dot(v.xyz, float3(uv, 1.0f)));
+    int flags = int(u.w);
+    int extend = flags & 3;
+    if (extend == 2 && (any(lessThan(st, float2(0.0f))) || any(greaterThan(st, float2(1.0f))))) {
+      return 0.0f;
+    }
+    if (extend == 3) {
+      st = 1.0f - abs(fract(st * 0.5f) * 2.0f - 1.0f);
+    }
+    if ((flags & 32) != 0) {
+      st = (floor(st * 256.0f) + 0.5f) / 256.0f;
+    }
+    float3 coord = float3(st, info.y);
+    float4 texel = extend == 0 ? textureLod(opacity_repeat_tx, coord, 0.0f) :
+                                 textureLod(opacity_clamp_tx, coord, 0.0f);
+    int component = (flags >> 2) & 7;
+    float value = component == 0 ? dot(texel.rgb, float3(0.2126f, 0.7152f, 0.0722f)) :
+                                   texel[clamp(component - 1, 0, 3)];
+    return saturate(value * info.x);
+  }
+
+  float ray_visibility(float3 P, float3 Ng, float3 L, float distance, bool sun, float alpha) const
+  {
+    float bias = max(0.00012f, reduce_max(abs(P)) * 0.0000015f);
+    if (!sun) {
+      if (distance <= max(1e-6f, bias * 0.5f)) {
+        return 1.0f;
+      }
+      bias = min(bias, distance * 0.01f);
+    }
     const float3 face = dot(Ng, L) >= 0.0f ? Ng : -Ng;
-    const float3 origin = P + face * bias + L * (bias * 0.25f);
+    const float3 offset = face * bias + L * (bias * 0.25f);
+    const float3 origin = P + offset;
+    float tmax = 1.0e16f;
+    if (!sun) {
+      /* Point at the same sample after the normal offset. A blocker behind a local
+       * source must never cast a shadow onto a receiver in front of the light. */
+      L = normalize_and_get_length(L * distance - offset, tmax);
+      tmax -= bias * 0.5f;
+    }
+    if (hwrt_coverage_mode == 2) {
+      return -1.0f;
+    }
+    const bool evaluate = hwrt_coverage_mode == 1;
     rayQuery q;
     rayQueryInitialize(q,
                        shadow_as,
-                       gpu_RayFlagsTerminateOnFirstHit | gpu_RayFlagsOpaque,
+                       gpu_RayFlagsTerminateOnFirstHit |
+                           (evaluate ? gpu_RayFlagsNoOpaque : gpu_RayFlagsOpaque),
                        0x02u,
                        origin,
                        bias * 0.25f,
                        L,
-                       1.0e16f);
+                       tmax);
     while (rayQueryProceed(q)) {
+      if (evaluate && rayQueryGetIntersectionType(q, false) == gpu_RayQueryCandidateIntersectionTriangle)
+      {
+        uint object = rayQueryGetIntersectionInstanceId(q, false);
+        uint primitive = rayQueryGetIntersectionPrimitiveIndex(q, false);
+        float coverage = opacity(object, primitive,
+                                 rayQueryGetIntersectionBarycentrics(q, false),
+                                 rayQueryGetIntersectionFrontFace(q, false));
+        if (coverage < 0.0f) {
+          return -1.0f;
+        }
+        float xi = fract(alpha + float(object & 255u) * 0.56984029f +
+                         float(primitive & 255u) * 0.75487767f);
+        if (coverage > xi) {
+          rayQueryConfirmIntersection(q);
+        }
+      }
     }
     return rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone ?
                1.0f :
                0.0f;
+  }
+
+  float visibility_at(LightData lamp, bool sun, float3 P, float3 Ng, float2 texel) const
+  {
+    LightVector lv = LightVector::get(lamp, sun, P);
+    if (!sun && (lv.dist <= 1e-6f ||
+                 light_attenuation_surface(lamp, false, lv) < LIGHT_ATTENUATION_THRESHOLD))
+    {
+      return 1.0f;
+    }
+    /* Use the original shape, never the jittered VSM projection. The latter already
+     * applies spatial jitter and a separate, non-physical overblur scale. */
+    bool soft = (lamp.flags & LIGHT_HWRT_SOFT) != 0;
+    float3 noise = inner.utility_tx.fetch(texel, UTIL_BLUE_NOISE_LAYER).xyz;
+    float3 shift = float3(0.0f);
+    if (inner.shadow_data.constants.shadow_random) [[static_branch]] {
+      if (!inner.shadow_data.constants.shadow_static_noise) [[static_branch]] {
+        shift = inner.shadow_data.sampling.rng_3D_get(SAMPLING_SHADOW_U);
+      }
+    }
+    float3 scramble = fract(noise + shift +
+                            float(lamp.resource_id & 255u) * float3(0.75487767f, 0.56984029f, 0.41f));
+    if (!soft) {
+      return ray_visibility(P, Ng, lv.L, lv.dist, sun, scramble.z);
+    }
+    float sum = 0.0f;
+    int count = clamp(hwrt_shadow_samples, 1, 64);
+    for (int j = 0; j < count; j++) {
+      float2 u = fract(random::hammersley_2d(j, count) + scramble.xy);
+      float3 L = lv.L;
+      float distance = lv.dist;
+      if (sun) {
+        float cos_angle = inversesqrt(1.0f + square(lamp.sun.shape_radius));
+        L = from_up_axis(lv.L) * sample_uniform_cone(u, cos_angle);
+      }
+      else if (is_area_light(lamp.type)) {
+        float2 unit = lamp.type == LIGHT_RECT ? u * 2.0f - 1.0f : sample_disk(u);
+        float2 xy = unit * lamp.area.size;
+        float3 delta = lamp.position() - P + lamp.x_axis() * xy.x + lamp.y_axis() * xy.y;
+        L = normalize_and_get_length(delta, distance);
+      }
+      else {
+        /* Solid angle of a spherical emitter, clipped at the first intersection with
+         * its surface. The shading integral is still evaluated by native EEVEE LTC. */
+        float radius = lamp.local.local.shape_radius;
+        if (lv.dist <= radius) {
+          return 1.0f;
+        }
+        float cos_angle = sqrt(max(0.0f, 1.0f - square(radius / lv.dist)));
+        float3 local_dir = sample_uniform_cone(u, cos_angle);
+        L = from_up_axis(lv.L) * local_dir;
+        float perp_sq = square(lv.dist) * dot(local_dir.xy, local_dir.xy);
+        distance = lv.dist * local_dir.z - sqrt(max(0.0f, square(radius) - perp_sq));
+      }
+      float sample_value = ray_visibility(
+          P, Ng, L, distance, sun, fract(scramble.z + float(j) * 0.618034f));
+      if (sample_value < 0.0f) {
+        return -1.0f;
+      }
+      sum += sample_value;
+    }
+    return sum / float(count);
   }
 
   void eval_reflection(light::EvalCtx<false> &ctx, float vPz)
@@ -150,10 +302,10 @@ struct RayLightIterator {
         LightData emitter = light_data.light_buf[it.index_get()];
         const bool sun = it.is_directional();
         float visibility = -1.0f;
-        if (sun && (emitter.flags & LIGHT_HWRT_SHADOW) != 0 &&
+        if ((emitter.flags & LIGHT_HWRT_SHADOW) != 0 &&
             light::light_linking_affects_receiver(emitter.light_set_membership, ctx.receiver_light_set))
         {
-          visibility = hard_visibility(ctx.P, ctx.Ng, emitter.sun.direction);
+          visibility = visibility_at(emitter, sun, ctx.P, ctx.Ng, ctx.texel);
         }
         ctx.light_eval_single(inner, emitter, sun, visibility);
       }

@@ -11,6 +11,7 @@
 #include "draw_debug.hh"
 
 #include "BLI_path_utils.hh"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -976,35 +977,74 @@ void LightModule::end_sync()
   uint64_t blocker_sig = 0x517cc1b727220a95ULL;
 
   hwrt_shadow_count_ = 0;
-  /* Resolve a single sun by name, independent of culling order and world sun extraction.
-   * A blocker collection needs caster membership during the visibility query. Preserve
-   * its existing per-light VSM until the ray path can represent the entire policy. */
-  const Light *primary = nullptr;
-  bool preferred = false;
+  /* The budget selects emitters, not the visibility value. Overflow, opted-out and
+   * shadow-linked lights use their complete existing VSM path. Camera motion cannot
+   * change the ordering. Never use transient GPU culling indices as stable IDs. */
+  struct Candidate {
+    const Light *light;
+    int priority;
+    float power;
+    bool soft;
+  };
   const bool trace = inst_.wants_hwrt_shadows();
   const bool trace_stats = trace && BLI_getenv("BLENDER_EEVEE_RT_STATS");
+  const bool primary_only = trace && inst_.scene->hwrt.shadow_mode == 1;
+  Vector<Candidate, 8> candidates;
   if (trace) {
     for (const Light &candidate : light_map_.values()) {
       const Object *ob = candidate.emitter_object;
-      if (!candidate.used || !candidate.directional || ob == nullptr) {
+      if (!candidate.used || !ob) {
         continue;
       }
       const auto &lamp = DRW_object_get_data_for_drawing<const blender::Light>(*ob);
-      if (!(lamp.mode & LA_SHADOW) || (lamp.mode & LA_HWRT_USE_SHADOW_MAP) ||
-          (ob->light_linking && ob->light_linking->blocker_collection))
-      {
+      const bool sun = is_sun_light(candidate.type);
+      const char *reason = nullptr;
+      if (!(lamp.mode & LA_SHADOW)) {
+        reason = "disabled";
+      }
+      else if (lamp.mode & LA_HWRT_USE_SHADOW_MAP) {
+        reason = "opt_out";
+      }
+      else if (primary_only && !sun) {
+        reason = "sun_only";
+      }
+      else if (ob->light_linking && ob->light_linking->blocker_collection) {
+        reason = "shadow_link";
+      }
+      else if (!candidate.directional && !candidate.punctual) {
+        reason = "no_projection";
+      }
+      if (reason) {
         if (trace_stats) {
-          std::fprintf(stderr, "HWRTShadow name=%s route=vsm_or_disabled\n", ob->id.name + 2);
+          std::fprintf(stderr, "HWRTShadow name=%s route=vsm_or_disabled reason=%s\n",
+                       ob->id.name + 2, reason);
         }
         continue;
       }
-      const bool prefer = (lamp.mode & LA_HWRT_PRIMARY_SUN) != 0;
-      if (primary == nullptr || (prefer && !preferred) ||
-          (prefer == preferred && std::strcmp(ob->id.name, primary->emitter_object->id.name) < 0))
-      {
-        primary = &candidate;
-        preferred = prefer;
+      const int priority = sun ? ((lamp.mode & LA_HWRT_PRIMARY_SUN) ? 2 : 1) : 0;
+      const bool soft = !primary_only && (sun ? lamp.sun_angle > 0.0f :
+                                               is_area_light(candidate.type) || lamp.radius > 0.0f);
+      candidates.append({&candidate, priority, primary_only ? 0.0f : std::abs(lamp.energy), soft});
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+      if (a.priority != b.priority) {
+        return a.priority > b.priority;
       }
+      if (a.power != b.power) {
+        return a.power > b.power;
+      }
+      return std::strcmp(a.light->emitter_object->id.name, b.light->emitter_object->id.name) < 0;
+    });
+  }
+  const int budget = !trace ? 0 : (primary_only ? 1 : inst_.scene->hwrt.shadow_limit);
+  Map<const Light *, bool> traced_lights;
+  for (const Candidate &cand : candidates) {
+    if (budget == 0 || traced_lights.size() < budget) {
+      traced_lights.add_new(cand.light, cand.soft);
+    }
+    else if (trace_stats) {
+      std::fprintf(stderr, "HWRTShadow name=%s route=vsm reason=budget\n",
+                   cand.light->emitter_object->id.name + 2);
     }
   }
   auto it_end = light_map_.items().end();
@@ -1206,15 +1246,23 @@ void LightModule::end_sync()
     int dst_idx = is_sun_light(light.type) ? sun_lights_idx++ : local_lights_idx++;
     /* Put all light data into global data SSBO. */
     light_buf_[dst_idx] = light;
-    if (&light == primary) {
-      LightData &gpu_light = light_buf_[dst_idx];
-      gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SHADOW);
-      hwrt_shadow_count_++;
-      if (trace_stats) {
-        std::fprintf(stderr,
-                     "HWRTShadow name=%s slot=%d route=primary_sun vsm_other=1\n",
-                     light.emitter_object->id.name + 2,
-                     dst_idx);
+    if (trace) {
+      if (const bool *soft = traced_lights.lookup_ptr(&light)) {
+        LightData &gpu_light = light_buf_[dst_idx];
+        gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SHADOW);
+        if (*soft) {
+          gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SOFT);
+        }
+        hwrt_shadow_count_++;
+        if (trace_stats) {
+          std::fprintf(stderr,
+                       "HWRTShadow name=%s slot=%d route=%s vsm_other=1 soft=%d type=%d\n",
+                       light.emitter_object->id.name + 2,
+                       dst_idx,
+                       primary_only ? "primary_sun" : "all",
+                       int(*soft),
+                       int(light.type));
+        }
       }
     }
     /* Volume state is final only now. Override the GPU copy so removing fog restores the

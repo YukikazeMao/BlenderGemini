@@ -1000,7 +1000,8 @@ void DeferredLayer::end_sync(bool is_first_pass,
           sub.bind_resources(inst_.sphere_probes);
           sub.bind_resources(inst_.volume_probes);
           if (trace_shadows) {
-            sub.bind_tlas(0, inst_.rt_scene.tlas());
+            inst_.rt_scene.bind_shadow_inputs(sub);
+            sub.push_constant("hwrt_shadow_samples", inst_.scene->hwrt.shadow_samples);
           }
           uint8_t compare_mask = uint8_t(StencilBits::CLOSURE_COUNT_0) |
                                  uint8_t(StencilBits::CLOSURE_COUNT_1) |
@@ -1139,8 +1140,13 @@ static void filter_diffuse_shadows(Instance &inst,
   const int pass_count = int(base_pass) + (atrous ? 2 : 0);
   constexpr auto format = gpu::TextureFormat::SFLOAT_16_16_16_16;
   constexpr eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
-  const int settings = flags | (inst.settings().shadow_ray_count << 8) |
-                       (inst.settings().shadow_step_count << 12);
+  int settings = flags | (inst.settings().shadow_ray_count << 8) |
+                 (inst.settings().shadow_step_count << 12);
+  if (inst.is_hwrt_engine && inst.wants_hwrt_shadows()) {
+    settings ^= (inst.scene->hwrt.shadow_mode << 18) |
+                (inst.scene->hwrt.shadow_samples << 20);
+    settings ^= int(uint(inst.scene->hwrt.shadow_limit) * 0x9e3779b9u);
+  }
   bool valid = false;
   if (temporal) {
     bool resized = history.frames[0].ensure_2d_array(format, extent, 2, usage);

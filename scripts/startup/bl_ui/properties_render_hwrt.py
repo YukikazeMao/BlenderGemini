@@ -88,6 +88,9 @@ class RENDER_PT_hwrt(bpy.types.Panel):
         row = layout.row()
         row.active = scene.hwrt.raster.use_shadows
         row.prop(scene.hwrt, "shadow_mode")
+        if scene.hwrt.shadow_mode == 'ALL':
+            layout.prop(scene.hwrt, "shadow_samples")
+            layout.prop(scene.hwrt, "shadow_limit")
         if scene.hwrt.shadow_mode != 'OFF':
             layout.label(text="Opaque surfaces only. Other paths use shadow maps", icon='INFO')
         layout.prop(context.scene.hwrt, "sun_origin")

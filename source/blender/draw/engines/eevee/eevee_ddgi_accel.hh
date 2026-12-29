@@ -187,6 +187,7 @@ class RTSceneModule {
   ~RTSceneModule();
   bool textures_ready() const;
   void bind_textures(PassSimple &pass);
+  void bind_shadow_inputs(PassSimple &pass);
   static bool is_supported();
   void begin_sync(Consumers consumers);
   void sync_object(const ObjectRef &ob_ref);

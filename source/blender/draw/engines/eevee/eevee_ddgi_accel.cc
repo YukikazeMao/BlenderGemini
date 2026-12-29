@@ -67,6 +67,12 @@ struct RTSceneModule::TextureCache {
   Vector<Layer> layers;
   Vector<Layer> previous;
   Vector<float4> previous_params;
+  /* x = alpha multiplier, y = atlas layer, z = cull backface, w = use VSM for
+   * this candidate. The following two vectors describe the UV transform. */
+  draw::StorageArrayBuffer<float4, 1> coverage_buf = {"HWRT.Coverage"};
+  Vector<float4> previous_coverage;
+  bool shading = false;
+  int coverage_mode = 0;
   Texture atlas = {"HWRT.HitAtlas"};
   draw::StorageArrayBuffer<uint4, 1> uv_buf = {"HWRT.HitUV"};
   draw::StorageArrayBuffer<float4, 1> param_buf = {"HWRT.HitMaterial"};
@@ -672,8 +678,11 @@ void RTSceneModule::begin_sync(const Consumers consumers)
   pending_meshes_.clear();
   pending_lights_.clear();
   if (enabled_ && consumers_.surface_inputs()) {
-    const bool use_images = (inst_.settings().ray_tracing_options.flag &
-                             RAYTRACE_EEVEE_HWRT_TEXTURES) != 0;
+    const bool surface_images = consumers_.diffuse ||
+                                (consumers_.reflections &&
+                                 (inst_.settings().ray_tracing_options.flag &
+                                  RAYTRACE_EEVEE_HWRT_TEXTURES) != 0);
+    const bool use_images = surface_images || consumers_.shadows;
     if (textures_ && textures_->enabled != use_images) {
       textures_.reset();
     }
@@ -684,9 +693,15 @@ void RTSceneModule::begin_sync(const Consumers consumers)
       textures_->param_buf[0] = float4(0.0f);
       textures_->uv_buf.push_update();
       textures_->param_buf.push_update();
+      if (consumers_.shadows) {
+        textures_->coverage_buf[0] = float4(0.0f);
+        textures_->coverage_buf.push_update();
+      }
     }
     textures_->release();
     textures_->layers.clear();
+    textures_->shading = surface_images;
+    textures_->coverage_mode = 0;
     textures_->slots.clear();
     textures_->ready = false;
   }
@@ -1462,9 +1477,104 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
   const int64_t count = tri_normal_buf_.size();
   const int64_t param_count = 12 * t.slots.size();
   const int64_t limit = int64_t(GPU_max_storage_buffer_size()) / 16;
+  /* No candidate may read a partial table. A size failure selects native visibility. */
+  t.coverage_mode = consumers_.shadows ? 2 : 0;
   if (count == 0 || param_count == 0 || count > limit || param_count > limit) {
     t.has_uv = false;
     return;
+  }
+  if (consumers_.shadows) {
+    int cutouts = 0, culled = 0, mapped = 0, unsupported = 0;
+    /* A compact instance directory shares a buffer with per-slot coverage. This
+     * leaves draw-manager object-info and resource-ID bindings intact. */
+    const int64_t directory = instance_buf_.size();
+    const int64_t elements = directory + 3 * t.slots.size();
+    if (t.coverage_buf.size() != elements) {
+      t.previous_coverage.clear();
+    }
+    t.coverage_buf.resize(elements);
+    for (int i : IndexRange(directory)) {
+      uint4 inst = instance_buf_[i];
+      inst.y = uint(directory) + inst.y * 3u;
+      std::memcpy(&t.coverage_buf[i], &inst, sizeof(uint4));
+    }
+    for (int i : t.slots.index_range()) {
+      const auto &slot = t.slots[i];
+      float4 *args = &t.coverage_buf[directory + 3 * i];
+      args[0] = float4(1.0f, -1.0f, 0.0f, 0.0f);
+      args[1] = args[2] = float4(0.0f);
+      const blender::Material *ma = slot.material;
+      if (!ma) {
+        continue;
+      }
+      if (ma->blend_flag & MA_BL_CULL_BACKFACE_SHADOW) {
+        args[0].z = 1.0f;
+        culled++;
+      }
+      if (!ma->nodetree || !(ma->blend_flag & MA_BL_TRANSPARENT_SHADOW)) {
+        continue;
+      }
+      const bNodeTree &tree = *ma->nodetree;
+      tree.ensure_topology_cache();
+      const bNode *output = find_eevee_material_output(tree);
+      const bNodeSocket *surf = output ? TextureCache::source(
+          output->input_by_identifier(UString("Surface"))) : nullptr;
+      if (surf == nullptr) {
+        continue;
+      }
+      const bNode &shader = surf->owner_node();
+      if (shader.type_legacy == SH_NODE_BSDF_TRANSPARENT) {
+        args[0].x = 0.0f;
+        cutouts++;
+        continue;
+      }
+      if (shader.type_legacy != SH_NODE_BSDF_PRINCIPLED) {
+        /* A mixed closure or a group can hide arbitrary transparent branches. */
+        if (ELEM(shader.type_legacy, SH_NODE_MIX_SHADER, SH_NODE_ADD_SHADER, NODE_GROUP)) {
+          args[0].w = 1.0f;
+          unsupported++;
+        }
+        continue;
+      }
+      const bNodeSocket *alpha = shader.input_by_identifier(UString("Alpha"));
+      if (!alpha) {
+        continue;
+      }
+      const bNodeSocket *src = TextureCache::source(alpha);
+      if (src && src->owner_node().type_legacy != SH_NODE_VALUE) {
+        const char *uv_name = slot.mesh->default_uv_map_name().c_str();
+        float4 mapping[12] = {};
+        mapping[2] = float4(1.0f);
+        if (uv_name[0] && t.channel(src, uv_name, inst_.scene->r.cfra, 0, mapping)) {
+          args[0].x = mapping[2].x;
+          args[0].y = mapping[3].x;
+          args[1] = mapping[4];
+          args[2] = mapping[5];
+          mapped++;
+        }
+        else {
+          args[0].w = 1.0f;
+          t.rejected++;
+          unsupported++;
+        }
+      }
+      else {
+        const bNodeSocket *value = src ? src : alpha;
+        if (value->default_value) {
+          args[0].x = static_cast<const bNodeSocketValueFloat *>(value->default_value)->value;
+          cutouts += int(args[0].x < 1.0f);
+        }
+      }
+    }
+    t.coverage_mode = int(cutouts + culled + mapped + unsupported > 0);
+    /* Vulkan still needs a bound buffer for the fully opaque branch. */
+    const int64_t bytes = upload_table(t.coverage_buf, t.previous_coverage, true);
+    if (BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+      std::fprintf(stderr,
+                   "HWRTCoverage mode=%d constant=%d cull=%d mapped=%d fallback=%d bytes=%lld\n",
+                   t.coverage_mode, cutouts, culled, mapped, unsupported,
+                   static_cast<long long>(bytes));
+    }
   }
   if (t.param_buf.size() != param_count) {
     t.previous_params.clear();
@@ -1475,6 +1585,9 @@ void RTSceneModule::sync_textures(bool mesh_dirty,
     float4 *params = &t.param_buf[12 * i];
     std::fill_n(params, 12, float4(0.0f));
     params[3] = float4(-1.0f);
+    if (!t.shading) {
+      continue;
+    }
     const char *uv_name = slot.mesh->default_uv_map_name().c_str();
     if (!slot.material || !slot.material->nodetree || !uv_name[0]) {
       no_uv += int(!uv_name[0]);
@@ -1651,7 +1764,28 @@ void RTSceneModule::prepare_textures()
 
 bool RTSceneModule::textures_ready() const
 {
-  return textures_ && textures_->ready;
+  return textures_ && textures_->shading && textures_->ready;
+}
+
+void RTSceneModule::bind_shadow_inputs(PassSimple &pass)
+{
+  BLI_assert(textures_ && consumers_.shadows);
+  TextureCache &t = *textures_;
+  if (!dummy_white_cookie_tx_.is_valid()) {
+    const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    dummy_white_cookie_tx_.ensure_2d_array(
+        gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1), 1, GPU_TEXTURE_USAGE_SHADER_READ, white);
+  }
+  pass.bind_tlas(0, tlas());
+  pass.bind_ssbo(5, &tri_normal_buf());
+  pass.bind_ssbo(7, &t.coverage_buf);
+  pass.bind_ssbo(12, &t.uv_buf);
+  GPUSamplerState repeat{GPU_SAMPLER_FILTERING_LINEAR};
+  repeat.extend_x = repeat.extend_yz = GPU_SAMPLER_EXTEND_MODE_REPEAT;
+  Texture *atlas = t.atlas.is_valid() ? &t.atlas : &dummy_white_cookie_tx_;
+  pass.bind_texture(8, atlas, repeat);
+  pass.bind_texture(9, atlas, GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
+  pass.push_constant("hwrt_coverage_mode", t.coverage_mode);
 }
 
 void RTSceneModule::bind_textures(PassSimple &pass)

@@ -117,6 +117,7 @@ template<bool is_transmission> struct EvalCtx {
     float shadow = 1.0f;
     if (ray_visibility >= 0.0f) {
       shadow = ray_visibility;
+      has_soft_shadow = has_soft_shadow || (light.flags & LIGHT_HWRT_SOFT) != 0;
     }
     else if (light.tilemap_index != LIGHT_NO_SHADOW) {
       /* The world sun can be allocated even when GPU extraction yields no energy. */
@@ -166,9 +167,12 @@ template<bool is_transmission> struct EvalCtx {
           float3 prev_lit = stack.cl[i].light_shadowed;
           eval_single_closure(
               util_tx, light, lv, shape, stack.cl[i], style_tint, attenuation, shadow);
-          if (is_directional &&
-              (ray_visibility >= 0.0f || (light.flags & LIGHT_HARD_SUN_IN_VOLUME) != 0) &&
-              stack.cl[i].type == LIGHT_DIFFUSE)
+          /* Preserve every hard HWRT light exactly across shadow-only filtering, including
+           * hard local emitters mixed with soft lights at the same pixel. */
+          bool hard = ray_visibility >= 0.0f ? (light.flags & LIGHT_HWRT_SOFT) == 0 :
+                                              is_directional &&
+                                                  (light.flags & LIGHT_HARD_SUN_IN_VOLUME) != 0;
+          if (hard && stack.cl[i].type == LIGHT_DIFFUSE)
           {
             hard_sun_full += stack.cl[i].light_unshadowed - prev_full;
             hard_sun_lit += stack.cl[i].light_shadowed - prev_lit;
