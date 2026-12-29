@@ -835,7 +835,7 @@ bool DeferredLayer::do_modify_radiance(const Instance &inst)
 {
   return inst.sampling.use_clamp_direct() || inst.sampling.use_clamp_indirect() ||
          inst.sampling.use_direct_scale() || inst.sampling.use_indirect_scale() ||
-         inst.ddgi_active();
+         inst.ddgi_active() || inst.wants_hwrt_gi();
 }
 
 static int diffuse_shadow_filters(const Instance &inst)
@@ -867,6 +867,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
   prepass_.end_sync();
 
   const bool has_any_closure = closure_bits_ != 0;
+  use_hwrt_gi_ = is_first_pass && this == &inst_.pipelines.deferred.opaque_layer_ &&
+                 (closure_bits_ & CLOSURE_DIFFUSE) &&
+                 inst_.wants_hwrt_gi() && inst_.rt_scene.is_valid();
   /* We need the feedback output in case of refraction in the next pass (see #126455). */
   const bool is_layer_refracted = (next_layer_has_transmission && has_any_closure);
   const bool has_transmit_closure = (closure_bits_ & (CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT));
@@ -1033,6 +1036,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
       PassSimple &pass = combine_ps_;
       pass.init();
       gpu::Shader *sh = inst_.shaders.static_shader_get(
+          use_hwrt_gi_ ? HWRT_GI_COMBINE :
           inst_.is_hwrt_engine ? HWRT_DEFERRED_COMBINE : DEFERRED_COMBINE);
       /* TODO(fclem): Could specialize directly with the pass index but this would break it for
        * OpenGL and Vulkan implementation which aren't fully supporting the specialize
@@ -1071,7 +1075,15 @@ void DeferredLayer::end_sync(bool is_first_pass,
                                 EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
       pass.shader_set(sh);
       /* Use stencil test to reject pixels not written by this layer. */
-      pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_BLEND_ADD_FULL | DRW_STATE_STENCIL_NEQUAL);
+      DRWState combine_state = DRW_STATE_WRITE_COLOR | DRW_STATE_STENCIL_NEQUAL;
+      if (use_hwrt_gi_) {
+        pass.bind_texture("gi_resolved_tx", &hwrt_gi_result_);
+        pass.push_constant("gi_display", inst_.scene->hwrt.debug_mode);
+      }
+      if (!use_hwrt_gi_ || inst_.scene->hwrt.debug_mode == 0) {
+        combine_state |= DRW_STATE_BLEND_ADD_FULL;
+      }
+      pass.state_set(combine_state);
       /* Render where stencil is not 0. */
       pass.state_stencil(0x0u, 0x0u, uint8_t(StencilBits::HEADER_BITS));
       pass.bind_texture("direct_radiance_txs", &direct_radiance_txs_);
@@ -1258,6 +1270,14 @@ gpu::Texture *DeferredLayer::render(View &render_view,
                                     gpu::Texture *radiance_behind_tx,
                                     bool is_refraction_layer)
 {
+  if (!use_hwrt_gi_) {
+    hwrt_gi_result_ = nullptr;
+    if (rt_buffer.diffuse_history.frames[0].is_valid() ||
+        rt_buffer.diffuse_history.frames[1].is_valid())
+    {
+      rt_buffer.diffuse_history.release();
+    }
+  }
   const bool diffuse = !is_refraction_layer && closure_count_ > 0 &&
                        (closure_bits_ & CLOSURE_DIFFUSE);
   const int filters = diffuse ? diffuse_shadow_filters(inst_) : 0;
@@ -1350,9 +1370,12 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   }
   direct_radiance_txs_.ensure_layer_views();
 
+  if (use_hwrt_gi_) {
+    hwrt_gi_result_ = rt_buffer.diffuse_history.render(inst_, render_view, extent);
+  }
   if (use_raytracing_) {
     indirect_result_ = inst_.raytracing.render(
-        rt_buffer, radiance_behind_tx, closure_bits_, render_view);
+        rt_buffer, radiance_behind_tx, closure_bits_, render_view, use_hwrt_gi_);
   }
   else if (use_split_radiance_) {
     indirect_result_ = inst_.raytracing.alloc_only(rt_buffer);

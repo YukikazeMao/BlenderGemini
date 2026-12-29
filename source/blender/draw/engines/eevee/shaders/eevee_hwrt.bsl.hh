@@ -12,6 +12,7 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_rt_shading_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
+#include "eevee_hwrt_surface.bsl.hh"
 
 namespace eevee::hwrt {
 
@@ -65,91 +66,12 @@ struct Trace {
   [[storage(8, read_write)]] uint4 (&bounce_buf)[];
   [[storage(9, read_write)]] uint (&out_cmd)[];
   [[storage(10, read)]] const uint (&in_cmd)[];
-  [[storage(11, read)]] const uint4 (&hit_uv)[];
-  [[storage(12, read)]] const float4 (&hit_params)[];
-  [[sampler(2)]] sampler2DArray hit_repeat_tx;
-  [[sampler(3)]] sampler2DArray hit_clamp_tx;
+  [[resource_table]] HitMaps maps;
   [[sampler(1)]] sampler2DDepth depth_tx;
   [[image(0, read, SFLOAT_16_16_16_16)]] const image2D ray_data_img;
   [[image(1, read_write, RAYTRACE_RAYTIME_FORMAT)]] image2D ray_time_img;
   [[image(2, read_write, RAYTRACE_RADIANCE_FORMAT)]] image2D ray_radiance_img;
 };
-
-/* The two sampler states share the same array. Use the hardware repeat path for
- * seamless interpolation across integer UVs. Extend, Clip and Mirror clamp at edges. */
-float3 sample_channel(const Trace &srt, uint base, int c, float layer, float2 uv, float lod)
-{
-  float4 u = srt.hit_params[base + 4u + 2u * uint(c)];
-  float4 v = srt.hit_params[base + 5u + 2u * uint(c)];
-  float2 st = float2(dot(u.xyz, float3(uv, 1.0f)), dot(v.xyz, float3(uv, 1.0f)));
-  int flags = int(u.w);
-  int extend = flags & 3;
-  int channel = (flags >> 2) & 7;
-  if (extend == 2 && (any(lessThan(st, float2(0.0f))) || any(greaterThan(st, float2(1.0f))))) {
-    return float3(0.0f);
-  }
-  if (extend == 3) {
-    st = 1.0f - abs(fract(st * 0.5f) * 2.0f - 1.0f);
-  }
-  float level = clamp(lod + v.w, 0.0f, 8.0f);
-  if ((flags & 32) != 0) {
-    level = floor(level + 0.5f);
-    float dim = exp2(8.0f - level);
-    st = (floor(st * dim) + 0.5f) / dim;
-  }
-  float4 color = extend == 0 ? textureLod(srt.hit_repeat_tx, float3(st, layer), level) :
-                               textureLod(srt.hit_clamp_tx, float3(st, layer), level);
-  return (channel == 0 ? color.rgb : float3(color[clamp(channel - 1, 0, 3)])) *
-         srt.hit_params[base + 2u][c];
-}
-
-DDGIMaterial sample_material(const Trace &srt,
-                             DDGIMaterial mat,
-                             uint slot,
-                             uint triangle,
-                             float2 bary,
-                             float area_inv,
-                             float footprint)
-{
-  uint base = slot * 12u;
-  float4 layers = srt.hit_params[base + 3u];
-  if (all(lessThan(layers, float4(0.0f)))) {
-    return mat;
-  }
-  uint4 packed_uv = srt.hit_uv[triangle];
-  if (packed_uv.w == 0xffffffffu || !(area_inv > 1e-18f)) {
-    return mat;
-  }
-  float2 uv = unpackHalf2x16(packed_uv.x) * (1.0f - bary.x - bary.y) +
-              unpackHalf2x16(packed_uv.y) * bary.x + unpackHalf2x16(packed_uv.z) * bary.y;
-  float lod = log2(max(1e-8f, footprint * 256.0f)) +
-              0.5f * (uintBitsToFloat(packed_uv.w) + log2(area_inv));
-  if (layers.x >= 0.0f || layers.z >= 0.0f) {
-    float4 raw = srt.hit_params[base];
-    float4 dielectric = srt.hit_params[base + 1u];
-    float3 albedo = raw.rgb;
-    float metal = raw.w;
-    if (layers.x >= 0.0f) {
-      albedo = saturate(sample_channel(srt, base, 0, layers.x, uv, lod));
-    }
-    if (layers.z >= 0.0f) {
-      metal = saturate(dot(sample_channel(srt, base, 2, layers.z, uv, lod),
-                           float3(0.2126f, 0.7152f, 0.0722f)));
-    }
-    float3 f0 = saturate(mix(dielectric.rgb, albedo, metal));
-    mat.specular_f0_and_f90 = float4(f0, saturate(max(metal, 50.0f * max(f0.x, max(f0.y, f0.z)))));
-    mat.diffuse_and_roughness.rgb = albedo * (1.0f - metal) * dielectric.w;
-  }
-  if (layers.y >= 0.0f) {
-    mat.diffuse_and_roughness.w = saturate(dot(sample_channel(srt, base, 1, layers.y, uv, lod),
-                                               float3(0.2126f, 0.7152f, 0.0722f)));
-  }
-  if (layers.w >= 0.0f) {
-    mat.emissive.rgb = max(float3(0.0f), sample_channel(srt, base, 3, layers.w, uv, lod));
-  }
-  return mat;
-}
-
 
 template<typename VolumeT>
 void trace_impl(Trace &srt,
@@ -263,7 +185,7 @@ void trace_impl(Trace &srt,
       cone += distance_out * min(roughness * roughness, 0.25f);
       float inv_area = abs(dot(normal_matrix[0], cross(normal_matrix[1], normal_matrix[2]))) /
                        max(length(area_normal), 1e-16f);
-      mat = sample_material(srt, mat, instance.y + min(tri.w & 65535u, instance.z - 1u),
+      mat = sample_material(srt.maps, mat, instance.y + min(tri.w & 65535u, instance.z - 1u),
                             instance.x + prim_id, bary, inv_area, cone / max(dot(Ng, V), 0.1f));
     }
     float r = mat.diffuse_and_roughness.w;
@@ -278,7 +200,26 @@ void trace_impl(Trace &srt,
     LightProbeSample samp = probes.load(float2(px), P, Ng, V);
     if (any(greaterThan(diff, float3(1e-5f)))) {
       float3 indirect = samp.volume_irradiance.evaluate_lambert(N).rgb;
-      if (gi.is_enabled()) {
+      if (gi.allow_hardware_gather() && (rt.hwrt_options & 64) != 0) {
+        /* A reflected point may be off camera. Do not reuse a primary screen-space
+         * value or the radiance of a baked irradiance volume for this intersection. */
+        indirect = float3(0.0f);
+        int count = clamp(rt.hwrt_diffuse_samples, 1, 64);
+        uint2 pixel = uint2(px) + uint2(1013u, 991u);
+        for (int j = 0; j < count; j++) {
+          float2 u = diffuse_sample(pixel, uint(rt.hwrt_sample), j, count);
+          float3 L = cosine_direction(N, u);
+          if (dot(Ng, L) > 0.0f) {
+            uint3 bounce_seed = uint3(pixel, seed + uint(j) * 127u + 31u);
+            indirect += gather_diffuse(scene, srt.maps, probes.spheres, rt.hwrt_lights,
+                                        (rt.hwrt_options & 16) != 0, P, Ng, L,
+                                        rt.hwrt_diffuse_distance, rt.hwrt_diffuse_clamp,
+                                        max(cone, 0.001f), bounce_seed).rgb;
+          }
+        }
+        indirect /= float(count);
+      }
+      else if (gi.is_enabled()) {
         indirect += gi.sample_radiance(P, N, V, N, true, false).diffuse *
                     gi.intensity();
       }

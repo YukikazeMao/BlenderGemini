@@ -104,6 +104,16 @@ struct ProbeRadiance {
 struct NoVolume {
   bool unused;
 
+  float3 diffuse_receiver(int2 /*pixel*/, float3 previous) const
+  {
+    return previous;
+  }
+
+  bool allow_hardware_gather() const
+  {
+    return true;
+  }
+
   bool is_enabled() const
   {
     return false;
@@ -129,6 +139,16 @@ struct DDGIResources {
   [[sampler(DDGI_IRRADIANCE_TEX_SLOT)]] const sampler2D ddgi_irradiance_tx;
   [[sampler(DDGI_DISTANCE_TEX_SLOT)]] const sampler2D ddgi_distance_tx;
   [[sampler(DDGI_PROBE_DATA_TEX_SLOT)]] const sampler2D ddgi_probe_data_tx;
+
+  float3 diffuse_receiver(int2 /*pixel*/, float3 previous) const
+  {
+    return previous;
+  }
+
+  bool allow_hardware_gather() const
+  {
+    return false;
+  }
 
   bool is_enabled() const
   {

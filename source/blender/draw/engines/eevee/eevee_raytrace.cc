@@ -493,7 +493,8 @@ void RayTraceModule::thickness_parameters_setup(const float4x4 &winmat, const in
 RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
                                       gpu::Texture *screen_radiance_back_tx,
                                       eClosureBits active_closures,
-                                      View &render_view)
+                                      View &render_view,
+                                      bool diffuse_gather)
 {
   using namespace blender::math;
   BLI_assert(use_raytracing_);
@@ -544,10 +545,16 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
   data_.hwrt_sample = int(inst_.sampling.sample_index());
   data_.hwrt_shadow_samples = std::clamp(options.hwrt_shadow_samples, 0, 2);
   data_.hwrt_queue_limit = two ? limit : 0;
+  const bool trace_indirect = ready && inst_.wants_hwrt_gi() && inst_.scene->hwrt.gi_secondary;
+  data_.hwrt_diffuse_distance = max_ff(inst_.scene->hwrt.gi_distance, 0.01f);
+  data_.hwrt_diffuse_clamp = inst_.scene->hwrt.gi_clamp;
+  data_.hwrt_diffuse_samples = std::clamp(inst_.scene->hwrt.gi_samples, 1, 64);
+  data_._pad_diffuse = 0;
   data_.hwrt_options = ready ? ((compact ? 1 : 0) | (two ? 2 : 0) |
                                  ((options.flag & RAYTRACE_EEVEE_HWRT_DEBUG) ? 4 : 0) |
                                  ((options.flag & RAYTRACE_EEVEE_HWRT_FILTER) ? 8 : 0) |
-                                 (inst_.rt_scene.textures_ready() ? 16 : 0)) : 0;
+                                 (inst_.rt_scene.textures_ready() ? 16 : 0) |
+                                 (diffuse_gather ? 32 : 0) | (trace_indirect ? 64 : 0)) : 0;
   const bool changed = rt_buffer.last_trace_mode != data_.hwrt_mode ||
                        rt_buffer.last_trace_options != data_.hwrt_options;
   data_.hwrt_history_valid = !changed && rt_buffer.radiance_feedback_tx.is_valid() &&

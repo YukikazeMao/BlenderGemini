@@ -77,6 +77,33 @@ struct RayTraceBuffer {
     }
   } shadow_history;
 
+  /** Unmodulated diffuse lighting and a separate geometry/rejection record per pixel. */
+  struct DiffuseHistory {
+    Texture frames[2];
+    float4x4 projection = float4x4::identity();
+    float4 depth_row = float4(0.0f);
+    uint64_t lighting = 0;
+    uint64_t environment = 0;
+    const Object *camera = nullptr;
+    int index = 0;
+    int frame = 0;
+    int sequence = 0;
+    int samples = 0;
+    float distance = 0.0f;
+    float clamp = 0.0f;
+    bool reusable = false;
+
+    void release()
+    {
+      frames[0].free();
+      frames[1].free();
+      reusable = false;
+      index = 0;
+    }
+
+    gpu::Texture *render(Instance &inst, View &view, int2 extent);
+  } diffuse_history;
+
   /**
    * Radiance feedback of the deferred layer for next sample's reflection or next layer's
    * transmission.
@@ -313,7 +340,8 @@ class RayTraceModule {
   RayTraceResult render(RayTraceBuffer &rt_buffer,
                         gpu::Texture *screen_radiance_back_tx,
                         eClosureBits active_closures,
-                        View &render_view);
+                        View &render_view,
+                        bool diffuse_gather = false);
 
   /**
    * Only allocate the RayTraceResult results buffers to be used by other passes.

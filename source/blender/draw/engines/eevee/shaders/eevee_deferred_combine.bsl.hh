@@ -17,6 +17,47 @@
 
 namespace eevee::deferred {
 
+/** A separate surface-only shader. No volume data or sampler is bound here. */
+struct HardwareDiffuse {
+  [[sampler(9)]] sampler2DArray gi_resolved_tx;
+  [[push_constant]] const int gi_display;
+
+  bool is_enabled() const
+  {
+    return false;
+  }
+  float intensity() const
+  {
+    return 0.0f;
+  }
+  eevee::ddgi::ProbeRadiance sample_radiance(float3 /*P*/, float3 /*N*/, float3 /*V*/,
+                                             float3 /*R*/, bool /*diffuse*/, bool /*glossy*/) const
+  {
+    eevee::ddgi::ProbeRadiance empty = {float3(0.0f), float3(0.0f)};
+    return empty;
+  }
+  float3 diffuse_receiver(int2 pixel, float3 /*previous*/) const
+  {
+    return texelFetch(gi_resolved_tx, int3(pixel, 0), 0).rgb;
+  }
+  float4 diagnostic(int2 pixel) const
+  {
+    float4 value = texelFetch(gi_resolved_tx, int3(pixel, 0), 0);
+    float length = texelFetch(gi_resolved_tx, int3(pixel, 1), 0).w;
+    if (gi_display == 2) {
+      return float4(float3(value.a), 1.0f);
+    }
+    if (gi_display == 3) {
+      return float4(float3(length / 12.0f), 1.0f);
+    }
+    if (gi_display == 4) {
+      return length > 0.0f ? float4(0.0f, 1.0f, 0.0f, 1.0f) :
+                             float4(1.0f, 0.0f, 0.0f, 1.0f);
+    }
+    return float4(value.rgb, 1.0f);
+  }
+};
+
 struct Combine {
   /* NOTE: Both light IDs have a valid specialized assignment of '-1' so only when default is
    * present will we instead dynamically look-up ID from the uniform buffer. */
@@ -155,6 +196,10 @@ void combine_frag_impl(Combine &srt,
 
         if (srt.use_split_radiance) {
           closure_indirect_light = srt.load_radiance_indirect(texel, layer_index);
+          if (cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
+            /* Replace before tint, VBAO, denoising passes, feedback and clamping. */
+            closure_indirect_light = ddgi.diffuse_receiver(texel, closure_indirect_light);
+          }
         }
 
         float closure_weight = reduce_add(cl.color);
@@ -400,6 +445,19 @@ template void combine_frag_impl<eevee::ddgi::NoVolume>(
     const CombineVertOut &,
     CombineFragOut &);
 
+template void combine_frag_impl<HardwareDiffuse>(
+    Combine &,
+    RenderPassOutput &,
+    const draw::View &,
+    const Uniform &,
+    const HiZ &,
+    const ::gbuffer::Reader &,
+    const eevee::vbao::VBAOResources &,
+    const HardwareDiffuse &,
+    const float4,
+    const CombineVertOut &,
+    CombineFragOut &);
+
 [[fragment, early_fragment_tests]]
 void combine_frag([[resource_table]] Combine &srt,
                   [[resource_table]] RenderPassOutput &render_passes,
@@ -432,6 +490,25 @@ void combine_surface_frag([[resource_table]] Combine &srt,
   combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out);
 }
 
+[[fragment, early_fragment_tests]]
+void combine_gi_frag([[resource_table]] Combine &srt,
+                  [[resource_table]] RenderPassOutput &render_passes,
+                  [[resource_table]] const draw::View &views,
+                  [[resource_table]] const Uniform &uni,
+                  [[resource_table]] const HiZ &hiz,
+                  [[resource_table]] const ::gbuffer::Reader &reader,
+                  [[resource_table]] const eevee::vbao::VBAOResources &vbao,
+                  [[resource_table]] const HardwareDiffuse &ddgi,
+                  [[frag_coord]] const float4 frag_co,
+                  [[in]] const CombineVertOut &v_out,
+                  [[out]] CombineFragOut &frag_out)
+{
+  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out);
+  if (ddgi.gi_display != 0) {
+    frag_out.combined = ddgi.diagnostic(int2(frag_co.xy));
+  }
+}
+
 }  // namespace eevee::deferred
 
 PipelineGraphic eevee_deferred_combine(eevee::deferred::combine_vert,
@@ -439,3 +516,6 @@ PipelineGraphic eevee_deferred_combine(eevee::deferred::combine_vert,
 
 PipelineGraphic eevee_hwrt_deferred_combine(eevee::deferred::combine_vert,
                                             eevee::deferred::combine_surface_frag);
+
+PipelineGraphic eevee_hwrt_gi_combine(eevee::deferred::combine_vert,
+                                       eevee::deferred::combine_gi_frag);

@@ -121,6 +121,7 @@ class Instance : public DrawEngine {
   const bool is_hwrt_engine;
   const SceneEEVEE &settings() const;
   bool wants_hwrt_shadows() const;
+  bool wants_hwrt_gi() const;
 
   ShaderModule &shaders;
   SyncModule sync;

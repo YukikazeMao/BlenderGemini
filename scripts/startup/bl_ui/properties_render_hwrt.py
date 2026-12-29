@@ -95,6 +95,20 @@ class RENDER_PT_hwrt(bpy.types.Panel):
             layout.label(text="Opaque surfaces only. Other paths use shadow maps", icon='INFO')
         layout.prop(context.scene.hwrt, "sun_origin")
         layout.prop(context.scene.hwrt, "sun_size")
+        layout.separator()
+        options = scene.hwrt
+        layout.prop(options, "gi_mode")
+        if options.gi_mode == 'DIFFUSE':
+            layout.prop(options, "gi_reconstruction")
+            layout.prop(options, "gi_samples")
+            layout.prop(options, "gi_distance")
+            layout.prop(options, "gi_clamp")
+            row = layout.row()
+            row.active = options.raster.use_raytracing
+            row.prop(options, "gi_secondary")
+            layout.prop(options, "debug_mode")
+            if options.debug_mode != 'BEAUTY':
+                layout.label(text="Diagnostic view also affects renders", icon='INFO')
 
 
 classes = (

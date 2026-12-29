@@ -75,6 +75,12 @@ bool Instance::wants_hwrt_shadows() const
          !is_baking() && !camera.is_panoramic();
 }
 
+bool Instance::wants_hwrt_gi() const
+{
+  return is_hwrt_engine && scene->hwrt.gi_mode == 1 && !is_baking() &&
+         !use_studio_light() && !camera.is_panoramic();
+}
+
 void Instance::init()
 {
   this->draw_ctx = DRW_context_get();
@@ -428,6 +434,7 @@ void Instance::begin_sync()
   consumers.probes = ddgi && ddgi->wants_rt_scene();
   consumers.reflections = raytracing.wants_hwrt();
   consumers.shadows = wants_hwrt_shadows();
+  consumers.diffuse = wants_hwrt_gi();
   rt_scene.begin_sync(consumers);
   rt_thickness.begin_sync();
   outline.begin_sync();

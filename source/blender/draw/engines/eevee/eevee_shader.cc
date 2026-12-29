@@ -370,6 +370,12 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_deferred_combine";
     case HWRT_DEFERRED_COMBINE:
       return "eevee_hwrt_deferred_combine";
+    case HWRT_GI_COMBINE:
+      return "eevee_hwrt_gi_combine";
+    case HWRT_GI_TRACE:
+      return "eevee_hwrt_gi_trace";
+    case HWRT_GI_RESOLVE:
+      return "eevee_hwrt_gi_resolve";
     case HWRT_LIGHT_SINGLE:
       return "eevee_deferred_hwrt_light_single";
     case HWRT_LIGHT_DOUBLE:

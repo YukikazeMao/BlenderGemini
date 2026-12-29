@@ -395,6 +395,8 @@ class DeferredLayer : DeferredLayerBase {
   Texture tile_mask_tx_ = {"tile_mask_tx_"};
 
   RayTraceResult indirect_result_;
+  bool use_hwrt_gi_ = false;
+  gpu::Texture *hwrt_gi_result_ = nullptr;
 
   bool use_split_radiance_ = true;
   /* Output radiance from the combine shader instead of copy. Allow passing unclamped result. */

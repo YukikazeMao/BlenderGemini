@@ -8577,8 +8577,67 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Shadow Samples", "Visibility samples per soft emitter");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  static const EnumPropertyItem hwrt_gi_modes[] = {
+      {0, "OFF", 0, "Off", "Keep the current EEVEE indirect lighting"},
+      {1, "DIFFUSE", 0, "Ray Traced", "One diffuse bounce on deferred surfaces"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "gi_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, hwrt_gi_modes);
+  RNA_def_property_ui_text(prop, "Diffuse GI", "Indirect lighting independent of reflections");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem hwrt_reconstruction[] = {
+      {0, "TEMPORAL", 0, "Interactive", "Half width and height with spatial and interactive temporal filtering"},
+      {1, "FULL", 0, "Full Resolution", "Unfiltered transport at every output pixel"},
+      {2, "HALF", 0, "Half Resolution", "Half width and height with nearest reconstruction"},
+      {3, "SPATIAL", 0, "Spatial", "Half width and height with depth and normal guided reconstruction"},
+      {4, "FULL_SPATIAL", 0, "Full + Spatial", "Full resolution with a guided spatial filter"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "gi_reconstruction", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, hwrt_reconstruction);
+  RNA_def_property_ui_text(prop, "Reconstruction", "Diffuse ray density and reconstruction");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 1, 64);
+  RNA_def_property_ui_range(prop, 1, 16, 1, 0);
+  RNA_def_property_ui_text(prop, "Rays", "Diffuse rays per traced pixel per EEVEE sample");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_secondary", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_secondary", 1);
+  RNA_def_property_ui_text(prop, "In Reflections", "Trace diffuse light at hardware reflection hits");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_distance", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.01f, 1.0e6f);
+  RNA_def_property_ui_range(prop, 0.01f, 1000.0f, 1, 2);
+  RNA_def_property_ui_text(prop, "Distance", "World distance after which a diffuse ray sees the World");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_clamp", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.0f, 65000.0f);
+  RNA_def_property_ui_range(prop, 0.0f, 100.0f, 1, 2);
+  RNA_def_property_ui_text(prop, "Clamp", "Limit the peak component per diffuse ray. Zero disables clamping");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem hwrt_diagnostics[] = {
+      {0, "BEAUTY", 0, "Combined", "Use the normal EEVEE combine pass"},
+      {1, "IRRADIANCE", 0, "Diffuse Lighting", "Incident diffuse lighting divided by pi, before albedo"},
+      {2, "DISTANCE", 0, "Hit Distance", "Mean ray segment length divided by the tracing distance"},
+      {3, "HISTORY", 0, "History", "Accepted history length for this pixel"},
+      {4, "REJECTION", 0, "Coverage", "Missing gather support is red and valid support is green"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "debug_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, hwrt_diagnostics);
+  RNA_def_property_ui_text(prop, "Display", "Visualize diffuse transport on opaque surfaces");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "sun_origin", PROP_FLOAT, PROP_TRANSLATION);
-  RNA_def_property_ui_text(prop, "Sun Projection Origin", "World-space center for sun cookies");
+  RNA_def_property_ui_text(prop, "Sun Projection Origin", "World center of the offscreen procedural sun projection atlas");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "sun_size", PROP_FLOAT, PROP_DISTANCE);

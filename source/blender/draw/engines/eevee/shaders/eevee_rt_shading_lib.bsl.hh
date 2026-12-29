@@ -182,10 +182,10 @@ float3 eval_light_gobo(
   return max(float3(0.0f), mix(float3(1.0f), pattern, blend_strength));
 }
 
-bool trace_shadow_ray(const accelerationStructure scene_as,
+bool trace_shadow_segment(const accelerationStructure scene_as,
                       float3 origin,
                       float3 dir,
-                      float max_dist)
+                      float max_dist, float tmin, float end_margin)
 {
   rayQuery q;
   rayQueryInitialize(q,
@@ -193,12 +193,20 @@ bool trace_shadow_ray(const accelerationStructure scene_as,
                      gpu_RayFlagsTerminateOnFirstHit | gpu_RayFlagsOpaque,
                      0x02u,
                      origin,
-                     0.01f,
+                     tmin,
                      dir,
-                     max(max_dist - 0.02f, 0.01f));
+                     max(max_dist - end_margin, tmin));
   while (rayQueryProceed(q)) {
   }
   return rayQueryGetIntersectionType(q, true) != gpu_RayQueryCommittedIntersectionNone;
+}
+
+bool trace_shadow_ray(const accelerationStructure scene_as,
+                      float3 origin,
+                      float3 dir,
+                      float max_dist)
+{
+  return trace_shadow_segment(scene_as, origin, dir, max_dist, 0.01f, 0.02f);
 }
 
 float3 reflection_fresnel(float4 specular, float cos_angle)
@@ -208,7 +216,7 @@ float3 reflection_fresnel(float4 specular, float cos_angle)
   return mix(specular.rgb, float3(specular.w), x2 * x2 * x);
 }
 
-float3 eval_direct_lights(const RayTrace &srt,
+float3 eval_direct_lights_impl(const RayTrace &srt,
                           int light_count,
                           uint inst_id,
                           float3 P_hit,
@@ -219,13 +227,16 @@ float3 eval_direct_lights(const RayTrace &srt,
                           float4 specular,
                           float roughness,
                           uint3 sample_seed,
-                          int shadow_samples)
+                          int shadow_samples, bool fine_visibility)
 {
   const float NV = max(dot(N_hit, V_hit), 1e-4f);
   const float3 diffuse_brdf = diffuse * M_1_PI;
   const bool use_glossy = specular.w > 0.0f;
   float3 direct = float3(0.0f);
-  float3 shadow_origin = P_hit + Ng_hit * 0.015f;
+  /* Diffuse transport can originate on the far side of a millimeter-thick surface.
+   * Keep the original probe and reflection tolerances on their established paths. */
+  float offset = fine_visibility ? max(0.00012f, reduce_max(abs(P_hit)) * 1.5e-6f) : 0.015f;
+  float3 shadow_origin = P_hit + Ng_hit * offset;
 
   /* Sample full unoccluded RGB contributions with replacement. Only shadowed lights
    * enter the reservoirs. Keep DDGI and the zero-sample reference path exhaustive. */
@@ -294,7 +305,14 @@ float3 eval_direct_lights(const RayTrace &srt,
     gobo_tint *= blocker_fac;
 
     if (samples == 0 && l.extra.w > 0.5f) {
-      if (trace_shadow_ray(srt.scene_as, shadow_origin, L, dist)) {
+      float3 dir = L;
+      float ray_length = dist;
+      if (fine_visibility && light_type != DDGI_LIGHT_TYPE_SUN) {
+        dir = normalize_and_get_length(l.position_and_type.xyz - shadow_origin, ray_length);
+      }
+      if (trace_shadow_segment(srt.scene_as, shadow_origin, dir, ray_length,
+                               fine_visibility ? offset * 0.25f : 0.01f,
+                               fine_visibility ? offset * 0.5f : 0.02f)) {
         continue;
       }
     }
@@ -340,6 +358,23 @@ float3 eval_direct_lights(const RayTrace &srt,
   }
 
   return direct;
+}
+
+float3 eval_direct_lights(const RayTrace &srt,
+                          int light_count,
+                          uint inst_id,
+                          float3 P_hit,
+                          float3 N_hit,
+                          float3 Ng_hit,
+                          float3 V_hit,
+                          float3 diffuse,
+                          float4 specular,
+                          float roughness,
+                          uint3 sample_seed,
+                          int shadow_samples)
+{
+  return eval_direct_lights_impl(srt, light_count, inst_id, P_hit, N_hit, Ng_hit, V_hit, diffuse,
+                                 specular, roughness, sample_seed, shadow_samples, false);
 }
 
 }  // namespace eevee::ddgi

@@ -108,6 +108,11 @@ struct [[host_shared]] RayTraceData {
   int hwrt_shadow_samples;
   int hwrt_queue_limit;
   int hwrt_history_valid;
+  /** Only used for the extra diffuse gather at HWRT reflection hits. */
+  float hwrt_diffuse_distance;
+  float hwrt_diffuse_clamp;
+  int hwrt_diffuse_samples;
+  int _pad_diffuse;
 
   struct ScreenThicknessParameters fast_gi_thickness;
   struct ScreenThicknessParameters ray_thickness;

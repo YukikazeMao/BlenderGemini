@@ -108,6 +108,9 @@ void World::sync()
   }
 
   inst_.light_probes.sync_world(bl_world, has_update);
+  if (inst_.is_hwrt_engine && has_update) {
+    environment_version_++;
+  }
 
   if (inst_.is_viewport() && has_update) {
     /* Catch lookdev viewport properties updates. */

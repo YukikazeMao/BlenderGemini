@@ -132,7 +132,11 @@ void generate_rays([[resource_table]] RayGenerate &srt,
   gbuffer::Header gbuf_header = reader.read_header(texel_fullres);
   ClosureUndetermined closure = reader.read_bin(texel_fullres, srt.closure_index);
 
-  if (closure.type == CLOSURE_NONE_ID) {
+  /* The independent diffuse gather owns its resolution and reconstruction history.
+   * Keep the reflection queue available to every glossy or transmissive closure. */
+  if (closure.type == CLOSURE_NONE_ID ||
+      (closure.type == CLOSURE_BSDF_DIFFUSE_ID && (uni.raytrace_buf.hwrt_options & 32) != 0))
+  {
     imageStore(srt.out_ray_data_img, texel, float4(0.0f));
     return;
   }

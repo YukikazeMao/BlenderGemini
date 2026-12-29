@@ -43,6 +43,7 @@ class World {
 
   /* Used to detect if world change. */
   blender::World *prev_original_world = nullptr;
+  uint64_t environment_version_ = 0;
 
   /* Used when the scene doesn't have a world. */
   blender::World *default_world_ = nullptr;
@@ -64,6 +65,11 @@ class World {
 
   /* Setup and request the background shader. */
   void sync();
+
+  uint64_t environment_version() const
+  {
+    return environment_version_;
+  }
 
   bool has_volume() const
   {
