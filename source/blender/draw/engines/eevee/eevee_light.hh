@@ -214,6 +214,9 @@ class LightModule {
   struct LightBakeEntry {
     ListBaseT<LinkData> gpumaterials = {nullptr, nullptr};
     bNodeTree *last_nodetree = nullptr;
+    bool constant_emission = false;
+    float4 last_color = float4(0.0f);
+    float last_strength = 0.0f;
   };
   struct CookieBakeItem {
     int layer = 0;

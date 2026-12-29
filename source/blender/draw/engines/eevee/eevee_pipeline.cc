@@ -1174,12 +1174,14 @@ static void filter_diffuse_shadows(Instance &inst,
   }
   if (inst.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
     std::fprintf(stderr,
-                 "HWRTShadowFilter temporal=%d valid=%d bilateral=%d atrous=%d frame=%d\n",
+                 "HWRTShadowFilter temporal=%d valid=%d bilateral=%d atrous=%d frame=%d "
+                 "lighting=%llu\n",
                  int(temporal),
                  int(valid),
                  int(bilateral),
                  int(atrous),
-                 inst.scene->r.cfra);
+                 inst.scene->r.cfra,
+                 static_cast<unsigned long long>(inst.rt_scene.radiance_version()));
   }
   if (temporal && (G.debug & G_DEBUG)) {
     printf("EEVEE shadow history %s %dx%d\n", valid ? "reuse" : "reset", extent.x, extent.y);

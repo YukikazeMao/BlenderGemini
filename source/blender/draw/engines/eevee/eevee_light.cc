@@ -150,6 +150,38 @@ static const bNode *find_active_light_output(const bNodeTree &ntree)
   return fallback;
 }
 
+/* A recalc bit on an animated lamp is not proof of a change in its projection.
+ * Only the direct Emission -> Output graph, with both inputs constant, can opt
+ * out of redundant invalidations. Node groups, images, socket links and edited
+ * values still follow the regular material invalidation path. */
+static bool plain_light_emission(const bNodeTree &tree, float4 &color, float &strength)
+{
+  const bNode *output = find_active_light_output(tree);
+  if (!output || tree.all_nodes().size() != 2 || output->input_sockets().is_empty()) {
+    return false;
+  }
+  const Span<const bNodeSocket *> links = output->input_sockets()[0]->logically_linked_sockets();
+  if (links.size() != 1) {
+    return false;
+  }
+  const bNode &node = links.first()->owner_node();
+  if (node.type_legacy != SH_NODE_EMISSION || node.is_muted() ||
+      node.input_sockets().size() < 2)
+  {
+    return false;
+  }
+  const bNodeSocket &c = *node.input_sockets()[0];
+  const bNodeSocket &v = *node.input_sockets()[1];
+  if (c.type != SOCK_RGBA || v.type != SOCK_FLOAT || c.is_logically_linked() ||
+      v.is_logically_linked())
+  {
+    return false;
+  }
+  color = float4(c.default_value_typed<bNodeSocketValueRGBA>()->value);
+  strength = v.default_value_typed<bNodeSocketValueFloat>()->value;
+  return true;
+}
+
 static const bNode *find_upstream_node(const bNodeSocket &sock,
                                        int16_t target_type,
                                        const bNodeSocket **r_from_socket = nullptr,
@@ -1083,7 +1115,19 @@ void LightModule::end_sync()
              light.style_light_uid != 0)
     {
       LightBakeEntry &entry = node_cookie_gpumats_.lookup_or_add_default(light.style_light_uid);
-      if (light.style_nodetree_dirty || entry.last_nodetree != light.style_nodetree) {
+      float4 color(0.0f);
+      float strength = 0.0f;
+      const bool plain = inst_.is_hwrt_engine &&
+                         plain_light_emission(*light.style_nodetree, color, strength);
+      const bool same = plain && entry.constant_emission && color == entry.last_color &&
+                        strength == entry.last_strength;
+      const bool value_edit = plain && !same;
+      entry.constant_emission = plain;
+      entry.last_color = color;
+      entry.last_strength = strength;
+      if (value_edit || (light.style_nodetree_dirty && !same) ||
+          entry.last_nodetree != light.style_nodetree)
+      {
         GPU_material_free(&entry.gpumaterials);
         entry.last_nodetree = light.style_nodetree;
         cookie_bake_revision_++;
