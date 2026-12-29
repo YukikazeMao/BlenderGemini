@@ -11,6 +11,7 @@
 #pragma once
 
 #include <fmt/format.h>
+#include <memory>
 
 #include "CLG_log.h"
 
@@ -130,7 +131,12 @@ class Instance : public DrawEngine {
   LightModule lights;
   AmbientOcclusion ambient_occlusion;
   RTSceneModule rt_scene;
-  DDGIModule ddgi;
+  /** Allocated only in the original engine. No volume textures or sentinel UBO in HWRT. */
+  std::unique_ptr<DDGIModule> ddgi;
+  bool ddgi_active() const
+  {
+    return ddgi && ddgi->is_active();
+  }
   RTThicknessModule rt_thickness;
   VBAOModule vbao;
   OutlineModule outline;
@@ -225,7 +231,7 @@ class Instance : public DrawEngine {
         lights(*this),
         ambient_occlusion(*this, uniform_data.data.ao),
         rt_scene(*this),
-        ddgi(*this),
+        ddgi(hwrt ? nullptr : std::make_unique<DDGIModule>(*this)),
         rt_thickness(*this),
         vbao(*this),
         outline(*this),

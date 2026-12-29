@@ -8546,6 +8546,15 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
   RNA_def_property_struct_type(prop, "SceneEEVEE");
   RNA_def_property_flag(prop, PROP_NEVER_NULL);
   RNA_def_property_ui_text(prop, "Raster", "Independent EEVEE settings for HWRT");
+
+  prop = RNA_def_property(srna, "sun_origin", PROP_FLOAT, PROP_TRANSLATION);
+  RNA_def_property_ui_text(prop, "Sun Projection Origin", "World-space center for sun cookies");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "sun_size", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_ui_text(prop, "Sun Half Extent", "Half extent of the sun projection plane");
+  RNA_def_property_range(prop, 0.001f, 1.0e6f);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 }
 
 static void rna_def_scene_eevee(BlenderRNA *brna)

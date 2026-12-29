@@ -824,7 +824,7 @@ bool DeferredLayer::do_modify_radiance(const Instance &inst)
 {
   return inst.sampling.use_clamp_direct() || inst.sampling.use_clamp_indirect() ||
          inst.sampling.use_direct_scale() || inst.sampling.use_indirect_scale() ||
-         inst.ddgi.is_active();
+         inst.ddgi_active();
 }
 
 static int diffuse_shadow_filters(const Instance &inst)
@@ -845,7 +845,7 @@ static int diffuse_shadow_filters(const Instance &inst)
 bool DeferredLayer::do_split_direct_indirect_radiance(const Instance &inst)
 {
   return do_merge_direct_indirect_eval(inst) &&
-         (do_modify_radiance(inst) || inst.vbao.enabled() || inst.ddgi.is_active() ||
+         (do_modify_radiance(inst) || inst.vbao.enabled() || inst.ddgi_active() ||
           inst.film.oidn_enabled() || diffuse_shadow_filters(inst));
 }
 
@@ -1014,7 +1014,8 @@ void DeferredLayer::end_sync(bool is_first_pass,
     {
       PassSimple &pass = combine_ps_;
       pass.init();
-      gpu::Shader *sh = inst_.shaders.static_shader_get(DEFERRED_COMBINE);
+      gpu::Shader *sh = inst_.shaders.static_shader_get(
+          inst_.is_hwrt_engine ? HWRT_DEFERRED_COMBINE : DEFERRED_COMBINE);
       /* TODO(fclem): Could specialize directly with the pass index but this would break it for
        * OpenGL and Vulkan implementation which aren't fully supporting the specialize
        * constant. */
@@ -1066,7 +1067,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
       pass.bind_resources(inst_.uniform_data);
       pass.bind_resources(inst_.hiz_buffer.front);
       inst_.vbao.bind_resources(pass);
-      inst_.ddgi.bind_resources(pass);
+      if (inst_.ddgi) {
+        inst_.ddgi->bind_resources(pass);
+      }
       pass.bind_texture(FAST_GI_VISIBILITY_TEX_SLOT, &inst_.raytracing.fast_gi_visibility_tx());
       pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
       pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
@@ -1258,7 +1261,7 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     inst_.rt_thickness.render(render_view, extent, is_refraction_layer);
   }
   inst_.vbao.render(
-      render_view, extent, use_raytracing_ && inst_.raytracing.use_fast_gi(), inst_.ddgi.is_active());
+      render_view, extent, use_raytracing_ && inst_.raytracing.use_fast_gi(), inst_.ddgi_active());
 
   /* Only three layers of closures are ever written,. */
   direct_radiance_txs_.acquire_2d_array(extent,
@@ -1421,7 +1424,9 @@ void DeferredPipeline::render(View & /*main_view*/,
 
   /* Update DDGI probes once per sample before deferred layers (independent of G-Buffer/Hi-Z). */
   opaque_layer_.inst_.rt_scene.prepare(render_view);
-  opaque_layer_.inst_.ddgi.update(render_view);
+  if (opaque_layer_.inst_.ddgi) {
+    opaque_layer_.inst_.ddgi->update(render_view);
+  }
 
   GPU_debug_group_begin("Deferred.Opaque");
   feedback_tx = opaque_layer_.render(render_view,

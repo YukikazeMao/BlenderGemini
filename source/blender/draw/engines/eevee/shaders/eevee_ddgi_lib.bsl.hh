@@ -99,6 +99,31 @@ struct ProbeRadiance {
   float3 glossy;
 };
 
+/** No linked volume, sampler or uniform. The compiler eliminates the probe code
+ * for the independent engine while preserving the original shader interfaces. */
+struct NoVolume {
+  bool unused;
+
+  bool is_enabled() const
+  {
+    return false;
+  }
+  float intensity() const
+  {
+    return 0.0f;
+  }
+  ProbeRadiance sample_radiance(float3 unused_P,
+                                float3 unused_N,
+                                float3 unused_V,
+                                float3 unused_direction,
+                                bool unused_diffuse,
+                                bool unused_glossy) const
+  {
+    ProbeRadiance empty = {float3(0.0f), float3(0.0f)};
+    return empty;
+  }
+};
+
 struct DDGIResources {
   [[uniform(DDGI_BUF_SLOT)]] const DDGIVolumeData &ddgi_data;
   [[sampler(DDGI_IRRADIANCE_TEX_SLOT)]] const sampler2D ddgi_irradiance_tx;
@@ -108,6 +133,11 @@ struct DDGIResources {
   bool is_enabled() const
   {
     return (ddgi_data.flags_and_frame.x & DDGI_FLAG_ENABLED) != 0;
+  }
+
+  float intensity() const
+  {
+    return ddgi_data.intensity_and_bounce.x;
   }
 
   int3 probe_counts() const

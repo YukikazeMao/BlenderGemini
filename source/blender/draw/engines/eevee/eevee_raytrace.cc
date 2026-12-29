@@ -12,6 +12,7 @@
 #include "GPU_capabilities.hh"
 #include "BLI_path_utils.hh"
 #include <cstdio>
+#include <cstdlib>
 
 #include "eevee_instance.hh"
 
@@ -515,7 +516,7 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
   const int2 extent = inst_.film.render_extent_get();
   const int2 tracing_res = math::divide_ceil(extent, int2(resolution_scale));
   const bool ready = wants_hwrt() && inst_.rt_scene.is_valid() &&
-                     inst_.shaders.static_shader_get(RAY_HWRT_TRACE) != nullptr;
+                     inst_.shaders.static_shader_get(inst_.is_hwrt_engine ? HWRT_REFLECTION : RAY_HWRT_TRACE) != nullptr;
   const bool interacting = inst_.is_viewport() && !inst_.is_viewport_image_render &&
                            (inst_.is_navigating || inst_.is_transforming);
   const int64_t pixels = int64_t(tracing_res.x) * tracing_res.y;
@@ -524,7 +525,16 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
   const bool compact = ready && (options.flag & RAYTRACE_EEVEE_HWRT_COMPACT) &&
                        pixels <= max_rays && pixels * 4 <= buffer_limit &&
                        inst_.shaders.static_shader_get(RAY_HWRT_COMPACT) != nullptr;
-  const int limit = int(std::min({pixels, max_rays, buffer_limit / 32, int64_t(1048576)}));
+  int limit = int(std::min({pixels, max_rays, buffer_limit / 32, int64_t(1048576)}));
+  /* Diagnostic only. Constrain, never increase, the safe dispatch size. */
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_HWRT_COUNTS")) {
+    if (const char *value = BLI_getenv("BLENDER_HWRT_TEST_CAPACITY")) {
+      const long cap = std::strtol(value, nullptr, 10);
+      if (cap > 0 && cap < limit) {
+        limit = int(cap);
+      }
+    }
+  }
   const bool two = ready && !interacting && options.hwrt_bounces >= 2 && limit > 0;
   data_.hwrt_mode = ready ? int(tracing_method_) : 0;
   data_.hwrt_max_roughness = options.hwrt_max_roughness;
@@ -725,12 +735,14 @@ void RayTraceModule::trace_hardware(View &view, const int2 tracing_res)
     const bool second = bounce == 1;
     PassSimple &pass = second ? hwrt_second_ps_ : hwrt_first_ps_;
     pass.init();
-    gpu::Shader *sh = inst_.shaders.static_shader_get(RAY_HWRT_TRACE);
+    gpu::Shader *sh = inst_.shaders.static_shader_get(inst_.is_hwrt_engine ? HWRT_REFLECTION : RAY_HWRT_TRACE);
     pass.specialize_constant(sh, "second", second);
     pass.shader_set(sh);
     inst_.rt_scene.bind_resources(pass);
     inst_.rt_scene.bind_textures(pass);
-    pass.bind_resources(inst_.ddgi);
+    if (inst_.ddgi) {
+      pass.bind_resources(*inst_.ddgi);
+    }
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.sampling);
     pass.bind_resources(inst_.volume_probes);
@@ -764,6 +776,14 @@ void RayTraceModule::trace_hardware(View &view, const int2 tracing_res)
     std::fprintf(stderr,
                  "HWRTQueue sample=%d bin=%d primary=%u groups=%u secondary=%u groups2=%u\n",
                  data_.hwrt_sample, data_.closure_index, first.w, first.x, secondary.w, secondary.x);
+    if (inst_.is_hwrt_engine) {
+      const uint accepted = std::min(secondary.w, uint(data_.hwrt_queue_limit));
+      std::fprintf(stderr,
+                   "HWRTSecondary accepted=%u overflow=%u limit=%d\n",
+                   accepted,
+                   secondary.w - accepted,
+                   data_.hwrt_queue_limit);
+    }
   }
 }
 

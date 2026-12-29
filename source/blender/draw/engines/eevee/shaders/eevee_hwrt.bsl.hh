@@ -151,16 +151,16 @@ DDGIMaterial sample_material(const Trace &srt,
 }
 
 
-[[compute, local_size(64, 1, 1)]]
-void trace([[resource_table]] Trace &srt,
-           [[resource_table]] const ddgi::RayTrace &scene,
-           [[resource_table]] const ddgi::DDGIResources &gi,
-           [[resource_table]] const LightprobeRenderData &probes,
-           [[resource_table]] const Uniform &uni,
-           [[resource_table]] const draw::View &views,
-           [[resource_table]] const gbuffer::Reader &reader,
-           [[work_group_id]] const uint3 group_id,
-           [[local_invocation_index]] const uint lane)
+template<typename VolumeT>
+void trace_impl(Trace &srt,
+           const ddgi::RayTrace &scene,
+           const VolumeT &gi,
+           const LightprobeRenderData &probes,
+           const Uniform &uni,
+           const draw::View &views,
+           const gbuffer::Reader &reader,
+           const uint3 group_id,
+           const uint lane)
 {
   const RayTraceData rt = uni.raytrace_buf;
   int2 size = imageSize(srt.ray_time_img).xy;
@@ -280,7 +280,7 @@ void trace([[resource_table]] Trace &srt,
       float3 indirect = samp.volume_irradiance.evaluate_lambert(N).rgb;
       if (gi.is_enabled()) {
         indirect += gi.sample_radiance(P, N, V, N, true, false).diffuse *
-                    gi.ddgi_data.intensity_and_bounce.x;
+                    gi.intensity();
       }
       radiance += diff * indirect;
     }
@@ -326,7 +326,37 @@ void trace([[resource_table]] Trace &srt,
   imageStoreFast(srt.ray_radiance_img, px, float4(radiance, 0.0f));
 }
 
+[[compute, local_size(64, 1, 1)]]
+void trace([[resource_table]] Trace &srt,
+           [[resource_table]] const ddgi::RayTrace &scene,
+           [[resource_table]] const ddgi::DDGIResources &gi,
+           [[resource_table]] const LightprobeRenderData &probes,
+           [[resource_table]] const Uniform &uni,
+           [[resource_table]] const draw::View &views,
+           [[resource_table]] const gbuffer::Reader &reader,
+           [[work_group_id]] const uint3 group_id,
+           [[local_invocation_index]] const uint lane)
+{
+  trace_impl(srt, scene, gi, probes, uni, views, reader, group_id, lane);
+}
+
+[[compute, local_size(64, 1, 1)]]
+void trace_surface([[resource_table]] Trace &srt,
+           [[resource_table]] const ddgi::RayTrace &scene,
+           [[resource_table]] const LightprobeRenderData &probes,
+           [[resource_table]] const Uniform &uni,
+           [[resource_table]] const draw::View &views,
+           [[resource_table]] const gbuffer::Reader &reader,
+           [[work_group_id]] const uint3 group_id,
+           [[local_invocation_index]] const uint lane)
+{
+  const eevee::ddgi::NoVolume gi = {false};
+  trace_impl(srt, scene, gi, probes, uni, views, reader, group_id, lane);
+}
+
 }  // namespace eevee::hwrt
 
 PipelineCompute eevee_hwrt_compact(eevee::hwrt::compact);
 PipelineCompute eevee_hwrt_trace(eevee::hwrt::trace);
+
+PipelineCompute eevee_hwrt_reflection(eevee::hwrt::trace_surface);

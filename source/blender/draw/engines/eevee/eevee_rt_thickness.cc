@@ -6,6 +6,8 @@
 
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
+#include "BLI_path_utils.hh"
+#include <cstdio>
 #include "MEM_guardedalloc.h"
 
 #include "BKE_mesh.hh"
@@ -184,6 +186,8 @@ void RTThicknessModule::sync_mesh_object(const ObjectHandle &ob_handle,
 
 void RTThicknessModule::end_sync()
 {
+  const uint64_t first_new_version = next_blas_version_;
+  bool tlas_built = false;
   /* Finish all mesh updates before resolving instance records. Linked duplicates of a dirty
    * mesh must use the same BLAS for this sync. */
   for (const auto item : pending_meshes_.items()) {
@@ -229,6 +233,7 @@ void RTThicknessModule::end_sync()
       }
       if (instance_count_ > 0) {
         tlas_->build();
+        tlas_built = true;
       }
     }
     tlas_valid_ = instance_count_ > 0;
@@ -236,6 +241,14 @@ void RTThicknessModule::end_sync()
   }
   blas_cache_.remove_if(
       [&](const auto &item) { return !pending_meshes_.contains(item.key); });
+  if (BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr,
+                 "RTThickness instances=%d rebuilt=%llu tlas=%d enabled=%d\n",
+                 instance_count_,
+                 static_cast<unsigned long long>(next_blas_version_ - first_new_version),
+                 int(tlas_built),
+                 int(global_enabled_ || has_rt_thickness_materials_));
+  }
 }
 
 void RTThicknessModule::render(View &view, int2 extent, bool refraction_layer)

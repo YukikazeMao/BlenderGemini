@@ -46,12 +46,31 @@ using DDGIProcGoboBuf = draw::StorageVectorBuffer<DDGIProcGoboParams, 16>;
 using DDGIInstOverrideMaskBuf = draw::StorageVectorBuffer<uint2, 64>;
 
 class RTSceneModule {
+ public:
+  struct Consumers {
+    bool probes = false;
+    bool reflections = false;
+    bool shadows = false;
+    bool diffuse = false;
+
+    bool surface_inputs() const
+    {
+      return reflections || shadows || diffuse;
+    }
+
+    bool geometry() const
+    {
+      return probes || surface_inputs();
+    }
+  };
+
  private:
   struct TextureCache;
   std::unique_ptr<TextureCache> textures_;
   void sync_textures(bool mesh_dirty);
   void prepare_textures();
   Instance &inst_;
+  Consumers consumers_{};
   bool enabled_ = false;
   bool proc_gobo_dirty_ = false;
   Texture proc_cookie_tx_ = {"rt_scene_proc_cookie_tx"};
@@ -132,6 +151,10 @@ class RTSceneModule {
   DDGIProcGoboBuf proc_gobo_buf_ = {"DDGIProcGoboBuf"};
   DDGIInstOverrideMaskBuf inst_override_mask_buf_ = {"DDGIInstOverrideMaskBuf"};
   Vector<DDGILight> previous_lights_;
+  /* The storage buffers outlive a sync. Compare only initialized entries. */
+  Vector<uint4> last_instance_data_;
+  Vector<uint2> last_override_data_;
+  Vector<DDGIMaterial> last_material_data_;
   Vector<DDGIProcGoboParams> previous_proc_gobos_;
   uint64_t previous_cookie_signature_ = 0;
   uint64_t previous_emissive_signature_ = 0;
@@ -161,7 +184,7 @@ class RTSceneModule {
   bool textures_ready() const;
   void bind_textures(PassSimple &pass);
   static bool is_supported();
-  void begin_sync(bool requested);
+  void begin_sync(Consumers consumers);
   void sync_object(const ObjectRef &ob_ref);
   Changes end_sync(const float4x4 *volume_transform);
   /** Submit at most once before consumers read the procedural light cookies. */

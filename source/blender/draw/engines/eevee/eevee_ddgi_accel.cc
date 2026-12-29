@@ -66,6 +66,7 @@ struct RTSceneModule::TextureCache {
   Vector<Slot> slots;
   Vector<Layer> layers;
   Vector<Layer> previous;
+  Vector<float4> previous_params;
   Texture atlas = {"HWRT.HitAtlas"};
   draw::StorageArrayBuffer<uint4, 1> uv_buf = {"HWRT.HitUV"};
   draw::StorageArrayBuffer<float4, 1> param_buf = {"HWRT.HitMaterial"};
@@ -74,6 +75,8 @@ struct RTSceneModule::TextureCache {
   bool ready = false;
   bool has_uv = false;
   int rejected = 0;
+  int overflow = 0;
+  int unavailable = 0;
   int capacity = 0;
 
   void release()
@@ -107,6 +110,7 @@ struct RTSceneModule::TextureCache {
       }
     }
     if (layers.size() >= max_layers) {
+      overflow++;
       return -1;
     }
     const int i = int(layers.size());
@@ -235,8 +239,10 @@ struct RTSceneModule::TextureCache {
       if (!(det > 1e-12f) || !std::isfinite(det + u.z + v.z + factor)) {
         return false;
       }
+      const int prev_overflow = overflow;
       int layer = acquire(reinterpret_cast<blender::Image *>(node.id), tex.iuser, frame);
       if (layer < 0) {
+        unavailable += int(overflow == prev_overflow);
         return false;
       }
       u.w = float(tex.extension + 4 * component + (tex.interpolation == SHD_INTERP_CLOSEST ? 32 : 0));
@@ -621,8 +627,39 @@ RTSceneModule::MeshBLASCache *RTSceneModule::get_or_build_blas(const MeshKey &ke
   return result;
 }
 
-void RTSceneModule::begin_sync(const bool requested)
+/** Return bytes submitted (including allocated padding), not VRAM residency.
+ * Only copy the active range into the host mirror. This also detects changed slot
+ * offsets when a rigid instance is removed without changing any vertex data. */
+template<typename Buffer, typename T>
+static int64_t upload_table(Buffer &buffer, Vector<T> &mirror, const bool reuse)
 {
+  const Span<T> active = buffer.as_span().take_front(buffer.size());
+  if (reuse) {
+    if (active.size() == mirror.size() &&
+        (active.is_empty() ||
+         std::memcmp(active.data(), mirror.data(), active.size() * sizeof(T)) == 0))
+    {
+      return 0;
+    }
+    mirror = Vector<T>(active);
+  }
+  buffer.push_update();
+  return int64_t(sizeof(T)) * buffer.as_span().size();
+}
+
+void RTSceneModule::begin_sync(const Consumers consumers)
+{
+  consumers_ = consumers;
+  const bool requested = consumers.geometry();
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr,
+                 "HWRTConsumers reflection=%d shadows=%d diffuse=%d ddgi=%d requested=%d\n",
+                 int(consumers.reflections),
+                 int(consumers.shadows),
+                 int(consumers.diffuse),
+                 int(inst_.ddgi != nullptr),
+                 int(requested));
+  }
   if (!requested && !enabled_) {
     return;
   }
@@ -634,7 +671,7 @@ void RTSceneModule::begin_sync(const bool requested)
   pending_instances_.clear();
   pending_meshes_.clear();
   pending_lights_.clear();
-  if (enabled_ && inst_.raytracing.wants_hwrt()) {
+  if (enabled_ && consumers_.surface_inputs()) {
     const bool use_images = (inst_.settings().ray_tracing_options.flag &
                              RAYTRACE_EEVEE_HWRT_TEXTURES) != 0;
     if (textures_ && textures_->enabled != use_images) {
@@ -664,6 +701,9 @@ void RTSceneModule::begin_sync(const bool requested)
 
   if (!enabled_) {
     tlas_.reset();
+    last_instance_data_.clear_and_shrink();
+    last_material_data_.clear_and_shrink();
+    last_override_data_.clear_and_shrink();
     blas_cache_.clear();
     tlas_valid_ = false;
     prev_instances_.clear();
@@ -769,7 +809,7 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
   }
   /* Offline rendering resynchronizes after deferred shader/texture creation.
    * Do not build and immediately replace a transient scene before its first draw. */
-  if (!inst_.is_viewport() && inst_.raytracing.wants_hwrt() &&
+  if (!inst_.is_viewport() && consumers_.surface_inputs() &&
       (inst_.materials.queued_shaders_count > 0 || inst_.materials.queued_textures_count > 0))
   {
     return {};
@@ -785,12 +825,22 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
   uint64_t cookie_signature = 0x9e3779b97f4a7c15ULL ^ lights.blocker_override_signature() ^
                               (lights.cookie_bake_revision() * 0x100000001b3ULL);
 
-  const float3 vol_center = has_volume ? volume_to_world.location() : float3(0.0f);
+  const SceneHWRT &hwrt = inst_.scene->hwrt;
+  const float3 vol_center = inst_.is_hwrt_engine ? float3(hwrt.sun_origin) :
+                            has_volume          ? volume_to_world.location() :
+                                                   float3(0.0f);
   const float3 vol_scale = has_volume ? float3(math::length(float3(volume_to_world.x_axis())),
                                                math::length(float3(volume_to_world.y_axis())),
                                                math::length(float3(volume_to_world.z_axis()))) :
                                         float3(4.0f);
-  const float sun_half_extent = std::max(math::length(vol_scale) * 1.5f, 4.0f);
+  const float sun_half_extent = inst_.is_hwrt_engine ?
+                                    std::max(hwrt.sun_size, 0.001f) :
+                                    std::max(math::length(vol_scale) * 1.5f, 4.0f);
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr,
+                 "HWRTSun origin=%.5f,%.5f,%.5f half_extent=%.5f\n",
+                 vol_center.x, vol_center.y, vol_center.z, sun_half_extent);
+  }
 
   for (const PendingLight &pending : pending_lights_) {
     const Object *ob = pending.ob;
@@ -1160,7 +1210,7 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
                                                previous_lights_.data(),
                                                sizeof(DDGILight) * resolved_lights.size()) != 0);
   uint64_t emissive_signature = 0xcbf29ce484222325ULL;
-  for (const DDGIMaterial &mat : material_buf_.as_span()) {
+  for (const DDGIMaterial &mat : material_buf_.as_span().take_front(material_buf_.size())) {
     uint32_t ex = 0, ey = 0, ez = 0;
     std::memcpy(&ex, &mat.emissive.x, sizeof(uint32_t));
     std::memcpy(&ey, &mat.emissive.y, sizeof(uint32_t));
@@ -1185,10 +1235,21 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
     proc_gobo_buf_.append(DDGIProcGoboParams{});
   }
 
-  instance_buf_.push_update();
-  inst_override_mask_buf_.push_update();
+  const bool reuse = inst_.is_hwrt_engine;
+  const int64_t instance_bytes = upload_table(instance_buf_, last_instance_data_, reuse);
+  const int64_t override_bytes = upload_table(inst_override_mask_buf_, last_override_data_, reuse);
   sync_textures(mesh_data_dirty);
-  material_buf_.push_update();
+  const int64_t material_bytes = upload_table(material_buf_, last_material_data_, reuse);
+  if (trace_sync && reuse) {
+    std::fprintf(stderr,
+                 "HWRTUpload instances=%lld overrides=%lld materials=%lld lights=%lld\n",
+                 static_cast<long long>(instance_bytes),
+                 static_cast<long long>(override_bytes),
+                 static_cast<long long>(material_bytes),
+                 static_cast<long long>((light_data_changed || previous_lights_.is_empty()) ?
+                                            sizeof(DDGILight) * light_buf_.as_span().size() :
+                                            0));
+  }
   /* Keep the GPU contents when the resolved light tables are unchanged. */
   if (light_data_changed || previous_lights_.is_empty()) {
     light_buf_.push_update();
@@ -1240,12 +1301,18 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
   TextureCache &t = *textures_;
   t.ready = false;
   t.rejected = 0;
+  t.overflow = 0;
+  t.unavailable = 0;
+  int no_uv = 0, unsupported_surface = 0;
   const int64_t count = tri_normal_buf_.size();
   const int64_t param_count = 12 * t.slots.size();
   const int64_t limit = int64_t(GPU_max_storage_buffer_size()) / 16;
   if (count == 0 || param_count == 0 || count > limit || param_count > limit) {
     t.has_uv = false;
     return;
+  }
+  if (t.param_buf.size() != param_count) {
+    t.previous_params.clear();
   }
   t.param_buf.resize(param_count);
   for (int i : t.slots.index_range()) {
@@ -1255,6 +1322,7 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
     params[3] = float4(-1.0f);
     const char *uv_name = slot.mesh->default_uv_map_name().c_str();
     if (!slot.material || !slot.material->nodetree || !uv_name[0]) {
+      no_uv += int(!uv_name[0]);
       continue;
     }
     const bNodeTree &tree = *slot.material->nodetree;
@@ -1267,6 +1335,7 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
     }
     const bNode &bsdf = surf->owner_node();
     if (!ELEM(bsdf.type_legacy, SH_NODE_BSDF_PRINCIPLED, SH_NODE_BSDF_DIFFUSE, SH_NODE_EMISSION)) {
+      unsupported_surface++;
       continue;
     }
     extract_simple_material(slot.material, params);
@@ -1290,6 +1359,16 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
     std::fprintf(stderr, "HWRTInputs slots=%lld layers=%lld rejected=%d geometry=%d\n",
                  static_cast<long long>(t.slots.size()), static_cast<long long>(t.layers.size()),
                  t.rejected, int(mesh_dirty));
+    if (inst_.is_hwrt_engine) {
+      std::fprintf(stderr,
+                   "HWRTFallback no_uv_slots=%d surface=%d channel=%d overflow=%d unavailable=%d "
+                   "uv_bytes=%lld material_payload=%lld\n",
+                   no_uv, unsupported_surface, t.rejected - t.overflow - t.unavailable,
+                   t.overflow, t.unavailable,
+                   static_cast<long long>((mesh_dirty || !t.has_uv) && !t.layers.is_empty() ?
+                                              count * sizeof(uint4) : 0),
+                   static_cast<long long>(material_buf_.size() * sizeof(DDGIMaterial)));
+    }
   }
   if (t.layers.is_empty()) {
     t.has_uv = false;
@@ -1298,7 +1377,10 @@ void RTSceneModule::sync_textures(bool mesh_dirty)
     t.capacity = 0;
     return;
   }
-  t.param_buf.push_update();
+  const int64_t bytes = upload_table(t.param_buf, t.previous_params, inst_.is_hwrt_engine);
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr, "HWRTParams bytes=%lld\n", static_cast<long long>(bytes));
+  }
   if (mesh_dirty || !t.has_uv) {
     t.uv_buf.resize(count);
     for (const MeshKey &key : pending_meshes_.keys()) {

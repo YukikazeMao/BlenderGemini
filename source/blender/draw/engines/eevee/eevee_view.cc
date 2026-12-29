@@ -186,7 +186,9 @@ void ShadingView::render()
   inst_.volume_probes.viewport_draw(render_view_, combined_fb_);
   inst_.sphere_probes.viewport_draw(render_view_, combined_fb_);
   inst_.planar_probes.viewport_draw(render_view_, combined_fb_);
-  inst_.ddgi.draw_debug(render_view_, combined_fb_);
+  if (inst_.ddgi) {
+    inst_.ddgi->draw_debug(render_view_, combined_fb_);
+  }
 
   gpu::Texture *combined_final_tx = render_postfx(rbufs.combined_tx);
   inst_.film.accumulate(jitter_view_, combined_final_tx);

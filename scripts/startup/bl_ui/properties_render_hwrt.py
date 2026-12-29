@@ -83,6 +83,9 @@ class RENDER_PT_hwrt(bpy.types.Panel):
             layout.label(text="Vulkan hardware ray queries required", icon='ERROR')
         layout.operator("render.hwrt_copy_settings", icon='COPYDOWN')
         layout.label(text="DDGI volumes are inactive", icon='INFO')
+        layout.use_property_split = True
+        layout.prop(context.scene.hwrt, "sun_origin")
+        layout.prop(context.scene.hwrt, "sun_size")
 
 
 classes = (

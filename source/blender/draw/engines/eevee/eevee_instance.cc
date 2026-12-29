@@ -246,7 +246,9 @@ void Instance::init(const int2 &output_res,
   ambient_occlusion.init();
   velocity.init();
   raytracing.init();
-  ddgi.init();
+  if (ddgi) {
+    ddgi->init();
+  }
   rt_thickness.init();
   vbao.init();
   depth_of_field.init();
@@ -334,7 +336,9 @@ void Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
   ambient_occlusion.init();
   velocity.init();
   raytracing.init();
-  ddgi.init();
+  if (ddgi) {
+    ddgi->init();
+  }
   rt_thickness.init();
   vbao.init();
   depth_of_field.init();
@@ -410,8 +414,13 @@ void Instance::begin_sync()
   film.sync();
   ambient_occlusion.sync();
   vbao.sync();
-  ddgi.begin_sync();
-  rt_scene.begin_sync(ddgi.wants_rt_scene() || raytracing.wants_hwrt());
+  if (ddgi) {
+    ddgi->begin_sync();
+  }
+  RTSceneModule::Consumers consumers{};
+  consumers.probes = ddgi && ddgi->wants_rt_scene();
+  consumers.reflections = raytracing.wants_hwrt();
+  rt_scene.begin_sync(consumers);
   rt_thickness.begin_sync();
   outline.begin_sync();
   volume_probes.sync();
@@ -485,7 +494,9 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
         break;
       case OB_LIGHTPROBE:
         light_probes.sync_probe(ob_ref);
-        ddgi.sync_object(ob_ref);
+        if (ddgi) {
+          ddgi->sync_object(ob_ref);
+        }
         break;
       default:
         break;
@@ -523,9 +534,14 @@ void Instance::end_sync()
   volume.end_sync();  /* Needs to be before shadows. */
   shadows.end_sync(); /* Needs to be before lights. */
   lights.end_sync();
-  ddgi.select_closest_volume();
-  const RTSceneModule::Changes changes = rt_scene.end_sync(ddgi.active_volume_transform());
-  ddgi.end_sync(changes); /* Can reset viewport accumulation when probe settings change. */
+  if (ddgi) {
+    ddgi->select_closest_volume();
+  }
+  const RTSceneModule::Changes changes = rt_scene.end_sync(
+      ddgi ? ddgi->active_volume_transform() : nullptr);
+  if (ddgi) {
+    ddgi->end_sync(changes); /* Can reset accumulation when probe settings change. */
+  }
   rt_thickness.end_sync();
   sampling.end_sync();
   subsurface.end_sync();

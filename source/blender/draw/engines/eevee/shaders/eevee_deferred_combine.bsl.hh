@@ -87,18 +87,18 @@ struct CombineFragOut {
  * This also fills the different render passes.
  */
 /* Early fragment test is needed to avoid processing fragments background fragments. */
-[[fragment, early_fragment_tests]]
-void combine_frag([[resource_table]] Combine &srt,
-                  [[resource_table]] RenderPassOutput &render_passes,
-                  [[resource_table]] const draw::View &views,
-                  [[resource_table]] const Uniform &uni,
-                  [[resource_table]] const HiZ &hiz,
-                  [[resource_table]] const ::gbuffer::Reader &reader,
-                  [[resource_table]] const eevee::vbao::VBAOResources &vbao,
-                  [[resource_table]] const eevee::ddgi::DDGIResources &ddgi,
-                  [[frag_coord]] const float4 frag_co,
-                  [[in]] const CombineVertOut &v_out,
-                  [[out]] CombineFragOut &frag_out)
+template<typename VolumeT>
+void combine_frag_impl(Combine &srt,
+                  RenderPassOutput &render_passes,
+                  const draw::View &views,
+                  const Uniform &uni,
+                  const HiZ &hiz,
+                  const ::gbuffer::Reader &reader,
+                  const eevee::vbao::VBAOResources &vbao,
+                  const VolumeT &ddgi,
+                  const float4 frag_co,
+                  const CombineVertOut &v_out,
+                  CombineFragOut &frag_out)
 {
   int2 texel = int2(frag_co.xy);
 
@@ -125,7 +125,7 @@ void combine_frag([[resource_table]] Combine &srt,
 
   const bool vbao_enabled = vbao.is_enabled();
   const bool ddgi_enabled = ddgi.is_enabled();
-  const float ddgi_scale = ddgi.ddgi_data.intensity_and_bounce.x;
+  const float ddgi_scale = ddgi.intensity();
   const float vbao_factor = vbao_enabled ? vbao.sample_resolved(texel) : 1.0f;
   const float fast_gi_unoccluded = srt.use_fast_gi ?
                                        texelFetch(srt.fast_gi_visibility_tx, texel, 0).r :
@@ -375,7 +375,42 @@ void combine_frag([[resource_table]] Combine &srt,
   frag_out.combined = colorspace::safe_color(frag_out.combined);
 }
 
+[[fragment, early_fragment_tests]]
+void combine_frag([[resource_table]] Combine &srt,
+                  [[resource_table]] RenderPassOutput &render_passes,
+                  [[resource_table]] const draw::View &views,
+                  [[resource_table]] const Uniform &uni,
+                  [[resource_table]] const HiZ &hiz,
+                  [[resource_table]] const ::gbuffer::Reader &reader,
+                  [[resource_table]] const eevee::vbao::VBAOResources &vbao,
+                  [[resource_table]] const eevee::ddgi::DDGIResources &ddgi,
+                  [[frag_coord]] const float4 frag_co,
+                  [[in]] const CombineVertOut &v_out,
+                  [[out]] CombineFragOut &frag_out)
+{
+  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out);
+}
+
+[[fragment, early_fragment_tests]]
+void combine_surface_frag([[resource_table]] Combine &srt,
+                  [[resource_table]] RenderPassOutput &render_passes,
+                  [[resource_table]] const draw::View &views,
+                  [[resource_table]] const Uniform &uni,
+                  [[resource_table]] const HiZ &hiz,
+                  [[resource_table]] const ::gbuffer::Reader &reader,
+                  [[resource_table]] const eevee::vbao::VBAOResources &vbao,
+                  [[frag_coord]] const float4 frag_co,
+                  [[in]] const CombineVertOut &v_out,
+                  [[out]] CombineFragOut &frag_out)
+{
+  const eevee::ddgi::NoVolume ddgi = {false};
+  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out);
+}
+
 }  // namespace eevee::deferred
 
 PipelineGraphic eevee_deferred_combine(eevee::deferred::combine_vert,
                                        eevee::deferred::combine_frag);
+
+PipelineGraphic eevee_hwrt_deferred_combine(eevee::deferred::combine_vert,
+                                            eevee::deferred::combine_surface_frag);

@@ -368,6 +368,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_film_pass_convert_cryptomatte";
     case DEFERRED_COMBINE:
       return "eevee_deferred_combine";
+    case HWRT_DEFERRED_COMBINE:
+      return "eevee_hwrt_deferred_combine";
     case DEFERRED_LIGHT_SINGLE:
       return "eevee_deferred_light_single";
     case DEFERRED_LIGHT_DOUBLE:
@@ -494,6 +496,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_hwrt_compact";
     case RAY_HWRT_TRACE:
       return "eevee_hwrt_trace";
+    case HWRT_REFLECTION:
+      return "eevee_hwrt_reflection";
     case RAY_TRACE_SCREEN:
       return "eevee_ray_trace_screen";
     case RAY_TILE_CLASSIFY:
