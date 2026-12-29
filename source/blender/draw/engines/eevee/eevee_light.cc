@@ -1019,7 +1019,9 @@ void LightModule::end_sync()
     float power;
     bool soft;
   };
-  const bool trace = inst_.wants_hwrt_shadows();
+  /* Geometry absent from the TLAS must still cast shadows. Keep every direct
+   * light on its raster route when a raster-only shadow caster is visible. */
+  const bool trace = inst_.wants_hwrt_shadows() && !inst_.hwrt_map_casters;
   const bool trace_stats = trace && BLI_getenv("BLENDER_EEVEE_RT_STATS");
   const bool primary_only = trace && inst_.scene->hwrt.shadow_mode == 1;
   Vector<Candidate, 8> candidates;

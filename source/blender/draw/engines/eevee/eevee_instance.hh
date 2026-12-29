@@ -119,6 +119,10 @@ class Instance : public DrawEngine {
  public:
   /** Selected by the owning draw engine, never by an animated, evaluated Scene ID. */
   const bool is_hwrt_engine;
+  /** Updated by surface synchronization, before lights are assigned shadow routes.
+   * Curves, hair and point clouds have raster draws but no mesh BLAS. */
+  bool hwrt_raster_geometry = false;
+  bool hwrt_map_casters = false;
   const SceneEEVEE &settings() const;
   bool wants_hwrt_shadows() const;
   bool wants_hwrt_gi() const;

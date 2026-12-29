@@ -421,6 +421,10 @@ void SyncModule::sync_pointcloud(const ObjectRef &ob_ref)
     drawcall_add(pass);
   });
 
+  if (inst_.is_hwrt_engine && material.has_surface) {
+    inst_.hwrt_raster_geometry = true;
+    inst_.hwrt_map_casters |= (ob_handle.object->visibility_flag & OB_HIDE_SHADOW) == 0;
+  }
   sync_common(ob_handle, {&material}, {material.shading.gpumat});
 }
 
@@ -552,6 +556,10 @@ void SyncModule::sync_curves(const ObjectRef &ob_ref, HairParticleInfo const *ha
     drawcall_add(pass);
   });
 
+  if (inst_.is_hwrt_engine && material.has_surface) {
+    inst_.hwrt_raster_geometry = true;
+    inst_.hwrt_map_casters |= (ob_handle.object->visibility_flag & OB_HIDE_SHADOW) == 0;
+  }
   sync_common(ob_handle, {&material}, {material.shading.gpumat});
 }
 

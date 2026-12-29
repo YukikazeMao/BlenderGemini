@@ -8,6 +8,8 @@
  * An instance contains all structures needed to do a complete render.
  */
 
+#include <cstdio>
+
 #include "CLG_log.h"
 
 #include "BKE_camera.h"
@@ -15,6 +17,7 @@
 #include "BKE_object.hh"
 #include "BKE_scene.hh"
 
+#include "BLI_path_utils.hh"
 #include "BLI_rect.hh"
 #include "BLI_time.hh"
 #include "BLI_timecode.hh"
@@ -430,6 +433,8 @@ void Instance::begin_sync()
   if (ddgi) {
     ddgi->begin_sync();
   }
+  hwrt_raster_geometry = false;
+  hwrt_map_casters = false;
   RTSceneModule::Consumers consumers{};
   consumers.probes = ddgi && ddgi->wants_rt_scene();
   consumers.reflections = raytracing.wants_hwrt();
@@ -554,6 +559,29 @@ void Instance::end_sync()
   }
   const RTSceneModule::Changes changes = rt_scene.end_sync(
       ddgi ? ddgi->active_volume_transform() : nullptr);
+  if (is_hwrt_engine && !is_baking() && !use_studio_light()) {
+    const bool secondary = raytracing.wants_hwrt() || wants_hwrt_gi();
+    const bool requested = secondary || wants_hwrt_shadows();
+    if (camera.is_panoramic() && (scene->hwrt.gi_mode || scene->hwrt.shadow_mode)) {
+      info_append_i18n("Panoramic view uses raster shadows with ray traced GI disabled");
+    }
+    if (hwrt_map_casters && wants_hwrt_shadows()) {
+      info_append_i18n("Curves, hair or point clouds cast shadows using shadow maps");
+    }
+    if (secondary && hwrt_raster_geometry) {
+      info_append_i18n("Curves, hair and point clouds are visible to rasterization only");
+    }
+    if (requested && !rt_scene.is_valid()) {
+      info_append_i18n("No traceable mesh geometry. Using raster lighting");
+    }
+    if (BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+      std::fprintf(stderr,
+                   "HWRTCoverage pano=%d raster_only=%d map_casters=%d requested=%d valid=%d "
+                   "lights=%d\n",
+                   int(camera.is_panoramic()), int(hwrt_raster_geometry), int(hwrt_map_casters),
+                   int(requested), int(rt_scene.is_valid()), lights.hwrt_shadow_count());
+    }
+  }
   if (ddgi) {
     ddgi->end_sync(changes); /* Can reset accumulation when probe settings change. */
   }
