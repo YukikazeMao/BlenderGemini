@@ -76,6 +76,10 @@ float4 texelfetch_as_YCoCg_opacity(sampler2D tx, int2 texel)
  * aliasing and firefly flickering during spatial filtering and temporal/static accumulation. */
 float luma_weight(const Uniform &uni, float luma)
 {
+  if (uni.uniform_buf.film.exposure_scale == 0.0f) {
+    /* Progressive HWRT diffuse light must accumulate in linear radiance. */
+    return 1.0f;
+  }
   /* Slide 20 of "High Quality Temporal Supersampling" by Brian Karis at SIGGRAPH 2014. */
   const float safe_luma = max(luma, 0.0f);
   const float exposure = max(uni.uniform_buf.film.exposure_scale, 1e-4f);

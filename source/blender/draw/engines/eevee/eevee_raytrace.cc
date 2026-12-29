@@ -549,12 +549,16 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
   data_.hwrt_diffuse_distance = max_ff(inst_.scene->hwrt.gi_distance, 0.01f);
   data_.hwrt_diffuse_clamp = inst_.scene->hwrt.gi_clamp;
   data_.hwrt_diffuse_samples = std::clamp(inst_.scene->hwrt.gi_samples, 1, 64);
+  const bool texture_ready = inst_.rt_scene.textures_ready();
+  const bool texture_reflections = texture_ready &&
+                                   (options.flag & RAYTRACE_EEVEE_HWRT_TEXTURES) != 0;
   data_._pad_diffuse = 0;
   data_.hwrt_options = ready ? ((compact ? 1 : 0) | (two ? 2 : 0) |
                                  ((options.flag & RAYTRACE_EEVEE_HWRT_DEBUG) ? 4 : 0) |
                                  ((options.flag & RAYTRACE_EEVEE_HWRT_FILTER) ? 8 : 0) |
-                                 (inst_.rt_scene.textures_ready() ? 16 : 0) |
-                                 (diffuse_gather ? 32 : 0) | (trace_indirect ? 64 : 0)) : 0;
+                                 (texture_reflections ? 16 : 0) | (diffuse_gather ? 32 : 0) |
+                                 (trace_indirect ? 64 : 0) |
+                                 ((trace_indirect && texture_ready) ? 128 : 0)) : 0;
   const bool changed = rt_buffer.last_trace_mode != data_.hwrt_mode ||
                        rt_buffer.last_trace_options != data_.hwrt_options;
   data_.hwrt_history_valid = !changed && rt_buffer.radiance_feedback_tx.is_valid() &&
@@ -822,8 +826,13 @@ RayTraceResultTexture RayTraceModule::trace(int closure_index,
   const bool use_denoise = (options.flag & RAYTRACE_EEVEE_USE_DENOISE);
   const bool use_spatial_denoise = (options.denoise_stages & RAYTRACE_EEVEE_DENOISE_SPATIAL) &&
                                    use_denoise;
+  /* With reflected diffuse transport, clamping a running history to the current
+   * neighborhood clips rare bright samples twice. Let progressive Film integrate
+   * the spatial estimates. Retain temporal rejection for interactive motion. */
+  const bool progressive_gather = (data_.hwrt_options & 64) != 0 &&
+                                  !(inst_.is_viewport() && inst_.sampling.interactive_mode());
   const bool use_temporal_denoise = (options.denoise_stages & RAYTRACE_EEVEE_DENOISE_TEMPORAL) &&
-                                    use_spatial_denoise;
+                                    use_spatial_denoise && !progressive_gather;
   const bool use_bilateral_denoise = (options.denoise_stages & RAYTRACE_EEVEE_DENOISE_BILATERAL) &&
                                      use_temporal_denoise;
 

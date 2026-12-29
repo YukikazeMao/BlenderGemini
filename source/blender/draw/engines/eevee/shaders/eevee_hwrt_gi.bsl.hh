@@ -29,7 +29,7 @@ float3 diffuse_normal(const ::gbuffer::Reader &reader, int2 p)
 struct DiffuseTrace {
   [[resource_table]] HitMaps maps;
   [[sampler(1)]] sampler2DDepth gi_depth_tx;
-  [[image(0, write, SFLOAT_16_16_16_16)]] image2DArray gi_raw_img;
+  [[image(0, read_write, SFLOAT_16_16_16_16)]] image2DArray gi_raw_img;
   [[push_constant]] const int2 gi_extent;
   [[push_constant]] const int gi_scale;
   [[push_constant]] const int gi_count;
@@ -38,6 +38,7 @@ struct DiffuseTrace {
   [[push_constant]] const float gi_distance;
   [[push_constant]] const float gi_clamp;
   [[push_constant]] const bool gi_textured;
+  [[push_constant]] const bool gi_repair;
 };
 
 [[compute, local_size(8, 8)]]
@@ -50,6 +51,11 @@ void gi_trace([[resource_table]] DiffuseTrace &srt,
 {
   int2 cell = int2(global_id.xy);
   if (any(greaterThanEqual(cell, imageSize(srt.gi_raw_img).xy))) {
+    return;
+  }
+  /* Negative values are non-diffuse pixels. The resolve marks only unsupported
+   * diffuse receivers with zero, so glossy silhouettes never pay for a ray. */
+  if (srt.gi_repair && imageLoad(srt.gi_raw_img, int3(cell, 1)).w != 0.0f) {
     return;
   }
   int scale = srt.gi_scale;
@@ -99,7 +105,7 @@ void gi_trace([[resource_table]] DiffuseTrace &srt,
   light.a /= max(srt.gi_distance, 0.01f);
   imageStore(srt.gi_raw_img, int3(cell, 0), clamp(light, float4(-65000.0f), float4(65000.0f)));
   imageStore(srt.gi_raw_img, int3(cell, 1),
-             float4(ddgi::oct_encode(N), min(z, 65000.0f), float(code)));
+             float4(ddgi::oct_encode(N), min(z, 65000.0f), srt.gi_repair ? 0.5f : float(code)));
 }
 
 struct DiffuseResolve {
@@ -131,7 +137,7 @@ void gi_resolve([[resource_table]] DiffuseResolve &srt,
   float3 N = diffuse_normal(reader, p);
   if (dot(N, N) < 0.25f) {
     imageStore(srt.gi_resolved_img, int3(p, 0), float4(0.0f));
-    imageStore(srt.gi_resolved_img, int3(p, 1), float4(0.0f));
+    imageStore(srt.gi_resolved_img, int3(p, 1), float4(0.0f, 0.0f, 0.0f, -1.0f));
     return;
   }
   const ViewMatrices view = views.get(0);

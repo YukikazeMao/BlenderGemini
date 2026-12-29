@@ -829,6 +829,14 @@ void Film::end_sync()
 {
   use_reprojection_ = inst_.sampling.interactive_mode() && !inst_.camera.is_panoramic();
 
+  if (inst_.wants_hwrt_gi()) {
+    /* A bright sample can be the only observation of a small emitter. Suppressing it
+     * here biases stochastic indirect lighting as a function of rays per draw. */
+    data_.exposure_scale = (inst_.is_viewport() && use_reprojection_) ?
+                               pow2f(inst_.scene->view_settings.exposure) :
+                               0.0f;
+  }
+
   /* Just bypass the reprojection and reset the accumulation. */
   if (inst_.is_viewport() && !use_reprojection_ && inst_.sampling.is_reset()) {
     use_reprojection_ = false;

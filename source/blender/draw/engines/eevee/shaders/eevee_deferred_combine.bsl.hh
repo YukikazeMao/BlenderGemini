@@ -43,16 +43,22 @@ struct HardwareDiffuse {
   float4 diagnostic(int2 pixel) const
   {
     float4 value = texelFetch(gi_resolved_tx, int3(pixel, 0), 0);
-    float length = texelFetch(gi_resolved_tx, int3(pixel, 1), 0).w;
+    float sample_count = texelFetch(gi_resolved_tx, int3(pixel, 1), 0).w;
+    if (sample_count < 0.0f) {
+      return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
     if (gi_display == 2) {
       return float4(float3(value.a), 1.0f);
     }
     if (gi_display == 3) {
-      return float4(float3(length / 12.0f), 1.0f);
+      return float4(float3(sample_count / 12.0f), 1.0f);
     }
     if (gi_display == 4) {
-      return length > 0.0f ? float4(0.0f, 1.0f, 0.0f, 1.0f) :
-                             float4(1.0f, 0.0f, 0.0f, 1.0f);
+      if (sample_count == 0.5f) {
+        return float4(1.0f, 0.5f, 0.0f, 1.0f);
+      }
+      return sample_count > 0.0f ? float4(0.0f, 1.0f, 0.0f, 1.0f) :
+                                   float4(1.0f, 0.0f, 0.0f, 1.0f);
     }
     return float4(value.rgb, 1.0f);
   }

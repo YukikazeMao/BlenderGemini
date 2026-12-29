@@ -212,7 +212,7 @@ void trace_impl(Trace &srt,
           if (dot(Ng, L) > 0.0f) {
             uint3 bounce_seed = uint3(pixel, seed + uint(j) * 127u + 31u);
             indirect += gather_diffuse(scene, srt.maps, probes.spheres, rt.hwrt_lights,
-                                        (rt.hwrt_options & 16) != 0, P, Ng, L,
+                                        (rt.hwrt_options & 128) != 0, P, Ng, L,
                                         rt.hwrt_diffuse_distance, rt.hwrt_diffuse_clamp,
                                         max(cone, 0.001f), bounce_seed).rgb;
           }

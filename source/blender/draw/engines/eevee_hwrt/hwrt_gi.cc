@@ -64,8 +64,8 @@ gpu::Texture *RayTraceBuffer::DiffuseHistory::render(Instance &inst, View &view,
   TextureFromPool raw;
   raw.acquire_2d_array(low, 2, format, use);
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-  {
-    PassSimple pass("HWRT.Diffuse.Trace");
+  auto trace = [&](bool repair) {
+    PassSimple pass(repair ? "HWRT.Diffuse.Repair" : "HWRT.Diffuse.Trace");
     pass.init();
     pass.state_set(DRW_STATE_NO_DRAW);
     pass.shader_set(inst.shaders.static_shader_get(HWRT_GI_TRACE));
@@ -74,18 +74,25 @@ gpu::Texture *RayTraceBuffer::DiffuseHistory::render(Instance &inst, View &view,
     pass.bind_resources(inst.gbuffer);
     pass.bind_resources(inst.sphere_probes);
     pass.bind_texture("gi_depth_tx", &inst.render_buffers.depth_tx);
-    pass.bind_image("gi_raw_img", &raw);
+    if (repair) {
+      pass.bind_image("gi_raw_img", &frames[1 - index]);
+    }
+    else {
+      pass.bind_image("gi_raw_img", &raw);
+    }
+    pass.push_constant("gi_repair", repair);
     pass.push_constant("gi_extent", extent);
-    pass.push_constant("gi_scale", scale);
+    pass.push_constant("gi_scale", repair ? 1 : scale);
     pass.push_constant("gi_count", count);
     pass.push_constant("gi_lights", inst.rt_scene.light_count());
     pass.push_constant("gi_sequence", sequence);
     pass.push_constant("gi_distance", max_length);
     pass.push_constant("gi_clamp", settings.gi_clamp);
     pass.push_constant("gi_textured", inst.rt_scene.textures_ready());
-    pass.dispatch(int3(math::divide_ceil(low, int2(8)), 1));
+    pass.dispatch(int3(math::divide_ceil(repair ? extent : low, int2(8)), 1));
     inst.manager->submit(pass, view);
-  }
+  };
+  trace(false);
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
   {
     PassSimple pass("HWRT.Diffuse.Resolve");
@@ -107,6 +114,11 @@ gpu::Texture *RayTraceBuffer::DiffuseHistory::render(Instance &inst, View &view,
     inst.manager->submit(pass, view);
   }
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  if (scale == 2 && mode != 2) {
+    /* A sparse exact repair avoids dark pixels on wires, bevels and depth discontinuities. */
+    trace(true);
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  }
   raw.release();
   GPU_debug_group_end();
 
