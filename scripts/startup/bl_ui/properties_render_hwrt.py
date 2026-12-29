@@ -216,14 +216,24 @@ def unregister_fields():
         delattr(owner, "hwrt_ui_" + key)
 
 
+def _narrow():
+    region = bpy.context.region
+    return region and region.width < 360 * bpy.context.preferences.system.ui_scale
+
+
 def control(layout, scene, key, enabled=True):
-    row = layout.row(align=True)
-    row.active = enabled
-    row.use_property_split = True
-    row.use_property_decorate = False
-    row.prop(scene, "hwrt_ui_" + key, translate=False)
-    # The keyframe button always targets the real engine property.
     prop, path = _owner(key)
+    narrow = _narrow()
+    stack = narrow and prop.type != 'BOOLEAN'
+    col = layout.column(align=True)
+    col.active = enabled
+    if stack:
+        col.label(text=_FIELDS[key][0], translate=False)
+    row = col.row(align=True)
+    row.use_property_split = not narrow
+    row.use_property_decorate = False
+    row.prop(scene, "hwrt_ui_" + key, text="" if stack else _FIELDS[key][0], translate=False)
+    # The keyframe button always targets the real engine property.
     if prop.is_animatable:
         row.prop_decorator(scene.path_resolve(path) if path else scene, key)
 
@@ -304,7 +314,7 @@ class _HWRTPanel:
 
 
 class RENDER_PT_hwrt(_HWRTPanel, bpy.types.Panel):
-    bl_label = "EEVEE HWRT · 性能预设"
+    bl_label = "性能预设 · HWRT"
 
     def draw(self, context):
         import gpu
@@ -320,9 +330,9 @@ class RENDER_PT_hwrt(_HWRTPanel, bpy.types.Panel):
         if active < 0:
             layout.label(text="自定义参数", icon='PREFERENCES')
         e = scene.hwrt.raster
-        layout.label(text="视口 %s  ·  渲染 %d 次采样" % (e.taa_samples or "持续", e.taa_render_samples))
+        layout.label(text="视口 %s  ·  渲染 %d" % (e.taa_samples or "持续", e.taa_render_samples))
         if scene.camera and scene.camera.data.type == 'PANO':
-            layout.label(text="全景相机使用贴图阴影，停用光追", icon='INFO')
+            layout.label(text="全景使用贴图阴影", icon='INFO')
 
 
 class RENDER_PT_hwrt_shadows(_HWRTPanel, bpy.types.Panel):
@@ -340,9 +350,9 @@ class RENDER_PT_hwrt_shadows(_HWRTPanel, bpy.types.Panel):
             control(layout, s, "shadow_samples")
             control(layout, s, "shadow_limit")
         elif h.shadow_mode == 'SUN':
-            layout.label(text="在太阳光属性中指定主光源", icon='LIGHT_SUN')
+            layout.label(text="在灯光属性指定主光", icon='LIGHT_SUN')
         if h.shadow_mode != 'OFF':
-            layout.label(text="不支持光追的表面沿用阴影贴图", icon='INFO')
+            layout.label(text="其他表面用阴影贴图", icon='INFO')
 
 
 class RENDER_PT_hwrt_gi(_HWRTPanel, bpy.types.Panel):
@@ -411,7 +421,7 @@ class RENDER_PT_hwrt_sampling(_HWRTPanel, bpy.types.Panel):
 
 
 class RENDER_PT_hwrt_cache(_HWRTPanel, bpy.types.Panel):
-    bl_label = "辐射缓存 · 实验功能"
+    bl_label = "辐射缓存 · 实验"
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
@@ -419,11 +429,11 @@ class RENDER_PT_hwrt_cache(_HWRTPanel, bpy.types.Panel):
         h = s.hwrt
         active = h.gi_mode == 'DIFFUSE' and h.gi_secondary and _hardware(h.raster)
         if not active:
-            self.layout.label(text="需要硬件反射和反射中的间接光", icon='INFO')
+            self.layout.label(text="需要镜中间接光", icon='INFO')
         control(self.layout, s, "cache_mode", active or h.cache_mode != 'OFF')
         if h.cache_mode != 'OFF':
             control(self.layout, s, "cache_spacing", active)
-            self.layout.label(text="每个视图的缓存预算为 64 MiB")
+            self.layout.label(text="每视图上限 64 MiB")
 
 
 class RENDER_PT_hwrt_compatibility(_HWRTPanel, bpy.types.Panel):
@@ -459,7 +469,7 @@ class RENDER_PT_hwrt_debug(_HWRTPanel, bpy.types.Panel):
         control(self.layout, s, "debug_mode", h.gi_mode == 'DIFFUSE' or h.debug_mode != 'BEAUTY')
         control(self.layout, s, "hwrt_debug", _hardware(h.raster) or h.raster.ray_tracing_options.hwrt_debug)
         if h.debug_mode != 'BEAUTY' or h.raster.ray_tracing_options.hwrt_debug:
-            self.layout.label(text="诊断显示也会影响最终渲染", icon='ERROR')
+            self.layout.label(text="诊断会影响出图", icon='ERROR')
 
 
 classes = (
