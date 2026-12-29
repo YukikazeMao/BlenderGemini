@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "DNA_scene_types.h"
 
 #include "DRW_gpu_wrapper.hh"
@@ -103,6 +105,38 @@ struct RayTraceBuffer {
 
     gpu::Texture *render(Instance &inst, View &view, int2 extent);
   } diffuse_history;
+
+  /* Optional rough-reflection cache belongs to a single opaque view. No large
+   * allocation on the legacy, reflection-only or non-cached GI paths. */
+  struct ReflectionCache {
+    using Buffer = std::unique_ptr<gpu::StorageBuf, decltype(&GPU_storagebuf_free)>;
+    Buffer table{nullptr, GPU_storagebuf_free};
+    Buffer report{nullptr, GPU_storagebuf_free};
+    int2 size = int2(0);
+    int2 extent = int2(0);
+    int slots = 0;
+    int sequence = 0;
+    int flags = 0;
+    int mode = 0;
+    int frame = 0;
+    int samples = 0;
+    int options = 0;
+    int fallback = 0;
+    size_t bytes = 0;
+    float spacing = 0.0f;
+    float distance = 0.0f;
+    float clamp = 0.0f;
+    uint64_t geometry = 0;
+    uint64_t lighting = 0;
+    uint64_t environment = 0;
+    const Object *camera = nullptr;
+    float4x4 previous = float4x4::identity();
+
+    void release();
+    bool prepare(Instance &inst, View &view, int2 tracing_res, int2 full_res, int trace_options);
+    void bind(draw::PassSimple &pass);
+    void resolve(Instance &inst);
+  } reflected_cache;
 
   /**
    * Radiance feedback of the deferred layer for next sample's reflection or next layer's
@@ -205,7 +239,7 @@ class RayTraceModule {
   DispatchIndirectBuf hwrt_secondary_dispatch_ = {"HWRTSecondaryDispatch"};
   RayTraceTileBuf hwrt_pixels_ = {"HWRTPixels"};
   draw::StorageArrayBuffer<uint4, 2, true> hwrt_secondary_ = {"HWRTSecondary"};
-  void trace_hardware(View &view, int2 tracing_res);
+  void trace_hardware(View &view, int2 tracing_res, RayTraceBuffer::ReflectionCache &cache);
   draw::PassSimple trace_fallback_ps_ = {"Trace.Fallback"};
   draw::PassSimple denoise_spatial_ps_ = {"DenoiseSpatial"};
   draw::PassSimple denoise_temporal_ps_ = {"DenoiseTemporal"};

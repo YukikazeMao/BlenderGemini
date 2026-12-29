@@ -13,6 +13,7 @@
 #include "eevee_rt_shading_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
 #include "eevee_hwrt_surface.bsl.hh"
+#include "eevee_hwrt_cache.bsl.hh"
 
 namespace eevee::hwrt {
 
@@ -83,7 +84,12 @@ struct ObservePaths {
     path_observations[pixel * 4u] = uint4(status, 0u, 0u, 0u);
   }
 
-  void diffuse_path(uint pixel, uint3 surface, float3 P, float distance,
+  bool lookup(uint pixel, bool glossy, float r, float distance, float3 P, float3 N, float3 Ng,
+              float cone, uint3 surface, CacheCandidate &item, float3 &value)
+  {
+    return false;
+  }
+  void diffuse_path(CacheCandidate item, uint pixel, uint3 surface, float3 P, float distance,
                     float3 N, float3 Ng, float roughness, float cone,
                     float3 value, uint events)
   {
@@ -100,7 +106,12 @@ struct ObservePaths {
 struct NoObservation {
   bool unused;
   void state(uint pixel, uint status) {}
-  void diffuse_path(uint pixel, uint3 surface, float3 P, float distance,
+  bool lookup(uint pixel, bool glossy, float r, float distance, float3 P, float3 N, float3 Ng,
+              float cone, uint3 surface, CacheCandidate &item, float3 &value)
+  {
+    return false;
+  }
+  void diffuse_path(CacheCandidate item, uint pixel, uint3 surface, float3 P, float distance,
                     float3 N, float3 Ng, float roughness, float cone,
                     float3 value, uint events) {}
 };
@@ -126,6 +137,7 @@ void trace_impl(Trace &srt,
   float3 direction;
   float3 throughput = float3(1.0f);
   float roughness;
+  bool glossy = false;
   float cone = 0.0f;
   int2 px;
   if (srt.second) {
@@ -165,6 +177,7 @@ void trace_impl(Trace &srt,
     direction = safe_normalize(imageLoadFast(srt.ray_data_img, px).xyz);
     ClosureUndetermined cl = reader.read_bin(full_px, rt.closure_index);
     roughness = closure_apparent_roughness_get(cl);
+    glossy = cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID;
     float bias = max(0.0005f, 0.00001f * length(origin));
     origin += cl.N * bias;
   }
@@ -239,23 +252,28 @@ void trace_impl(Trace &srt,
         /* A reflected point may be off camera. Do not reuse a primary screen-space
          * value or the radiance of a baked irradiance volume for this intersection. */
         indirect = float3(0.0f);
-        uint events = 0u;
-        int count = clamp(rt.hwrt_diffuse_samples, 1, 64);
-        uint2 pixel = uint2(px) + uint2(1013u, 991u);
-        for (int j = 0; j < count; j++) {
-          float2 u = diffuse_sample(pixel, uint(rt.hwrt_sample), j, count);
-          float3 L = cosine_direction(N, u);
-          if (dot(Ng, L) > 0.0f) {
-            uint3 bounce_seed = uint3(pixel, seed + uint(j) * 127u + 31u);
-            indirect += gather_diffuse(scene, srt.maps, probes.spheres, rt.hwrt_lights,
-                                        (rt.hwrt_options & 128) != 0, P, Ng, L,
-                                        rt.hwrt_diffuse_distance, rt.hwrt_diffuse_clamp,
-                                        max(cone, 0.001f), bounce_seed, events).rgb;
+        CacheCandidate item = {uint4(0u), 0u, 0u, 0u, false};
+        uint3 surface = uint3(inst_id, prim_id, tri.w & 65535u);
+        if (!observer.lookup(path_pixel, glossy, roughness, distance_out, P, N, Ng, cone,
+                             surface, item, indirect)) {
+          uint events = 0u;
+          int count = clamp(rt.hwrt_diffuse_samples, 1, 64);
+          uint2 pixel = uint2(px) + uint2(1013u, 991u);
+          for (int j = 0; j < count; j++) {
+            float2 u = diffuse_sample(pixel, uint(rt.hwrt_sample), j, count);
+            float3 L = cosine_direction(N, u);
+            if (dot(Ng, L) > 0.0f) {
+              uint3 bounce_seed = uint3(pixel, seed + uint(j) * 127u + 31u);
+              indirect += gather_diffuse(scene, srt.maps, probes.spheres, rt.hwrt_lights,
+                                          (rt.hwrt_options & 128) != 0, P, Ng, L,
+                                          rt.hwrt_diffuse_distance, rt.hwrt_diffuse_clamp,
+                                          max(cone, 0.001f), bounce_seed, events).rgb;
+            }
           }
+          indirect /= float(count);
+          observer.diffuse_path(item, path_pixel, surface, P,
+                                distance_out, N, Ng, roughness, cone, indirect, events);
         }
-        indirect /= float(count);
-        observer.diffuse_path(path_pixel, uint3(inst_id, prim_id, tri.w & 65535u), P,
-                              distance_out, N, Ng, roughness, cone, indirect, events);
       }
       else if (gi.is_enabled()) {
         indirect += gi.sample_radiance(P, N, V, N, true, false).diffuse *
@@ -343,6 +361,18 @@ template void trace_impl<eevee::ddgi::NoVolume, ObservePaths>(
     const uint3,
     const uint);
 
+template void trace_impl<eevee::ddgi::NoVolume, SurfaceCache>(
+    Trace &,
+    SurfaceCache &,
+    const ddgi::RayTrace &,
+    const eevee::ddgi::NoVolume &,
+    const LightprobeRenderData &,
+    const Uniform &,
+    const draw::View &,
+    const gbuffer::Reader &,
+    const uint3,
+    const uint);
+
 [[compute, local_size(64, 1, 1)]]
 void trace([[resource_table]] Trace &srt,
            [[resource_table]] const ddgi::RayTrace &scene,
@@ -388,6 +418,21 @@ void trace_observe([[resource_table]] Trace &srt,
   trace_impl(srt, paths, scene, gi, probes, uni, views, reader, group_id, lane);
 }
 
+[[compute, local_size(64, 1, 1)]]
+void trace_cached([[resource_table]] Trace &srt,
+           [[resource_table]] SurfaceCache &paths,
+           [[resource_table]] const ddgi::RayTrace &scene,
+           [[resource_table]] const LightprobeRenderData &probes,
+           [[resource_table]] const Uniform &uni,
+           [[resource_table]] const draw::View &views,
+           [[resource_table]] const gbuffer::Reader &reader,
+           [[work_group_id]] const uint3 group_id,
+           [[local_invocation_index]] const uint lane)
+{
+  const eevee::ddgi::NoVolume gi = {false};
+  trace_impl(srt, paths, scene, gi, probes, uni, views, reader, group_id, lane);
+}
+
 }  // namespace eevee::hwrt
 
 PipelineCompute eevee_hwrt_compact(eevee::hwrt::compact);
@@ -395,3 +440,4 @@ PipelineCompute eevee_hwrt_trace(eevee::hwrt::trace);
 
 PipelineCompute eevee_hwrt_reflection(eevee::hwrt::trace_surface);
 PipelineCompute eevee_hwrt_observe(eevee::hwrt::trace_observe);
+PipelineCompute eevee_hwrt_reflection_cached(eevee::hwrt::trace_cached);

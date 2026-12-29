@@ -104,6 +104,7 @@ set(SRC
   engines/eevee/eevee_engine.cc
   engines/eevee_hwrt/hwrt_engine.cc
   engines/eevee_hwrt/hwrt_gi.cc
+  engines/eevee_hwrt/hwrt_cache.cc
   engines/eevee/eevee_film.cc
   engines/eevee/eevee_oidn.cc
   engines/eevee/eevee_hizbuffer.cc
@@ -440,6 +441,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_ddgi_ray_trace.bsl.hh
   engines/eevee/shaders/eevee_rt_shading_lib.bsl.hh
   engines/eevee/shaders/eevee_hwrt.bsl.hh
+  engines/eevee/shaders/eevee_hwrt_cache.bsl.hh
   engines/eevee/shaders/eevee_hwrt_gi.bsl.hh
   engines/eevee/shaders/eevee_hwrt_surface.bsl.hh
   engines/eevee/shaders/eevee_ddgi_classify.bsl.hh

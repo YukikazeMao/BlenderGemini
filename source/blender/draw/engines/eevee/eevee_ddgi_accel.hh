@@ -75,6 +75,12 @@ class RTSceneModule {
   bool enabled_ = false;
   bool proc_gobo_dirty_ = false;
   uint64_t radiance_version_ = 0;
+  /** Compare persistent object/dupli identities before reusing any slot keyed by
+   * transient intersection IDs. Empty unless the experiment has a consumer. */
+  Vector<ObjectKey> surface_ids_;
+  Vector<ObjectKey> previous_surface_ids_;
+  uint64_t surface_version_ = 0;
+  bool track_surfaces_ = false;
   Texture proc_cookie_tx_ = {"rt_scene_proc_cookie_tx"};
   Texture dummy_white_cookie_tx_ = {"rt_scene_dummy_white_cookie_tx"};
   PassSimple gobo_bake_ps_ = {"RTScene.GoboBake"};
@@ -188,6 +194,10 @@ class RTSceneModule {
   explicit RTSceneModule(Instance &inst);
   ~RTSceneModule();
   bool textures_ready() const;
+  uint64_t surface_version() const
+  {
+    return surface_version_;
+  }
   uint64_t radiance_version() const
   {
     return radiance_version_;

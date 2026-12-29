@@ -559,6 +559,16 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
                                  (texture_reflections ? 16 : 0) | (diffuse_gather ? 32 : 0) |
                                  (trace_indirect ? 64 : 0) |
                                  ((trace_indirect && texture_ready) ? 128 : 0)) : 0;
+  auto &cache = rt_buffer.reflected_cache;
+  const bool request_cache = trace_indirect && diffuse_gather &&
+                             inst_.scene->hwrt.cache_mode != 0 && active_closures != CLOSURE_NONE &&
+                             screen_radiance_back_tx == nullptr;
+  if (request_cache && cache.prepare(inst_, render_view, tracing_res, extent, data_.hwrt_options)) {
+    data_.hwrt_options |= 256;
+  }
+  else if (cache.table) {
+    cache.release();
+  }
   const bool changed = rt_buffer.last_trace_mode != data_.hwrt_mode ||
                        rt_buffer.last_trace_options != data_.hwrt_options;
   data_.hwrt_history_valid = !changed && rt_buffer.radiance_feedback_tx.is_valid() &&
@@ -655,6 +665,9 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
   for (int i = 0; i < 3; i++) {
     result.closures[i] = trace(i, (closure_count > i), options, rt_buffer, render_view);
   }
+  if (cache.table) {
+    cache.resolve(inst_);
+  }
 
   if (has_active_closure) {
     if (use_fast_gi_scan) {
@@ -718,7 +731,9 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
 }
 
 /* Record after scene sync. The TLAS can change even when the render extent is unchanged. */
-void RayTraceModule::trace_hardware(View &view, const int2 tracing_res)
+void RayTraceModule::trace_hardware(View &view,
+                                    const int2 tracing_res,
+                                    RayTraceBuffer::ReflectionCache &cache)
 {
   const bool compact = (data_.hwrt_options & 1) != 0;
   const bool two = data_.hwrt_queue_limit > 0;
@@ -746,7 +761,10 @@ void RayTraceModule::trace_hardware(View &view, const int2 tracing_res)
     const bool second = bounce == 1;
     PassSimple &pass = second ? hwrt_second_ps_ : hwrt_first_ps_;
     pass.init();
-    gpu::Shader *sh = inst_.shaders.static_shader_get(inst_.is_hwrt_engine ? HWRT_REFLECTION : RAY_HWRT_TRACE);
+    const bool cached = cache.table && !second;
+    gpu::Shader *sh = inst_.shaders.static_shader_get(
+        cached ? HWRT_REFLECTION_CACHED :
+                 (inst_.is_hwrt_engine ? HWRT_REFLECTION : RAY_HWRT_TRACE));
     pass.specialize_constant(sh, "second", second);
     pass.shader_set(sh);
     inst_.rt_scene.bind_resources(pass);
@@ -755,7 +773,14 @@ void RayTraceModule::trace_hardware(View &view, const int2 tracing_res)
       pass.bind_resources(*inst_.ddgi);
     }
     pass.bind_resources(inst_.uniform_data);
-    pass.bind_resources(inst_.sampling);
+    if (cached) {
+      /* The reflection shader uses its own sequence. Reuse the unused sampling binding. */
+      cache.bind(pass);
+      pass.push_constant("cache_spacing", cache.spacing);
+    }
+    else {
+      pass.bind_resources(inst_.sampling);
+    }
     pass.bind_resources(inst_.volume_probes);
     pass.bind_resources(inst_.sphere_probes);
     pass.bind_resources(inst_.gbuffer);
@@ -875,7 +900,7 @@ RayTraceResultTexture RayTraceModule::trace(int closure_index,
       }
       inst_.manager->submit(trace_screen_ps_, render_view);
       if (data_.hwrt_mode != 0) {
-        trace_hardware(render_view, tracing_res);
+        trace_hardware(render_view, tracing_res, rt_buffer.reflected_cache);
       }
     }
     else {

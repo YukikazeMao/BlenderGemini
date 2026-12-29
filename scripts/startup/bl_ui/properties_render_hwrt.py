@@ -106,6 +106,12 @@ class RENDER_PT_hwrt(bpy.types.Panel):
             row = layout.row()
             row.active = options.raster.use_raytracing
             row.prop(options, "gi_secondary")
+            if options.gi_secondary and options.raster.use_raytracing:
+                layout.prop(options, "cache_mode")
+                if options.cache_mode != 'OFF':
+                    layout.prop(options, "cache_spacing")
+                    layout.label(text="Experimental, rough reflections only", icon='INFO')
+                    layout.label(text="Falls back to uncached GI above 64 MiB", icon='INFO')
             layout.prop(options, "debug_mode")
             if options.debug_mode != 'BEAUTY':
                 layout.label(text="Diagnostic view also affects renders", icon='INFO')

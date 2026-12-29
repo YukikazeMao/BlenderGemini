@@ -659,6 +659,14 @@ static int64_t upload_table(Buffer &buffer, Vector<T> &mirror, const bool reuse)
 void RTSceneModule::begin_sync(const Consumers consumers)
 {
   consumers_ = consumers;
+  track_surfaces_ = inst_.is_hwrt_engine && consumers.diffuse && consumers.reflections &&
+                    inst_.scene->hwrt.cache_mode != 0 && inst_.scene->hwrt.gi_secondary;
+  surface_ids_.clear();
+  if (!track_surfaces_ && !previous_surface_ids_.is_empty()) {
+    previous_surface_ids_.clear_and_shrink();
+    surface_ids_.clear_and_shrink();
+    surface_version_++;
+  }
   const bool requested = consumers.geometry();
   if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
     std::fprintf(stderr,
@@ -737,6 +745,9 @@ void RTSceneModule::sync_object(const ObjectRef &ob_ref)
   const Object *ob = ob_ref.object;
   if (ob->type == OB_MESH) {
     sync_mesh_object(ob, ob_ref.object_to_world());
+    if (track_surfaces_) {
+      surface_ids_.append(ObjectKey(ob_ref, 0));
+    }
   }
   else if (ob->type == OB_LAMP && inst_.use_scene_lights()) {
     sync_light_object(ob, ObjectKey(ob_ref), ob_ref.object_to_world());
@@ -1412,6 +1423,14 @@ RTSceneModule::Changes RTSceneModule::end_sync(const float4x4 *volume_transform)
   const int64_t override_bytes = upload_table(inst_override_mask_buf_, last_override_data_, reuse);
   sync_textures(mesh_data_dirty, incremental, dirty_ranges);
   const int64_t material_bytes = upload_table(material_buf_, last_material_data_, reuse);
+  if (track_surfaces_) {
+    if (tlas_dirty || mesh_data_dirty || instance_bytes ||
+        !(surface_ids_.as_span() == previous_surface_ids_.as_span()))
+    {
+      surface_version_++;
+    }
+    std::swap(surface_ids_, previous_surface_ids_);
+  }
   if (reuse && (lights_changed || override_bytes || material_bytes)) {
     radiance_version_++;
   }

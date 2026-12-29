@@ -1270,6 +1270,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
                                     gpu::Texture *radiance_behind_tx,
                                     bool is_refraction_layer)
 {
+  if (rt_buffer.reflected_cache.table &&
+      (!use_hwrt_gi_ || !use_raytracing_ || closure_count_ == 0 || is_refraction_layer)) {
+    rt_buffer.reflected_cache.release();
+  }
   if (!use_hwrt_gi_) {
     hwrt_gi_result_ = nullptr;
     if (rt_buffer.diffuse_history.frames[0].is_valid() ||

@@ -8623,6 +8623,25 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Clamp", "Limit the peak component per diffuse ray. Zero disables clamping");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  static const EnumPropertyItem hwrt_cache_modes[] = {
+      {0, "OFF", 0, "Off", "Always trace indirect lighting at reflection hits"},
+      {1, "STATS_18", 0, "Observe 256K", "Measure reuse while retaining fresh ray tracing"},
+      {2, "STATS_20", 0, "Observe 1M", "Measure the larger table without using its results"},
+      {3, "CACHE_18", 0, "Reuse 256K", "Experimental reflected diffuse reuse with 262144 slots"},
+      {4, "CACHE_20", 0, "Reuse 1M", "Experimental reflected diffuse reuse with 1048576 slots"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "cache_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, hwrt_cache_modes);
+  RNA_def_property_ui_text(prop, "Reflection Cache", "Experimental rough reflection GI cache");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "cache_spacing", PROP_FLOAT, PROP_DISTANCE);
+  RNA_def_property_range(prop, 0.03125f, 1.0f);
+  RNA_def_property_ui_range(prop, 0.03125f, 0.5f, 1, 4);
+  RNA_def_property_ui_text(prop, "Cell Size", "World-space size of a radiance cache cell");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   static const EnumPropertyItem hwrt_diagnostics[] = {
       {0, "BEAUTY", 0, "Combined", "Use the normal EEVEE combine pass"},
       {1, "IRRADIANCE", 0, "Diffuse Lighting", "Incident diffuse lighting divided by pi, before albedo"},
