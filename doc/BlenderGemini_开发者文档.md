@@ -1,10 +1,10 @@
 # BlenderGemini 5.3 开发者技术文档
 
-> **版本号**：`gemini-5.3.v0.15`（基于 Blender 5.3.0 `02f0899d78e`）  
-> **代码库根目录**：`D:\Blender_EEVEE_OIDN\blender`  
+> **版本号**：`gemini-5.3.v0.20`（基于 Blender 5.3.0 `02f0899d78e`）  
+> **代码库根目录**：`D:\Blender_EEVEE_OIDN\blender`（实验性 HWRT 开发工作树位于 `D:\Blender_EEVEE_OIDN\hwrt\blender`）  
 > **Release 构建与安装目录**：`D:\Blender_EEVEE_OIDN\build_windows_x64_vc17_Release`（可执行文件位于 `bin\Release\blender.exe`）  
 > **基准提交**：基于 Blender 5.3.0 (`02f0899d78e` `Release: Bump to 5.3 release`)  
-> **本版增量规模（相对 `3522e388c1a` / `v0.14`）**：`148` 个追踪文件修改 + `9` 个新增核心源码文件（`eevee_oidn.cc`、`GPU_dlaa.hh`、`gpu_dlaa.cc`、`vk_dlaa.cc`、`eevee_light_blocker_lib.bsl.hh`、`eevee_ddgi_gobo_bake.bsl.hh`、`eevee_hwrt.bsl.hh`、`eevee_rt_shading_lib.bsl.hh`、`intern/cycles/kernel/light/blocker.h`）  
+> **本版增量概览（相对 `9e39dea4277` / `v0.15`）**：在 `eevee-hwrt` 开发分支中新增独立实验性渲染引擎 **`EEVEE_RT` (`BLENDER_EEVEE_HWRT`)**（`source/blender/draw/engines/eevee_hwrt/*`、`properties_render_hwrt.py`、`eevee_hwrt_*.bsl.hh`），集成 NVIDIA NRD (`GPU_nrd.hh` / `gpu_nrd.cc`)、DLSS SR/RR (`vk_dlaa.cc`) 与 OptiX (`eevee_optix_bridge.h`) 重建桥接，并新增 OpenEXR 无压缩动画扫描线并行写出、Vulkan 图形管线并行预热 (`GPU_pipeline_warmup.hh`)、采样边界安全取消及默认采样数优化（视口 `8` / 渲染 `16`）。  
 > **文档目标**：为后续在其他工作区或新对话中进行功能迭代、Bug 修复与模块扩展提供准确的代码定位、数据流契约与编译验证指南。
 
 ---
@@ -26,14 +26,15 @@
 13. [模块十：全局 Custom LUT (`imbuf` / `OCIO`) 与合成器 `Gemini LUTs` 节点](#十三-模块十全局-custom-lut-与合成器-gemini-luts)
 14. [模块十一：命令行后台渲染 (`CLI Render`)、兼容性开关与版本迁移](#十四-模块十一命令行后台渲染兼容性开关与版本迁移)
 15. [模块十二：EEVEE 硬件光追动态全局光照 (`DDGI`) 与可见性位掩码遮挡 (`VBAO`)](#十五-模块十二eevee-硬件光追动态全局光照-ddgi-与可见性位掩码遮挡-vbao)
-16. [模块十三：EEVEE 硬件光追次表面厚度估计 (`RT Thickness` / `RTSSS`)](#十六-模块十三eevee-硬件光追次表面厚度估计-rt-thickness--rtsss)
-17. [模块十四：EEVEE OIDN 光照降噪与 NVIDIA DLAA 抗锯齿管线](#十七-模块十四eevee-oidn-光照降噪与-nvidia-dlaa-抗锯齿管线)
-18. [模块十五：EEVEE 阴影改进（局部高精度投影、亚纹素抖动、阴影降噪与 Vulkan 管线优化）](#十八-模块十五eevee-阴影改进局部高精度投影亚纹素抖动阴影降噪与-vulkan-管线优化)
-19. [模块十六：EEVEE 硬件光追混合 / 纯硬件反射 (`HWRT Reflections`)](#十九-模块十六eevee-硬件光追混合--纯硬件反射-hwrt-reflections)
-20. [模块十七：EEVEE 离线动画渲染与 Vulkan 帧间性能全链路优化](#二十-模块十七eevee-离线动画渲染与-vulkan-帧间性能全链路优化)
-21. [关键资源槽位、枚举 ID 与 `gemini_mode` 注册表](#二十一-关键资源槽位枚举-id-与-gemini_mode-注册表)
-22. [二次开发实操指南 (How-to Recipes)](#二十二-二次开发实操指南-how-to-recipes)
-23. [构建、NTFS 热重命名、回归测试与开发红线](#二十三-构建ntfs-热重命名回归测试与开发红线)
+16. [模块十三：EEVEE_RT 独立硬件光追渲染引擎 (`HWRT`) [实验性]](#十六-模块十三eevee_rt-独立硬件光追渲染引擎-hwrt-实验性)
+17. [模块十四：EEVEE 硬件光追次表面厚度估计 (`RT Thickness` / `RTSSS`)](#十七-模块十四eevee-硬件光追次表面厚度估计-rt-thickness--rtsss)
+18. [模块十五：EEVEE OIDN 光照降噪与 NVIDIA DLAA 抗锯齿管线](#十八-模块十五eevee-oidn-光照降噪与-nvidia-dlaa-抗锯齿管线)
+19. [模块十六：EEVEE 阴影改进（局部高精度投影、亚纹素抖动、阴影降噪与 Vulkan 管线优化）](#十九-模块十六eevee-阴影改进局部高精度投影亚纹素抖动阴影降噪与-vulkan-管线优化)
+20. [模块十七：EEVEE 硬件光追混合 / 纯硬件反射 (`HWRT Reflections`)](#二十-模块十七eevee-硬件光追混合--纯硬件反射-hwrt-reflections)
+21. [模块十八：EEVEE 离线动画渲染与 Vulkan 帧间性能全链路优化](#二十一-模块十八eevee-离线动画渲染与-vulkan-帧间性能全链路优化)
+22. [关键资源槽位、枚举 ID 与 `gemini_mode` 注册表](#二十二-关键资源槽位枚举-id-与-gemini_mode-注册表)
+23. [二次开发实操指南 (How-to Recipes)](#二十三-二次开发实操指南-how-to-recipes)
+24. [构建、NTFS 热重命名、回归测试与开发红线](#二十四-构建ntfs-热重命名回归测试与开发红线)
 
 ---
 
@@ -49,6 +50,7 @@ flowchart TD
   EEVEE_PIPE --> PORTAL["PortalModule (最多8路画中画Capture)"]
   EEVEE_PIPE --> COOKIE["Light Cookie Atlas (2048/4096x16) & LightBlocker 3D SDF + Overrides"]
   EEVEE_PIPE --> DDGI["RTSceneModule -> DDGIModule (Gobo/Blocker/Emission) & HWRT Reflections (1-2 Bounce + Hit Textures) & VBAO"]
+  EEVEE_PIPE --> HWRT_ENG["EEVEE_RT 独立引擎 (实验性: 光追阴影 / Diffuse GI / SHaRC / NRD / DLSS SR&RR / OptiX)"]
   EEVEE_PIPE --> RTSSS["RTThicknessModule (Vulkan/Metal rayQuery SSS厚度 + 联合双边/线性深度EMA)"]
   EEVEE_PIPE --> SHDW_DEN["ShadowFilter (泊松盘 + 5点双边 + 交互时域 + À-Trous)"]
   EEVEE_PIPE --> DOF["DepthOfField (Optical Bokeh FX 2.0 + 边缘锐度/全分辨率Scatter)"]
@@ -80,13 +82,13 @@ flowchart TD
 | :--- | :--- |
 | **DNA / RNA / Versioning** | `DNA_camera_types.h`, `DNA_color_types.h`, `DNA_light_types.h`, `DNA_lightprobe_types.h`, `DNA_node_types.h`, `DNA_object_types.h`, `DNA_scene_types.h`, `DNA_userdef_types.h`, `rna_camera.cc`, `rna_color.cc`, `rna_light.cc`, `rna_lightprobe.cc`, `rna_node_socket.cc`, `rna_nodetree.cc`, `rna_object.cc`, `rna_scene.cc`, `rna_userdef.cc`, `versioning_503.cc` |
 | **BlenKernel / Depsgraph** | `BKE_light_linking.h`, `light_linking.cc`, `BKE_node_legacy_types.hh`, `BKE_node_runtime.hh`, `camera.cc`, `light.cc`, `lightprobe.cc`, `node.cc`, `node_tree_update.cc`, `object.cc`, `deg_builder_nodes.cc`, `deg_builder_relations.cc` |
-| **GPU 光追、DLAA、Vulkan 性能与材质 Codegen** | `GPU_dlaa.hh`（新增）, `gpu_dlaa.cc`（新增）, `vk_dlaa.cc`（新增）, `vk_device.{cc,hh}`, `vk_device_submission.cc`, `vk_texture_pool.cc`, `vk_data_conversion.cc`, `GHOST_ContextVK.cc`, `GPU_ray_tracing.hh`, `vk_ray_tracing.hh/.cc`, `mtl_ray_tracing.hh/.mm`, `GPU_material.hh`, `gpu_codegen.cc`, `gpu_material.cc`, `gpu_node_graph.cc/.hh`, `gpu_shader_codegen_lib.glsl`, `gpu_shader_material_glsl_npr.bsl.hh`（新增）, `gpu_shader_material_light_projection*.bsl.hh`（新增）, `gpu_shader_material_outline_control.bsl.hh`（新增）, `gpu_shader_material_emission.bsl.hh`, `gpu_shader_material_principled.bsl.hh`, `gpu_shader_material_subsurface_scattering.bsl.hh`, `gpu_shader_material_glossy.bsl.hh`, `gpu_shader_material_open_pbr_util.bsl.hh`, `gpu_shader_material_ray_portal.bsl.hh` |
+| **GPU 光追、DLAA/NRD/OptiX、Vulkan 性能与材质 Codegen** | `GPU_dlaa.hh` / `gpu_dlaa.cc` / `vk_dlaa.cc`（支持 DLAA 与 DLSS SR/RR）, `GPU_nrd.hh` / `gpu_nrd.cc`（NRD 桥接）, `eevee_optix_bridge.h`（OptiX 互操作）, `GPU_pipeline_warmup.hh` / `vk_pipeline_pool.cc`（管线并行预热与本地缓存）, `vk_device.{cc,hh}`, `vk_device_submission.cc`, `vk_texture_pool.cc`, `vk_data_conversion.cc`, `GHOST_ContextVK.cc`, `GPU_ray_tracing.hh`, `vk_ray_tracing.hh/.cc`（含程序化 AABB BLAS 与实例非透明标记）, `mtl_ray_tracing.hh/.mm`, `GPU_material.hh`, `gpu_codegen.cc`, `gpu_material.cc`, `gpu_node_graph.cc/.hh`, `gpu_shader_codegen_lib.glsl`, `gpu_shader_material_glsl_npr.bsl.hh`（新增）, `gpu_shader_material_light_projection*.bsl.hh`（新增）, `gpu_shader_material_outline_control.bsl.hh`（新增）, `gpu_shader_material_emission.bsl.hh`, `gpu_shader_material_principled.bsl.hh`, `gpu_shader_material_subsurface_scattering.bsl.hh`, `gpu_shader_material_glossy.bsl.hh`, `gpu_shader_material_open_pbr_util.bsl.hh`, `gpu_shader_material_ray_portal.bsl.hh` |
 | **Nodes & Editor** | `node_composite_gemini.cc`（新增）, `node_composite_film_grain.cc`（新增）, `node_composite_custom_lut.cc`（新增）, `node_shader_glsl_npr.cc`（新增）, `node_shader_glsl_function.cc`（新增）, `node_shader_light_projection.cc`（新增）, `node_shader_outline_control.cc`（新增）, `node_shader_bsdf_principled.cc`, `node_shader_emission.cc`, `node_shader_subsurface_scattering.cc`, `node_edit.cc`, `node_intern.hh`, `node_ops.cc`, `object_add.cc`, `object_light_linking_ops.cc`, `object_intern.hh`, `object_ops.cc` |
 | **Compositor** | `compositor_gemini.glsl`（新增）, `infos/compositor_gemini_infos.hh`（新增）, `compositor_film_grain.glsl`（新增）, `infos/compositor_film_grain_infos.hh`（新增）, `compositor_custom_lut.glsl`（新增）, `infos/compositor_custom_lut_infos.hh`（新增）, `CMakeLists.txt`, `shaders/CMakeLists.txt` |
-| **EEVEE 引擎与 Render 帧管线** | `DRW_cycles_dof.hh`（新增）, `eevee_cycles_dof.cc`（新增）, `eevee_oidn.cc`（新增）, `eevee_ddgi.{cc,hh}` / `eevee_ddgi_accel.{cc,hh}` (`RTSceneModule`) / `eevee_ddgi_shared.hh`（新增）, `eevee_vbao.{cc,hh}` / `eevee_vbao_shared.hh`（新增）, `eevee_rt_thickness.{cc,hh}` / `eevee_rt_thickness_shared.hh`（新增）, `eevee_outline.cc/.hh`（新增）, `eevee_portal.cc/.hh`（新增）, `eevee_camera.*`, `eevee_depth_of_field.*`, `eevee_engine.cc`, `eevee_film.*`, `eevee_light.*`, `eevee_lightprobe.cc`, `eevee_raytrace.*`, `eevee_sampling.cc`, `eevee_shadow.*`, `eevee_instance.cc/.hh`, `eevee_pipeline.*`, `eevee_renderbuffers.*`, `eevee_shader.cc/.hh`, `eevee_sync.cc`, `eevee_view.cc/.hh`, `overlay_lightprobe.hh`, `RE_engine.h`, `render/intern/{engine.cc,render_result.h,render_result.cc}`, 及 `eevee/shaders/*.bsl.hh`（含新增 `eevee_ddgi_gobo_bake.bsl.hh`, `eevee_hwrt.bsl.hh`, `eevee_light_blocker_lib.bsl.hh`, `eevee_rt_shading_lib.bsl.hh`） |
-| **ImBuf / OCIO / LUT / JPEG** | `custom_lut.cc`（新增）, `IMB_colormanagement.hh`, `colormanagement.cc`（含原地浮点色彩变换优化）, `format_jpeg.cc`（`JCS_EXT_RGBX` 直写优化）, `OCIO_api.hh`, `gpu_shader_binder.cc`, `libocio_processor.cc`, `gpu_shader_display_transform_frag.glsl`, `release/datafiles/colormanagement/custom_luts/*`（新增 16 预设 + LICENSE） |
+| **EEVEE / EEVEE_RT 引擎与 Render 帧管线** | `DRW_cycles_dof.hh`（新增）, `eevee_cycles_dof.cc`（新增）, `eevee_oidn.cc`（新增）, `eevee_hwrt/{hwrt_engine.{hh,cc},hwrt_gi.cc,hwrt_cache.cc,hwrt_denoise.cc,hwrt_film.{hh,cc},hwrt_film_offline.cc,hwrt_film_sequence.{hh,cc},hwrt_proxy.cc,hwrt_options.hh}`（实验性独立引擎）, `eevee_ddgi.{cc,hh}` / `eevee_ddgi_accel.{cc,hh}` (`RTSceneModule`) / `eevee_ddgi_shared.hh`（新增）, `eevee_vbao.{cc,hh}` / `eevee_vbao_shared.hh`（新增）, `eevee_rt_thickness.{cc,hh}` / `eevee_rt_thickness_shared.hh`（新增）, `eevee_outline.cc/.hh`（新增）, `eevee_portal.cc/.hh`（新增）, `eevee_camera.*`, `eevee_depth_of_field.*`, `eevee_engine.cc`, `eevee_film.*`, `eevee_light.*`, `eevee_lightprobe.cc`, `eevee_raytrace.*`, `eevee_sampling.cc`, `eevee_shadow.*`, `eevee_instance.cc/.hh`, `eevee_pipeline.*`, `eevee_renderbuffers.*`, `eevee_shader.cc/.hh`, `eevee_sync.cc`, `eevee_view.cc/.hh`, `overlay_lightprobe.hh`, `RE_engine.h`, `render/intern/{engine.cc,pipeline.cc,render_result.h,render_result.cc}`, 及 `eevee/shaders/*.bsl.hh`（含新增 `eevee_ddgi_gobo_bake.bsl.hh`, `eevee_hwrt*.bsl.hh`, `eevee_light_blocker_lib.bsl.hh`, `eevee_rt_shading_lib.bsl.hh`） |
+| **ImBuf / OCIO / LUT / JPEG / OpenEXR** | `custom_lut.cc`（新增）, `IMB_colormanagement.hh`, `colormanagement.cc`（含原地浮点色彩变换优化）, `format_jpeg.cc`（`JCS_EXT_RGBX` 直写优化）, `openexr_api.cpp`（单视图无压缩动画扫描线并行写出）, `OCIO_api.hh`, `gpu_shader_binder.cc`, `libocio_processor.cc`, `gpu_shader_display_transform_frag.glsl`, `release/datafiles/colormanagement/custom_luts/*`（新增 16 预设 + LICENSE） |
 | **Cycles** | `FindDLSS.cmake`, `denoiser_dlss.cpp/.h`, `intern/cycles/kernel/light/blocker.h`（新增）, `intern/cycles/kernel/{data_arrays.h,types.h,light/light.h,integrator/shade_{dedicated_light,light,surface,volume}.h}`, `intern/cycles/scene/{camera.*,film.cpp,devicescene.*,light.cpp,object.*}`, `intern/cycles/blender/{CMakeLists.txt,camera.cpp,display_driver.*,object.cpp,python.cpp,session.*,shader.cpp,sync.*}`, `intern/cycles/session/{display_driver.h,session.cpp}`, `intern/cycles/device/denoise.*`, `intern/cycles/integrator/{path_trace*,path_trace_display.*,path_trace_work*.*}`, `intern/cycles/blender/addon/{operators.py,properties.py,ui.py}` |
-| **UI / Operators / Branding** | `scripts/startup/bl_operators/{render.py,presets.py,__init__.py}`, `scripts/startup/bl_ui/{node_add_menu_compositor.py,node_add_menu_shader.py,properties_data_camera.py,properties_data_light.py,properties_data_lightprobe.py,properties_object.py,properties_render.py,properties_scene.py,space_topbar.py,space_userpref.py}`, `scripts/presets/camera/dof/*`（3 套散景预设）, `release/datafiles/splash.png`, `wm_splash_screen.cc`, `wm_window.cc` |
+| **UI / Operators / Branding** | `scripts/startup/bl_operators/{render.py,presets.py,__init__.py}`, `scripts/startup/bl_ui/{node_add_menu_compositor.py,node_add_menu_shader.py,properties_data_camera.py,properties_data_light.py,properties_data_lightprobe.py,properties_object.py,properties_render.py,properties_render_hwrt.py,properties_scene.py,space_topbar.py,space_userpref.py}`, `scripts/presets/camera/dof/*`（3 套散景预设）, `release/datafiles/splash.png`, `wm_splash_screen.cc`, `wm_window.cc` |
 
 ---
 
@@ -373,7 +375,24 @@ flowchart TD
 
 ---
 
-## 十六、 模块十三：EEVEE 硬件光追次表面厚度估计 (`RT Thickness` / `RTSSS`)
+## 十六、 模块十三：EEVEE_RT 独立硬件光追渲染引擎 (`HWRT`) [实验性]
+
+> **状态标记**：本模块当前标记为 **`[实验性]`**，目前在独立工作树 `hwrt/blender`（分支 `eevee-hwrt`）中持续演进，本文仅作简要架构概览。
+
+### 核心文件
+- **引擎与管线核心**：`source/blender/draw/engines/eevee_hwrt/{hwrt_engine.{hh,cc},hwrt_gi.cc,hwrt_cache.cc,hwrt_denoise.cc,hwrt_film.{hh,cc},hwrt_film_offline.cc,hwrt_film_sequence.{hh,cc},hwrt_proxy.cc,hwrt_options.hh}`
+- **BSL 着色器**：`source/blender/draw/engines/eevee/shaders/eevee_hwrt_{gi,cache,surface,denoise,film,film_grid,shadow_lib,sphere}.bsl.hh`
+- **重建与降噪桥接**：`source/blender/gpu/{GPU_nrd.hh,intern/gpu_nrd.cc,GPU_dlaa.hh,vulkan/vk_dlaa.cc,vulkan/eevee_optix_bridge.h}`
+- **DNA / RNA / UI**：`DNA_scene_types.h`（`SceneHWRT`、`RE_engine_id_BLENDER_EEVEE_HWRT`）、`DNA_light_types.h`（`LA_HWRT_USE_SHADOW_MAP`、`LA_HWRT_PRIMARY_SUN`）、`rna_scene.cc`、`rna_light.cc`、`scripts/startup/bl_ui/properties_render_hwrt.py`
+
+### 架构要点
+1. **引擎与数据存储隔离**：独立注册 `DRW_engine_viewport_eevee_hwrt_type`（`idname = "BLENDER_EEVEE_HWRT"`，显示名 `EEVEE_RT`）。`Scene` 新增无指针成员 `SceneHWRT hwrt`（内含独立 `SceneEEVEE raster` 副本），通过 `Instance(true)` 进入 HWRT 路径，与原版 `BLENDER_EEVEE` 配置互不污染；非 Vulkan 或不支持 `VK_KHR_ray_query` 的设备由 `UnsupportedViewport` 安全接管。
+2. **光追渲染管线**：复用并扩展 `RTSceneModule`（支持按消费者共享、变形/拓扑编辑时紧凑三角形区间增量更新、`TopLevelAS::set_instance_non_opaque` 及 `BottomLevelAS::add_aabbs` 程序化 AABB 几何体）；管线覆盖硬件光追直接阴影（主太阳光 / 全部适用光源 + 非网格投射物与单灯光栅回退）、无缓存/SHaRC 多段世界空间辐射缓存漫反射 GI、光追反射与多种光照诊断视图。
+3. **多后端重建与后台持久数据**：`scene.hwrt.viewport_reconstruction` 统一调度原生 GPU 滤波（`RTX` / `RTX_VARIANCE`）、NVIDIA NRD（`RELAX` / `RELAX + SIGMA`）、NVIDIA NGX DLSS（`SR` / `RR` 多档位）及 OptiX（CUDA/Vulkan 互操作）；同时支持后台 Vulkan 连续静帧的 `RE_engine_use_persistent_data` 复用求值数据与 `hwrt_options.hh` 环境变量调试控制。
+
+---
+
+## 十七、 模块十四：EEVEE 硬件光追次表面厚度估计 (`RT Thickness` / `RTSSS`)
 
 ### 核心文件
 - **GPU 光追自定义实例 ID 扩展**：[GPU_ray_tracing.hh](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/gpu/GPU_ray_tracing.hh)、[vk_ray_tracing.hh](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/gpu/vulkan/vk_ray_tracing.hh) / [vk_ray_tracing.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/gpu/vulkan/vk_ray_tracing.cc)、`mtl_ray_tracing.{hh,mm}`
@@ -394,7 +413,7 @@ flowchart TD
 
 ---
 
-## 十七、 模块十四：EEVEE OIDN 光照降噪与 NVIDIA DLAA 抗锯齿管线
+## 十八、 模块十五：EEVEE OIDN 光照降噪与 NVIDIA DLAA 抗锯齿管线
 
 ### 核心文件
 - **EEVEE OIDN 光照降噪**：[eevee_oidn.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/draw/engines/eevee/eevee_oidn.cc)（新增）、`eevee_film.{hh,cc,_shared.hh}`、`eevee_renderbuffers.{cc,_shared.hh}`、`eevee_film.bsl.hh`、`eevee_deferred_combine.bsl.hh`、`source/blender/draw/CMakeLists.txt`
@@ -411,7 +430,7 @@ flowchart TD
 
 ---
 
-## 十八、 模块十五：EEVEE 阴影改进（局部高精度投影、亚纹素抖动、阴影降噪与 Vulkan 管线优化）
+## 十九、 模块十六：EEVEE 阴影改进（局部高精度投影、亚纹素抖动、阴影降噪与 Vulkan 管线优化）
 
 ### 核心文件
 - **局部高精度投影与亚纹素抖动**：[DNA_light_types.h](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/makesdna/DNA_light_types.h)（`shadow_focus_collection`、`shadow_projection_flags`、`shadow_focus_margin`）、[rna_light.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/makesrna/intern/rna_light.cc)、`blenkernel/intern/light.cc`、`versioning_503.cc`、`properties_data_light.py`、`eevee_light.{hh,cc,_shared.hh}`、[eevee_shadow.hh](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/draw/engines/eevee/eevee_shadow.hh) / [eevee_shadow.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/draw/engines/eevee/eevee_shadow.cc)、`eevee_shadow_shared.hh`、`eevee_light_shadow_setup.bsl.hh`、`eevee_shadow.bsl.hh`、`eevee_shadow_tilemap_lib.bsl.hh`、`eevee_shadow_tag_usage.bsl.hh`、`eevee_shadow_page_defrag.bsl.hh`
@@ -440,7 +459,7 @@ flowchart TD
 
 ---
 
-## 十九、 模块十六：EEVEE 硬件光追混合 / 纯硬件反射 (`HWRT Reflections`)
+## 二十、 模块十七：EEVEE 硬件光追混合 / 纯硬件反射 (`HWRT Reflections`)
 
 ### 核心文件
 - **共享光追场景与贴图缓存**：[eevee_ddgi_accel.hh](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/draw/engines/eevee/eevee_ddgi_accel.hh) / [eevee_ddgi_accel.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/draw/engines/eevee/eevee_ddgi_accel.cc)（`RTSceneModule` + `TextureCache`）、[eevee_rt_shading_lib.bsl.hh](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/draw/engines/eevee/shaders/eevee_rt_shading_lib.bsl.hh)（新增）
@@ -459,12 +478,13 @@ flowchart TD
 
 ---
 
-## 二十、 模块十七：EEVEE 离线动画渲染与 Vulkan 帧间性能全链路优化
+## 二十一、 模块十八：EEVEE 离线动画渲染与 Vulkan 帧间性能全链路优化
 
 ### 核心文件
 - **跨帧显存缓存与零拷贝结果合并**：[RE_engine.h](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/render/RE_engine.h)（`RenderEngineFrameCache`）、[engine.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/render/intern/engine.cc)、[render_result.h](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/render/intern/render_result.h) / [render_result.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/render/intern/render_result.cc)、[eevee_engine.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/draw/engines/eevee/eevee_engine.cc)（`EEVEEFrameCache`）
 - **Vulkan 纹理池、提交线程 GC 与并行回读**：[vk_texture_pool.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/gpu/vulkan/vk_texture_pool.cc)、[vk_device_submission.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/gpu/vulkan/vk_device_submission.cc)、[vk_data_conversion.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/gpu/vulkan/vk_data_conversion.cc)
 - **色彩转换与 JPEG 编码加速**：[colormanagement.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/imbuf/intern/colormanagement.cc)、[format_jpeg.cc](file:///D:/Blender_EEVEE_OIDN/blender/source/blender/imbuf/intern/format_jpeg.cc)
+- **v0.20 新增（OpenEXR 并行写出、管线预热与采样取消）**：`source/blender/imbuf/intern/openexr/openexr_api.cpp`、`source/blender/gpu/GPU_pipeline_warmup.hh`、`source/blender/gpu/vulkan/vk_pipeline_pool.cc`、`source/blender/draw/engines/eevee/eevee_engine.cc`、`DNA_scene_types.h`
 
 ### 技术方案要点
 1. **离线动画跨帧复用 Shadow Atlas (`EEVEEFrameCache`)**：在 `RenderEngine` 上挂载随 Depsgraph 生命周期释放的 `frame_cache`；Vulkan 离线动画（`RE_ENGINE_ANIMATION`）每帧将 `shadow_atlas_tx_` 后备显存交换给新 `Instance` 复用（仅在剩余显存 `free_kib > total_kib / 8` 时保留，为合成器留出安全余量），并在 `delete instance` 后调用 `GPU_flush()` 及时向提交线程移交已释放的大型图集引用。
@@ -476,10 +496,14 @@ flowchart TD
 4. **ImBuf 原地色彩变换与 `JCS_EXT_RGBX` 直写**：
    - `do_display_buffer_apply_thread()` 识别 `display_buffer == handle->buffer` 原地场景，跳过临时 `linear_buffer` 分配与两次全帧拷贝；
    - `format_jpeg.cc` 在支持 `JCS_EXTENSIONS` 的 `libjpeg-turbo` 下将 3 通道 `JCS_RGB` 切换为 4 字节 `JCS_EXT_RGBX` 直接逐行喂入 `ibuf->byte_data()`，跳过 4→3 字节重排拷贝，同时保留 ICC 色彩配置写入。
+5. **v0.20 扩展（OpenEXR 扫描线并行写出、Vulkan 管线预热与跨引擎默认优化）**：
+   - `openexr_api.cpp` 为单视图无压缩动画 EXR 引入 128 行分带（band）流水线，通过 `threading::parallel_invoke` 并行执行下一分带的 `float_to_half_clamp_array` 转换与当前分带的 `output.writePixels(band)`；
+   - 新增 `GPU_pipeline_warmup.hh` (`warm_graphics_pipelines`) 批量并行预热 Vulkan 图形管线，并在 `vk_pipeline_pool.cc` 支持本地增量构建管线缓存；
+   - `RE_engine_end_result()` 整帧零拷贝合并同时覆盖 `BLENDER_EEVEE` 与 `BLENDER_EEVEE_HWRT`，采样循环在采样边界安全响应任务取消，且 `SceneEEVEE` 默认采样调整为 `taa_samples = 8`、`taa_render_samples = 16`。
 
 ---
 
-## 二十一、 关键资源槽位、枚举 ID 与 `gemini_mode` 注册表
+## 二十二、 关键资源槽位、枚举 ID 与 `gemini_mode` 注册表
 
 ### 1. EEVEE 自定义着/采样/缓冲槽位（`eevee_defines.hh`）
 - `PORTAL_MAX = 8`、`PORTAL_BUF_SLOT = 12`（SSBO）、`PORTAL_RADIANCE_TEX_SLOT = 21`（Sampler）
@@ -513,7 +537,7 @@ flowchart TD
 
 ---
 
-## 二十二、 二次开发实操指南 (How-to Recipes)
+## 二十三、 二次开发实操指南 (How-to Recipes)
 
 ### Recipe A：如何在 `gemini_node` 中新增第 13 个合成器节点
 1. **Shader 侧**：在 `compositor_gemini.glsl` 编写 `float4 eval_gemini_<name>(...)` 并在 `main()` 分配空闲 `gemini_mode`（如 `13 / 130`）；确保新函数放置在 `float4 eval_gemini_sharpen(` 之后，否则会被 GLSL 暴露功能误识别为公共 Helper。
@@ -530,7 +554,7 @@ flowchart TD
 
 ---
 
-## 二十三、 构建、NTFS 热重命名、回归测试与开发红线
+## 二十四、 构建、NTFS 热重命名、回归测试与开发红线
 
 1. **标准增量编译安装命令**：
    ```powershell
