@@ -58,6 +58,14 @@ class Sampling {
    * In interactive mode, image stability is prioritized over quality.
    */
   bool interactive_mode_ = false;
+  /** R3 has two independent clocks. A redrawn snapshot consumes neither. */
+  bool progressive_ = false;
+  uint32_t draw_sequence_ = 0;
+  int playback_frame_ = 0;
+  const void *playback_camera_ = nullptr;
+  bool playing_ = false;
+  uint32_t film_index_ = 0;
+  void film_sample(uint32_t index);
   /**
    * Sample count after which we use the static accumulation.
    * Interactive sampling from sample 0 to (interactive_mode_threshold - 1).
@@ -90,6 +98,9 @@ class Sampling {
   void init(const Object &probe_object);
   void end_sync();
   void step();
+  void film_commit();
+  uint32_t film_index() const { return film_index_; }
+  uint32_t draw_sequence() const { return draw_sequence_; }
 
   /* Viewport Only: Function to call to notify something in the scene changed.
    * This will reset accumulation. Do not call after end_sync() or during sample rendering. */
@@ -106,6 +117,12 @@ class Sampling {
   /* Returns a pseudo random number in [0..1] range. Each dimension are de-correlated.
    * WARNING: Don't use during init or sync,
    * results are only valid during render, after step() has been called. */
+  /* Late-bound value for draw passes recorded before step(). */
+  const float *rng_pointer(eSamplingDimension dimension) const
+  {
+    return &data_.dimensions[dimension];
+  }
+
   float rng_get(eSamplingDimension dimension) const
   {
     return data_.dimensions[dimension];
@@ -144,6 +161,30 @@ class Sampling {
   bool interactive_mode() const
   {
     return interactive_mode_;
+  }
+
+  /* A bounded development experiment. Call only after the final first sync,
+   * before step 1. Never change time steps, user settings or a live viewport. */
+  bool split_static_samples(uint64_t group)
+  {
+    if (sample_ || motion_blur_steps_ != 1 || time_limit_ > 0.0f ||
+        !((sample_count_ == 8 && group == 2) ||
+          (sample_count_ == 16 && (group == 2 || group == 4))))
+    {
+      return false;
+    }
+    sample_count_ /= group;
+    return true;
+  }
+
+  /* Never extend an exposure or skip shutter steps. Called just after a completed sample. */
+  void finish_raster_prefix(uint64_t target)
+  {
+    if (sample_ > 0 && target >= sample_ && target < sample_count_ &&
+        motion_blur_steps_ == 1 && time_limit_ == 0.0f)
+    {
+      sample_count_ = target;
+    }
   }
 
   /* Target sample count. */

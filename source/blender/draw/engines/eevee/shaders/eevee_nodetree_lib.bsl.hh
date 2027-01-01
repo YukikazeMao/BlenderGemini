@@ -25,6 +25,7 @@
 #include "eevee_pipeline.bsl.hh"
 #include "eevee_portal.bsl.hh"
 #include "eevee_ray_trace_screen_lib.bsl.hh"
+#include "eevee_hwrt_shadow_lib.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_shadow.bsl.hh"
@@ -152,6 +153,8 @@ struct KernelGlobals {
   [[resource_table]] eevee::PipelineConstants pipe;
   [[resource_table]] eevee::Uniform uniforms;
   [[resource_table]] eevee::Sampling sampling;
+  [[resource_table, condition(use_hwrt_fragment)]] eevee::hwrt::ShadowQuery hwrt_fragment;
+  [[push_constant, condition(use_hwrt_fragment)]] const int hwrt_frag_samples;
 
   [[resource_table]] [[condition(is_volume_pipe)]] draw::Volume volume;
 
@@ -857,6 +860,20 @@ float3 brdf_lut(KernelGlobals &kg,
  *
  * \{ */
 
+float2 derivative_axes_get(KernelGlobals &kg)
+{
+  const eevee::Uniform &uni = kg.uniforms;
+  int k = uni.uniform_buf.film.scaling_factor;
+  int2 inner = uni.uniform_buf.film.render_extent - 2 * uni.uniform_buf.film.overscan;
+  return k == 1 ? float2(inner) / float2(max(uni.uniform_buf.film.extent, int2(1))) :
+                  float2(1.0f / float(k));
+}
+
+float2 texture_lod_axes_get(KernelGlobals &kg)
+{
+  return derivative_axes_get(kg) * (1.0f / 1.5f);
+}
+
 float texture_lod_bias_get(KernelGlobals &kg)
 {
   const eevee::Uniform &uni = kg.uniforms;
@@ -872,6 +889,11 @@ float texture_lod_bias_get(KernelGlobals &kg)
 float derivative_scale_get(KernelGlobals &kg)
 {
   const eevee::Uniform &uni = kg.uniforms;
+  /* Procedural derivative macros use one isotropic width. */
+  if (uni.uniform_buf.film.scaling_factor == 1) {
+    float2 scale = derivative_axes_get(kg);
+    return sqrt(scale.x * scale.y);
+  }
   return 1.0f / float(uni.uniform_buf.film.scaling_factor);
 }
 
@@ -897,8 +919,8 @@ float3 displacement_bump([[maybe_unused]] KernelGlobals &kg, ShadingData &sd)
     float2 dHd;
     dF_branch(dot(nodetree_displacement(kg, sd), sd.N + dF_impl(sd.N)), bump_filter_width, dHd);
 
-    float3 dPdx = gpu_dfdx(sd.P) * derivative_scale_get(kg);
-    float3 dPdy = gpu_dfdy(sd.P) * derivative_scale_get(kg);
+    float3 dPdx = gpu_dfdx(sd.P) * derivative_axes_get(kg).x;
+    float3 dPdy = gpu_dfdy(sd.P) * derivative_axes_get(kg).y;
 
     /* Get surface tangents from normal. */
     float3 Rx = cross(dPdy, sd.N);
@@ -1211,6 +1233,70 @@ template void node_light_evaluation_impl<true>(
 template void node_light_evaluation_impl<false>(
     KernelGlobals &, const ShadingData &, int, float3, float3, float, float &);
 
+
+/* Real material fragments have no dependency on the deferred screen-space
+ * shadow signal. A negative result asks the caller to use its original map. */
+float hwrt_fragment_visibility(KernelGlobals &kg,
+                               const ShadingData &sd,
+                               LightData lamp,
+                               float3 P,
+                               float softness,
+                               float thickness)
+{
+  if (!kg.pipe.is_occupancy_pipe && kg.pipe.use_hwrt_fragment) [[static_branch]] {
+    if ((lamp.flags & LIGHT_HWRT_SHADOW) == 0) {
+      return -1.0f;
+    }
+    bool sun = is_sun_light(lamp.type);
+    LightVector lv = LightVector::get(lamp, sun, P);
+    if (!sun && lv.dist <= 1.0e-6f) {
+      return 1.0f;
+    }
+    if (thickness > 0.0f && dot(sd.Ng, lv.L) < 0.0f) {
+      P += lv.L * (sun ? thickness : min(thickness, max(0.0f, lv.dist - 0.0001f)));
+      lv = LightVector::get(lamp, sun, P);
+    }
+    float3 noise = kg.util_tx.fetch(sd.frag_co.xy, UTIL_BLUE_NOISE_LAYER).xyz;
+    float3 shift = kg.sampling.rng_3D_get(SAMPLING_SHADOW_U);
+    float3 u = fract(noise + shift + float((uint(lamp.flags) >> 16u) & 255u) *
+                                       float3(0.75487767f, 0.56984029f, 0.41f));
+    if ((lamp.flags & LIGHT_HWRT_SOFT) == 0 || softness <= 0.0f) {
+      return kg.hwrt_fragment.ray_visibility(P, sd.Ng, lv.L, lv.dist, sun, u.z,
+                                             uint(lamp.flags) >> 24u);
+    }
+    if (softness != 1.0f) {
+      if (sun) {
+        LightSunData emitter_data = lamp.sun;
+        emitter_data.shape_radius *= softness;
+        lamp.sun = emitter_data;
+      }
+      else if (is_area_light(lamp.type)) {
+        LightAreaData emitter_data = lamp.area;
+        emitter_data.size *= softness;
+        lamp.area = emitter_data;
+      }
+      else {
+        LightLocalData emitter_data = lamp.local;
+        emitter_data.local.shape_radius *= softness;
+        lamp.local = emitter_data;
+      }
+    }
+    int count = clamp(abs(kg.hwrt_frag_samples), 1, 64);
+    float sum = 0.0f;
+    for (int j = 0; j < count; j++) {
+      float2 sample_uv = fract(random::hammersley_2d(j, count) + u.xy);
+      float v = kg.hwrt_fragment.emitter(lamp, sun, P, sd.Ng, lv, sample_uv,
+                                         fract(u.z + float(j) * 0.618034f), false).x;
+      if (v < 0.0f) {
+        return -1.0f;
+      }
+      sum += v;
+    }
+    return sum / float(count);
+  }
+  return -1.0f;
+}
+
 void node_shadow_raycast_impl(KernelGlobals &kg,
                               const ShadingData &sd,
                               const int light_index,
@@ -1224,6 +1310,13 @@ void node_shadow_raycast_impl(KernelGlobals &kg,
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
     LightData light = kg.lrd.light_buf[light_index];
 
+    if (kg.pipe.use_hwrt_fragment) [[static_branch]] {
+      float visibility = hwrt_fragment_visibility(kg, sd, light, position, softness, 0.0f);
+      if (visibility >= 0.0f) {
+        color.rgb = float3(visibility);
+        return;
+      }
+    }
     if (light.tilemap_index == LIGHT_NO_SHADOW) {
       return;
     }
@@ -1636,7 +1729,16 @@ void eevee_glsl_npr_scene_eval([[resource_table]] KernelGlobals &kg,
       float3 cur_spec_col = max(light.color * power * light.power_factor[LIGHT_SPECULAR], float3(0.0f));
 
       float cur_sh = 1.0f;
-      if (receive_shadows && light.tilemap_index != LIGHT_NO_SHADOW) {
+      float ray_shadow = -1.0f;
+      if (kg.pipe.use_hwrt_fragment) [[static_branch]] {
+        if (receive_shadows) {
+          ray_shadow = hwrt_fragment_visibility(kg, sd, light, sd.P, 1.0f, 0.0f);
+        }
+      }
+      if (ray_shadow >= 0.0f) {
+        cur_sh = ray_shadow;
+      }
+      else if (receive_shadows && light.tilemap_index != LIGHT_NO_SHADOW) {
         cur_sh = eevee::shadow_eval(kg.srd,
                                     light,
                                     is_sun,

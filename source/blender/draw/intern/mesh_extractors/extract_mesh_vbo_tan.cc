@@ -127,16 +127,44 @@ static Array<Array<float4>> extract_tan_init_common(const MeshRenderData &mr,
       uv_maps[i] = *attributes.lookup<float2>(uv_names[i], bke::AttrDomain::Corner);
       uv_map_spans[i] = uv_maps[i];
     }
-    results = bke::mesh::calc_uv_tangents(mr.vert_positions,
-                                          mr.faces,
-                                          mr.corner_verts,
-                                          mr.mesh->corner_tris(),
-                                          mr.mesh->corner_tri_faces(),
-                                          mr.sharp_faces,
-                                          mr.mesh->vert_normals(),
-                                          mr.face_normals,
-                                          mr.corner_normals,
-                                          uv_map_spans);
+    /* If all faces are triangles or quads, the canonical face order already
+     * matches Mikk's input. Avoid a temporary triangulation-to-face table
+     * and redundant vertex normal lookups when explicit corner normals exist. */
+    bool direct = !mr.corner_verts.is_empty() &&
+                  mr.corner_normals.size() == mr.corner_verts.size() && uv_map_spans.size() == 1 &&
+                  uv_map_spans[0].size() == mr.corner_verts.size();
+    if (direct) {
+      for (const int face : mr.faces.index_range()) {
+        const int size = mr.faces[face].size();
+        if (size != 3 && size != 4) {
+          direct = false;
+          break;
+        }
+      }
+    }
+    if (direct) {
+      results.reinitialize(1);
+      results[0].reinitialize(mr.corner_verts.size());
+      bke::mesh::calc_uv_tangent_tris_quads(mr.vert_positions,
+                                            mr.faces,
+                                            mr.corner_verts,
+                                            mr.corner_normals,
+                                            uv_map_spans[0],
+                                            results[0],
+                                            nullptr);
+    }
+    else {
+      results = bke::mesh::calc_uv_tangents(mr.vert_positions,
+                                            mr.faces,
+                                            mr.corner_verts,
+                                            mr.mesh->corner_tris(),
+                                            mr.mesh->corner_tri_faces(),
+                                            mr.sharp_faces,
+                                            mr.mesh->vert_normals(),
+                                            mr.face_normals,
+                                            mr.corner_normals,
+                                            uv_map_spans);
+    }
   }
 
   if (format->attr_len == 0) {

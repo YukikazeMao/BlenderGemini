@@ -405,6 +405,24 @@ void GPU_framebuffer_multi_viewports_set(gpu::FrameBuffer *gpu_fb,
   gpu_fb->viewport_multi_set(viewport_rects);
 }
 
+#ifdef WITH_VULKAN_BACKEND
+namespace gpu {
+void vk_framebuffer_multi_scissors_set(FrameBuffer *fb, const int extents[GPU_MAX_VIEWPORTS][2]);
+}
+#endif
+
+void GPU_framebuffer_multi_scissors_set(gpu::FrameBuffer *fb,
+                                        const int extents[GPU_MAX_VIEWPORTS][2])
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    gpu::vk_framebuffer_multi_scissors_set(fb, extents);
+  }
+#else
+  UNUSED_VARS(fb, extents);
+#endif
+}
+
 void GPU_framebuffer_viewport_get(gpu::FrameBuffer *gpu_fb, int r_viewport[4])
 {
   gpu_fb->viewport_get(r_viewport);

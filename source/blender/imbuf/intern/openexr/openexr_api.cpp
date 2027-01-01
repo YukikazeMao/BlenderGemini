@@ -82,6 +82,7 @@
 #include "BLI_fileops.hh"
 #include "BLI_math_base.hh"
 #include "BLI_math_color_c.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_math_half.hh"
 #include "BLI_mmap.hh"
 #include "BLI_string.hh"
@@ -886,6 +887,77 @@ struct ExrWriteHandle {
 
 static bool imb_exr_multilayer_ensure_channels_parsed(ExrReadHandle *handle);
 static Vector<ExrChannel> exr_channels_in_multi_part_file(const MultiPartInputFile &file);
+/* Optional scanline pipeline for the single-view, uncompressed animation
+ * case. No RenderResult references escape the call. The encoder reads a
+ * completed band while the workers convert the next, disjoint band. */
+static bool use_raw_half_pipeline(const ExrWriteHandle &handle, const Header &header)
+{
+  if (!BLI_getenv("BLENDER_EEVEE_EXR_PIPE") ||
+      header.compression() != Imf::NO_COMPRESSION || handle.channels.size() != 4 ||
+      handle.height < 256 || handle.width < 256 || int64_t(handle.width) * handle.height > 9000000)
+  {
+    return false;
+  }
+  const auto &first = handle.channels[0];
+  for (const int i : IndexRange(4)) {
+    const auto &c = handle.channels[i];
+    if (!c.use_half_float || c.xstride != 4 || c.ystride != 4 * handle.width ||
+        !c.part_name.empty() || !c.view.empty() || !first.rect || c.rect != first.rect + i)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+template<typename Output>
+static void write_raw_half_bands(ExrWriteHandle &handle, Output &output)
+{
+  const int width = handle.width;
+  const int height = handle.height;
+  const int pixels = width * height;
+  Array<uint16_t> raw(int64_t(pixels) * 4);
+  FrameBuffer framebuffer;
+  for (int c : IndexRange(4)) {
+    uint16_t *row = raw.data() + c * pixels + (height - 1) * width;
+    framebuffer.insert(handle.channels[c].name,
+                       Slice(Imf::HALF, reinterpret_cast<char *>(row), sizeof(half),
+                             -width * sizeof(half)));
+  }
+  output.setFrameBuffer(framebuffer);
+  constexpr int band = 128;
+  const float *rgba = handle.channels[0].rect;
+  auto convert = [&](int y) {
+    const int begin = (height - std::min(height, y + band)) * width;
+    const int count = (height - y) * width - begin;
+    threading::parallel_for(IndexRange(begin, count), 8192, [&](const IndexRange range) {
+      constexpr int tile = 512;
+      alignas(32) uint16_t interleaved[4 * tile];
+      for (int start = int(range.start()); start < range.one_after_last(); start += tile) {
+        const int n = std::min(tile, int(range.one_after_last()) - start);
+        math::float_to_half_clamp_array(rgba + start * 4,
+                                        interleaved, n * 4, -handle.half_max_val, handle.half_max_val);
+        for (int c : IndexRange(4)) {
+          uint16_t *dst = raw.data() + c * pixels + start;
+          for (int i = 0; i < n; i++) {
+            dst[i] = interleaved[4 * i + c];
+          }
+        }
+      }
+    });
+  };
+  convert(0);
+  for (int y = 0; y < height; y += band) {
+    if (y + band < height) {
+      threading::parallel_invoke([&] { convert(y + band); },
+                                 [&] { output.writePixels(band); });
+    }
+    else {
+      output.writePixels(height - y);
+    }
+  }
+}
+
 static void imb_exr_write_channels(ExrWriteHandle *handle);
 
 /* ********************** */
@@ -1127,15 +1199,32 @@ bool IMB_exr_write_end(ExrWriteHandle *handle,
 
     /* Manually create `ofstream`, so we can handle UTF8 file-paths on windows. */
     handle->ofile_stream = new OFileStream(filepath);
+    const bool pipelined = part_headers.size() == 1 &&
+                           use_raw_half_pipeline(*handle, part_headers[0]);
+    const int workers = pipelined ? 0 : Imf::globalThreadCount();
     if (handle->write_multipart) {
       handle->mpofile = new MultiPartOutputFile(
-          *(handle->ofile_stream), part_headers.data(), part_headers.size());
+          *(handle->ofile_stream), part_headers.data(), part_headers.size(), false, workers);
     }
     else {
-      handle->ofile = new OutputFile(*(handle->ofile_stream), part_headers[0]);
+      handle->ofile = new OutputFile(*(handle->ofile_stream), part_headers[0], workers);
     }
 
-    imb_exr_write_channels(handle);
+    if (pipelined) {
+      if (handle->mpofile) {
+        OutputPart part(*handle->mpofile, 0);
+        write_raw_half_bands(*handle, part);
+      }
+      else {
+        write_raw_half_bands(*handle, *handle->ofile);
+      }
+      if (BLI_getenv("BLENDER_EEVEE_FILM_LOG")) {
+        fprintf(stderr, "RasterEXR bands=%d\n", (height + 127) / 128);
+      }
+    }
+    else {
+      imb_exr_write_channels(handle);
+    }
   }
   catch (const std::exception &exc) {
     CLOG_ERROR(&LOG, "%s: %s", __func__, exc.what());

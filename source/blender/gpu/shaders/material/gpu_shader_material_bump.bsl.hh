@@ -38,8 +38,8 @@ void node_bump(float strength,
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
   dist *= FrontFacing ? invert : -invert;
 
-  float3 dPdx = gpu_dfdx(sd.P) * derivative_scale_get(kg);
-  float3 dPdy = gpu_dfdy(sd.P) * derivative_scale_get(kg);
+  float3 dPdx = gpu_dfdx(sd.P) * derivative_axes_get(kg).x;
+  float3 dPdy = gpu_dfdy(sd.P) * derivative_axes_get(kg).y;
 
   /* Get surface tangents from normal. */
   float3 Rx = cross(dPdy, N);

@@ -42,10 +42,21 @@ static std::optional<std::string> cache_dir_get()
 {
   static std::optional<std::string> result = []() -> std::optional<std::string> {
     static char tmp_dir_buffer[FILE_MAX];
+    /* Reproduce a cold compilation without deleting users' cached shader binaries. */
+    if (BLI_getenv("BLENDER_HWRT_TEST_NO_SPIRV_CACHE")) {
+      return std::nullopt;
+    }
     /* Shader builder doesn't return the correct appdir. */
-    BKE_appdir_folder_caches(tmp_dir_buffer, sizeof(tmp_dir_buffer));
-
-    std::string cache_dir = std::string(tmp_dir_buffer) + "vk-spirv-cache" + SEP_STR;
+    const char *override_dir = BLI_getenv("BLENDER_VK_CACHE_ROOT");
+    std::string cache_dir;
+    if (override_dir && BLI_path_is_abs_from_cwd(override_dir)) {
+      cache_dir = std::string(override_dir) + SEP_STR;
+    }
+    else {
+      BKE_appdir_folder_caches(tmp_dir_buffer, sizeof(tmp_dir_buffer));
+      cache_dir = tmp_dir_buffer;
+    }
+    cache_dir += "vk-spirv-cache" SEP_STR;
     BLI_dir_create_recursive(cache_dir.c_str());
     return cache_dir;
   }();
@@ -70,16 +81,66 @@ static uint32_t spirv_target_version_get()
   return device.extensions_get().spirv_1_4 ? shaderc_spirv_version_1_4 : shaderc_spirv_version_1_3;
 }
 
+/* Optional read-only seed for expensive static modules. Existing local entries win.
+ * Fall through to shaderc for other builds, targets, debug modes or damaged data. */
+static bool read_hwrt_seed(VKShaderModule &module, const bool builtin)
+{
+  /* The optional application pack is read-only. Material modules are matched
+   * against the full preprocessed shader and stage name, never the scene path. */
+  static const std::string pack = std::string(BKE_appdir_program_dir()) + SEP_STR +
+                                  "vk-startup" SEP_STR;
+  static const bool packaged = !BLI_getenv("BLENDER_VK_NO_STARTUP_PACK") &&
+                               BLI_exists((pack + "pipelines.bin").c_str());
+  static const bool legacy = BLI_getenv("BLENDER_HWRT_PIPELINE_CACHE") != nullptr;
+  static const bool disabled = BLI_getenv("BLENDER_HWRT_TEST_NO_SPIRV_SEED") != nullptr;
+  if (disabled || (!packaged && !(builtin && legacy)) || (G.debug & (G_DEBUG_GPU | G_DEBUG_GPU_SHADER_DEBUG_INFO | G_DEBUG_GPU_RENDERDOC)) ||
+      !GPU_type_matches(GPU_DEVICE_NVIDIA, GPU_OS_WIN, GPU_DRIVER_ANY) ||
+      module.sources_hash.empty())
+  {
+    return false;
+  }
+  const std::string dir = packaged ? pack :
+                                     std::string(BKE_appdir_program_dir()) + SEP_STR +
+                                         "hwrt-spirv" SEP_STR;
+  const std::string path = dir + module.sources_hash + ".bin";
+  fstream file(path, std::ios::binary | std::ios::in | std::ios::ate);
+  const std::streamsize size = file.tellg();
+  if (size < 24 || size > 8 * 1024 * 1024 || size % 4 != 0) {
+    return false;
+  }
+  file.seekg(0);
+  uint32_t expected = 0;
+  file.read(reinterpret_cast<char *>(&expected), sizeof(expected));
+  module.spirv_binary.resize(size / 4 - 1);
+  file.read(reinterpret_cast<char *>(module.spirv_binary.data()), size - 4);
+  uint32_t checksum = 2166136261u;
+  for (const uint32_t word : module.spirv_binary) {
+    checksum = (checksum ^ word) * 16777619u;
+  }
+  if (!file || expected != checksum || module.spirv_binary[0] != 0x07230203u ||
+      module.spirv_binary[1] != spirv_target_version_get())
+  {
+    module.spirv_binary.clear();
+    return false;
+  }
+  static const bool audit = BLI_getenv("BLENDER_VK_STARTUP_AUDIT") != nullptr;
+  if (audit) {
+    fprintf(stderr, "VKStartup seed=%s\n", module.sources_hash.c_str());
+  }
+  CLOG_DEBUG(&LOG, "Loaded HWRT SPIR-V seed %s", module.sources_hash.c_str());
+  return true;
+}
+
 static bool read_spirv_from_disk(VKShaderModule &shader_module, StringRef hash_extra)
 {
   if (G.debug & G_DEBUG_GPU_SHADER_DEBUG_INFO) {
     /* Debug information is not part of the cached SPIR-V, so don't use the cache in this case. */
     return false;
   }
+  shader_module.build_sources_hash(hash_extra);
   if (!cache_dir_get().has_value()) {
     return false;
   }
-  shader_module.build_sources_hash(hash_extra);
   std::string spirv_path = (*cache_dir_get()) + SEP_STR + shader_module.sources_hash + ".spv";
   std::string sidecar_path = (*cache_dir_get()) + SEP_STR + shader_module.sources_hash +
                              ".sidecar.bin";
@@ -114,13 +175,19 @@ static bool read_spirv_from_disk(VKShaderModule &shader_module, StringRef hash_e
   /* Read spirv binary. */
   fstream spirv_file(spirv_path, std::ios::binary | std::ios::in | std::ios::ate);
   std::streamsize size = spirv_file.tellg();
-  if (size != sidecar.spirv_size) {
+  if (!sidecar_file || size < 20 || size % 4 != 0 || uint64_t(size) != sidecar.spirv_size) {
     return false;
   }
   spirv_file.seekg(0, std::ios::beg);
   shader_module.spirv_binary.resize(size / 4);
   spirv_file.read(reinterpret_cast<char *>(shader_module.spirv_binary.data()), size);
 
+  if (!spirv_file || shader_module.spirv_binary[0] != 0x07230203u ||
+      shader_module.spirv_binary[1] != spirv_target_version_get())
+  {
+    shader_module.spirv_binary.clear();
+    return false;
+  }
   CLOG_TRACE(&LOG, "reading SpirV from disk %s", spirv_path.c_str());
   return true;
 }
@@ -354,8 +421,24 @@ static bool compile_ex(shaderc::Compiler &compiler,
    * also invalidates older caches that stored the SPIR-V without the injected OpString. */
   const std::string hash_extra = std::string("op_string:") + full_name;
 
-  if (read_spirv_from_disk(shader_module, hash_extra)) {
+  if (read_spirv_from_disk(shader_module, hash_extra) ||
+      read_hwrt_seed(shader_module,
+                     full_name.starts_with("eevee_") || full_name.starts_with("MADefault_Surface_")))
+  {
     return true;
+  }
+
+  /* Report true compilation misses in the startup audit. Local and read-only
+   * cache bypasses are independent, and never delete user entries. */
+  static const bool report = BLI_getenv("BLENDER_HWRT_TEST_SPIRV_COUNTS") != nullptr;
+  static const bool audit = BLI_getenv("BLENDER_VK_STARTUP_AUDIT") != nullptr;
+  if (audit) {
+    fprintf(stderr, "VKStartup compile=%s name=%s\n",
+            shader_module.sources_hash.c_str(), full_name.c_str());
+  }
+  if (report) {
+    CLOG_DEBUG(&LOG, "HWRTShaderCompile key=%s name=%s",
+               shader_module.sources_hash.c_str(), full_name.c_str());
   }
 
   shaderc::CompileOptions options;

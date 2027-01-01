@@ -677,6 +677,17 @@ RenderData *RE_engine_get_render_data(Render *re)
 
 bool RE_engine_use_persistent_data(RenderEngine *engine)
 {
+  /* Reuse only evaluated data between explicit background Vulkan stills. The
+   * HWRT Instance (including all view histories) is recreated for every image.
+   * Background rendering stays on the main thread. A window job's per-thread
+   * draw context, a preview and an animation frame cache cannot outlive it. */
+  if (G.background && (engine->re->r.mode & R_PERSISTENT_DATA) &&
+      STREQ(engine->type->idname, "BLENDER_EEVEE_HWRT") && !G.is_break &&
+      !(engine->flag & (RE_ENGINE_PREVIEW | RE_ENGINE_ANIMATION)) && !engine->frame_cache &&
+      engine->depsgraph && BLI_thread_is_main() && GPU_backend_get_type() == GPU_BACKEND_VULKAN)
+  {
+    return true;
+  }
   /* Re-rendering is not supported with GPU contexts, since the GPU context
    * is destroyed when the render thread exists. */
   return (engine->re->r.mode & R_PERSISTENT_DATA) && !(engine->type->flag & RE_USE_GPU_CONTEXT);

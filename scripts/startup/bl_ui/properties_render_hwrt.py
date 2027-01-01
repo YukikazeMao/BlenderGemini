@@ -63,10 +63,9 @@ class RENDER_OT_hwrt_copy_settings(bpy.types.Operator):
                                    if source.ray_tracing_method in {'HYBRID', 'HARDWARE'}
                                    else 'HARDWARE')
         for key in ("resolution_scale", "hwrt_max_distance", "hwrt_max_roughness",
-                    "hwrt_bounces", "hwrt_textures", "hwrt_compact", "hwrt_filter",
-                    "hwrt_shadow_samples", "use_denoise", "denoise_spatial",
-                    "denoise_temporal", "denoise_bilateral"):
+                    "hwrt_bounces", "hwrt_shadow_samples"):
             setattr(dest.ray_tracing_options, key, getattr(source.ray_tracing_options, key))
+        _apply(((dest, _AUTO_RASTER), (dest.ray_tracing_options, _AUTO_TRACE)))
         self.report({'INFO'}, "已复制采样、反射和后处理，原 EEVEE 设置保持不变")
         return {'FINISHED'}
 
@@ -82,39 +81,48 @@ _FIELDS = {
     "shadow_samples": ("软阴影采样", "每个软光源的可见性采样次数。提高可减少半影噪点，也会增加追踪开销"),
     "sun_origin": ("太阳投影中心", "屏幕外太阳光程序纹理投影的世界坐标中心"),
     "sun_size": ("太阳投影半径", "太阳光投影平面的半边长，扩大范围可以覆盖更大的场景"),
-    "gi_mode": ("漫反射间接光", "在延迟着色表面追踪一次漫反射反弹，可独立于反射开启", (
+    "gi_mode": ("漫反射间接光", "计算漫反射间接光和颜色传递，可独立于反射开启", (
         ("关闭", "停用硬件光追漫反射间接光"),
-        ("实时光追", "追踪一次漫反射反弹，计算间接照明与颜色传递"))),
-    "gi_reconstruction": ("重建方式", "决定漫反射射线密度、空间滤波和交互视口中的历史复用", (
-        ("交互式", "宽高各减半，使用空间滤波和交互视口时域重建"),
-        ("全分辨率", "逐像素追踪，不做间接光重建滤波"),
-        ("半分辨率", "宽高各减半，使用最近邻放大，适合检查原始信号"),
-        ("空间滤波", "宽高各减半，依据深度和法线重建边缘"),
-        ("全分辨率＋空间滤波", "逐像素追踪，依据深度和法线降低噪点"))),
-    "gi_samples": ("每像素射线数", "每次渲染采样中，每个追踪像素发射的漫反射射线数。提高可降低噪点"),
+        ("实时光追", "使用硬件光追计算间接照明，自动进行边缘保护与降噪"))),
+    "gi_reconstruction": ("追踪分辨率", "选择间接光追踪密度。两档均按深度和法线保护轮廓", {
+        'TEMPORAL': ("半分辨率", "宽高各减半，空间滤波并在交互视口复用历史，适合实时预览"),
+        'FULL_SPATIAL': ("全分辨率", "逐像素追踪并进行空间滤波，适合细节丰富的静帧，显卡负载较高")}),
+    "gi_samples": ("每像素射线数", "基础漫反射射线数。RR 时域重建开启 GI 降噪且设为 1 时，预览斜视和新显露区域可补至 2 或 4 条，最终渲染每个稀疏采样点使用 4 条。设为 2 或 3 时复杂轮廓可补至 4 条"),
+    "hwrt_reflected_filter": ("镜中间接光降噪", "静止视口和最终渲染分离镜中间接光，在线性空间平滑噪点并保护高亮。需要启用反射空间降噪"),
+    "hwrt_diffuse_filter": ("漫反射 GI 降噪", "按方差、深度和法线平滑间接光。自适应静帧使用多级重建，其余使用两级滤波。原始追踪模式不启用"),
     "gi_secondary": ("反射中的间接光", "在硬件反射的命中位置额外计算漫反射间接光，改善镜中暗部"),
     "gi_distance": ("追踪距离", "超过此距离仍未命中表面时，漫反射射线采样世界环境"),
     "gi_clamp": ("亮度钳制", "限制每条漫反射射线的峰值以减少亮斑。零表示关闭，过小会损失光能"),
-    "cache_mode": ("缓存模式", "实验功能，仅尝试复用反射命中处的漫反射间接光。容量或设备能力不足时自动回退", (
-        ("关闭", "始终重新计算反射中的间接光"),
-        ("仅统计 · 26 万槽", "记录小表的复用机会，保留真实追踪结果"),
-        ("仅统计 · 105 万槽", "记录大表的复用机会，保留真实追踪结果"),
-        ("复用 · 26 万槽", "使用 262144 个槽位，未命中时重新追踪"),
-        ("复用 · 105 万槽", "使用 1048576 个槽位，适合测试较大场景，显存开销更高"))),
-    "cache_spacing": ("缓存间距", "世界空间中缓存单元的基础边长。较小的单元可保留细节，但可能降低命中率"),
-    "debug_mode": ("间接光显示", "检查漫反射光照与历史重建。调试显示也影响最终渲染", (
+    "cache_mode": ("辐射缓存", "选择 SHaRC 间接光传播深度。增加反弹可改善室内照明，也会增加追踪成本", {
+        'OFF': ("关闭", "直接追踪间接光，不建立辐射缓存"),
+        'SHARC_COMPACT': ("SHaRC · 两段", "复用末段间接光，未命中时补追，适合实时预览"),
+        'SHARC_THREE': ("SHaRC · 三段", "增加一次漫反射传播，适合需要更多反弹光的室内场景"),
+        'SHARC_FOUR': ("SHaRC · 四段", "进一步增加间接光传播深度，适合检查多次反弹，开销较高")}),
+    "hwrt_shared_irradiance": ("镜中共享辐照度", "让粗糙反射复用相机可见表面和镜中命中点的间接漫反射。纯镜面、透射和遮挡校验失败的命中仍独立追踪。开启会增加查询开销"),
+    "cache_spacing": ("缓存间距", "SHaRC 按像素在世界空间的覆盖范围分级，以此值缩放格宽。建议从 0.25 至 0.32 开始，减小间距可减少串色"),
+    "debug_mode": ("光照诊断", "检查直接光、漫反射间接光、反射与缓存重建。调试显示也影响最终渲染", (
         ("合成画面", "显示正常合成结果"),
         ("漫反射照明", "显示乘以材质底色前的间接照明"),
         ("命中距离", "显示平均命中距离与追踪距离上限的比值"),
         ("历史长度", "显示成功复用的历史采样长度"),
-        ("重建覆盖", "绿色表示有可用的邻域样本，红色表示样本不足"))),
+        ("重建覆盖", "绿色表示有可用的邻域样本，红色表示样本不足"),
+        ("直接漫反射", "显示包含阴影的漫反射直接光"),
+        ("间接漫反射", "显示乘以材质底色后的漫反射间接光"),
+        ("直接高光", "显示直接光产生的镜面高光"),
+        ("间接反射", "只显示反射闭包的间接光贡献，不含透射，用于检查镜面能量"),
+        ("零贡献对照", "将延迟着色的光照置零，用于从其他诊断图中扣除背景与前向着色贡献"),
+        ("路径缓存支持度与占用", "两段传播模式中，红色表示缺少历史，绿色表示样本充足，蓝色表示探测范围内的槽位占用。显示逐像素平均值"),
+        ("追踪深度", "两段传播模式中，蓝色表示首段结束，绿色表示缓存早停，红色表示继续追踪第二段"),
+        ("GI 首段发光", "只看第一段命中的发光分量及对应的显式发光采样"),
+        ("GI 天空", "只看第一段未命中时的天空贡献和环境采样"),
+        ("GI 命中点照明", "只看第一段命中后的太阳和场景灯贡献"),
+        ("GI 真实修补", "红色标记缺少邻域支持而重新追踪的像素"))),
+    "use_persistent_data": ("后台持久数据", "后台 Vulkan 连续静帧复用场景求值数据，增加内存占用。照明历史每次重新建立。此开关也会影响其他支持持久数据的引擎"),
     "use_shadows": ("启用阴影", "同时控制光追阴影和阴影贴图。关闭后光源不再产生直接阴影"),
     "use_raytracing": ("启用反射", "启用所选反射路径。关闭后仍可使用独立的光追阴影和漫反射间接光"),
-    "ray_tracing_method": ("反射方法", "选择反射射线的求交方式。硬件光追可命中屏幕外网格", (
-        ("探针", "仅使用反射探针和环境"),
-        ("屏幕空间", "在屏幕内追踪可见表面"),
-        ("混合追踪", "先尝试屏幕空间追踪，再用硬件光追补充缺失命中"),
-        ("硬件光追", "直接使用硬件光线查询，可追踪屏幕外的几何体"))),
+    "ray_tracing_method": ("反射方法", "选择硬件或混合追踪，两种方法都可追踪屏幕外物体", {
+        'HARDWARE': ("硬件光追", "直接追踪场景几何体，适合镜面和屏幕外反射"),
+        'HYBRID': ("混合追踪", "优先使用屏幕空间追踪，再用硬件光追补充缺失命中")}),
     "resolution_scale": ("追踪分辨率", "仅调整反射追踪的宽高，保留主画面的输出分辨率", tuple(
         ("全分辨率" if i == 1 else "宽高各 1/%d" % i, "每 %d × %d 个输出像素对应一个追踪像素" % (i, i))
         for i in (1, 2, 4, 8, 16))),
@@ -148,7 +156,7 @@ _FIELDS = {
     "use_shadow_jitter_viewport": ("视口阴影抖动", "在静止视口中逐样本更新抖动阴影贴图，提高软阴影质量，也会增加更新成本"),
     "taa_samples": ("视口采样", "视口静止后的累积采样上限，零表示持续采样"),
     "taa_render_samples": ("最终渲染采样", "最终图像或动画每帧的累积采样上限"),
-    "use_taa_reprojection": ("时域重投影", "视口交互时复用可用的历史样本，减少画面闪烁"),
+    "use_taa_reprojection": ("体积历史", "允许体积着色使用跨帧历史，RT Film 独立处理最终图像"),
     "use_oidn_viewport": ("视口光照降噪", "使用 OIDN 处理视口光照，静止时逐渐减弱至第 16 次采样"),
     "use_oidn_render": ("渲染光照降噪", "使用 OIDN 处理最终光照，实际采样达到 64 时跳过"),
     "use_dlaa": ("DLAA 抗锯齿", "在支持的 Vulkan 显卡上使用深度学习抗锯齿"),
@@ -164,6 +172,8 @@ def _owner(key):
                       (bpy.types.SceneEEVEE, "hwrt.raster"), (bpy.types.Light, "")):
         if key in cls.bl_rna.properties:
             return cls.bl_rna.properties[key], path
+    if key == 'use_persistent_data':
+        return bpy.types.RenderSettings.bl_rna.properties[key], 'render'
     raise KeyError(key)
 
 
@@ -182,13 +192,21 @@ def _field(key, label, hint, choices=None):
 
     common = dict(name=label, description=hint, options={'SKIP_SAVE'}, get=read, set=write)
     if choices:
-        assert len(choices) == len(prop.enum_items)
-        items = [(entry.identifier, name, tip, entry.value)
-                 for entry, (name, tip) in zip(prop.enum_items, choices)]
+        # Use the original RNA numbers even for sparse subsets. Saved developer
+        # modes are handled explicitly in control(), never remapped on load.
+        if isinstance(choices, dict):
+            items = [(key_id, name, tip, prop.enum_items[key_id].value)
+                     for key_id, (name, tip) in choices.items()]
+        else:
+            assert len(choices) == len(prop.enum_items)
+            items = [(entry.identifier, name, tip, entry.value)
+                     for entry, (name, tip) in zip(prop.enum_items, choices)]
         to_int = {identifier: value for identifier, _, _, value in items}
         to_id = {value: identifier for identifier, value in to_int.items()}
-        common.update(get=lambda obj: to_int[read(obj)], set=lambda obj, v: write(obj, to_id[v]))
-        field = bpy.props.EnumProperty(items=items, default=prop.default, **common)
+        default = prop.default if prop.default in to_int else items[0][0]
+        common.update(get=lambda obj: to_int.get(read(obj), to_int[default]),
+                      set=lambda obj, v: write(obj, to_id[v]))
+        field = bpy.props.EnumProperty(items=items, default=default, **common)
     elif prop.type == 'BOOLEAN':
         field = bpy.props.BoolProperty(default=prop.default, **common)
     else:
@@ -223,6 +241,9 @@ def _narrow():
 
 def control(layout, scene, key, enabled=True):
     prop, path = _owner(key)
+    if key in _MODE_DEFAULTS and getattr(scene.path_resolve(path), key) not in _FIELDS[key][2]:
+        layout.label(text=_FIELDS[key][0] + "使用旧设置", icon='INFO')
+        return
     narrow = _narrow()
     stack = narrow and prop.type != 'BOOLEAN'
     col = layout.column(align=True)
@@ -241,11 +262,171 @@ def control(layout, scene, key, enabled=True):
 # Viewport accumulation, final samples, GI rays, reflection scale and bounces,
 # direct shadow samples, maximum traced lights, reflected light sampling.
 _PROFILES = (
-    ("FAST", "流畅", "用于布局和快速预览。间接光每像素一条射线，反射宽高各四分之一，优先追踪一盏灯", (4, 16, 1, '4', 1, 1, 1, 1)),
-    ("BALANCED", "均衡", "用于日常编辑。间接光每像素一条射线，反射宽高各减半，所有适用灯光均参与", (8, 32, 1, '2', 1, 1, 0, 2)),
-    ("HIGH", "高质", "用于材质和灯光预览。间接光与软阴影各两次采样，启用反射中的间接光", (16, 64, 2, '2', 1, 2, 0, 2)),
-    ("ULTRA", "极致", "用于静帧检查。全分辨率追踪间接光和反射，最多两次反弹，显著增加显卡负载", (32, 128, 4, '1', 2, 4, 0, 0)),
+    ("FAST", "流畅", "用于布局和快速预览。间接光每像素一条射线，反射宽高各四分之一，优先追踪一盏灯", (8, 16, 1, '4', 1, 1, 1, 1)),
+    ("BALANCED", "均衡", "用于日常编辑。间接光每像素一条射线，反射宽高各减半，所有适用灯光均参与", (8, 16, 1, '2', 1, 1, 0, 2)),
+    ("HIGH", "高质", "用于材质和灯光预览。间接光与软阴影各两次采样，启用反射中的间接光", (8, 16, 2, '2', 1, 2, 0, 2)),
+    ("ULTRA", "极致", "用于静帧检查。全分辨率追踪间接光和反射，最多两次反弹，显著增加显卡负载", (8, 16, 4, '1', 2, 4, 0, 0)),
 )
+
+
+_MODE_DEFAULTS = dict(gi_reconstruction='TEMPORAL', cache_mode='OFF', ray_tracing_method='HARDWARE')
+_AUTO_RASTER = dict(use_taa_reprojection=True, use_shadow_bilateral=True,
+                    use_shadow_temporal=True, use_shadow_atrous=True, use_shadow_poisson=True)
+_AUTO_TRACE = dict(hwrt_textures=True, hwrt_compact=True, hwrt_filter=True,
+                   hwrt_shared_irradiance=True, hwrt_reflected_filter=True, hwrt_diffuse_filter=True,
+                   use_denoise=True, denoise_spatial=True, denoise_temporal=True,
+                   denoise_bilateral=True, hwrt_debug=False)
+
+
+def _recommended(scene):
+    h = scene.hwrt
+    yield h.raster, _AUTO_RASTER
+    yield h.raster.ray_tracing_options, _AUTO_TRACE
+    yield h, dict(debug_mode='BEAUTY')
+    for key, value in _MODE_DEFAULTS.items():
+        obj = scene.path_resolve(_owner(key)[1])
+        if getattr(obj, key) not in _FIELDS[key][2]:
+            yield obj, {key: value}
+
+
+def _apply(settings):
+    for obj, values in settings:
+        for key, value in values.items():
+            if getattr(obj, key) != value:
+                setattr(obj, key, value)
+
+
+class RENDER_OT_hwrt_film_quality(bpy.types.Operator):
+    """仅设置硬件追踪、共享 GI 与 NRD 滤波和预览采样预算。保留画幅、帧率、同步、平稳播放和输出采样数。共享光照设置会影响最终画面"""
+    bl_idname = "render.hwrt_film_quality"
+    bl_label = "仅应用 RT Film 画质"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        s = context.scene
+        return s and s.is_editable and s.render.engine == HWRT
+
+    def execute(self, context):
+        s = context.scene
+        h = s.hwrt
+        e = h.raster
+        _apply((
+            (h, dict(gi_mode='DIFFUSE', gi_secondary=True, gi_samples=1, gi_adaptive=True,
+                     gi_sky_mis=True, gi_cache_guard=True, gi_reuse=True, use_film_budget=True,
+                     cache_mode='SHARC_COMPACT', gi_reconstruction='TEMPORAL',
+                     debug_mode='BEAUTY', viewport_reconstruction='NRD_FULL')),
+            (e, dict(use_raytracing=True, ray_tracing_method='HARDWARE', use_dlaa=False,
+                     use_oidn_viewport=False)),
+            (e.ray_tracing_options, _AUTO_TRACE),
+        ))
+        self.report({'INFO'}, "已应用 RT Film 画质，保留画幅、帧率和同步方式")
+        return {'FINISHED'}
+
+
+class RENDER_OT_hwrt_film_45(bpy.types.Operator):
+    """将当前场景设为 1920×1080 和 45 帧每秒，按帧顺序播放。会改变时间线速度，支持撤销。视口按实际窗口尺寸渲染"""
+    bl_idname = "render.hwrt_film_45"
+    bl_label = "RT Film · 1080p / 45 FPS"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene and context.scene.is_editable and context.scene.render.engine == HWRT
+
+    def execute(self, context):
+        s = context.scene
+        h = s.hwrt
+        e = h.raster
+        r = s.render
+        # Explicit opt-in only. No on-load rescaling, frame skipping, preference
+        # writes, exposure changes or edits to existing output paths / AOVs.
+        _apply((
+            (r, dict(resolution_x=1920, resolution_y=1080, resolution_percentage=100,
+                     preview_pixel_size='1', fps=45, fps_base=1.0)),
+            (s, dict(sync_mode='NONE')),
+            (h, dict(gi_mode='DIFFUSE', gi_secondary=True, gi_samples=1, gi_adaptive=True,
+                     gi_sky_mis=True, gi_cache_guard=True, gi_reuse=True, use_film_budget=True,
+                     use_film_pacing=True,
+                     cache_mode='SHARC_COMPACT', gi_reconstruction='TEMPORAL',
+                     debug_mode='BEAUTY', viewport_reconstruction='NRD_FULL')),
+            (e, dict(use_raytracing=True, ray_tracing_method='HARDWARE', use_dlaa=False,
+                     use_oidn_viewport=False)),
+            (e.ray_tracing_options, dict(hwrt_filter=True, hwrt_shared_irradiance=True)),
+        ))
+        self.report({'INFO'}, "RT Film 已设为 1080p / 45 FPS，视口按窗口实际尺寸绘制")
+        return {'FINISHED'}
+
+
+def _rt_output_limits(scene):
+    h = scene.hwrt
+    e = h.raster
+    o = e.ray_tracing_options
+    if e.taa_render_samples != 8 or e.time_limit:
+        yield "需 8 采样且不限时"
+    if (h.viewport_reconstruction != 'NRD_FULL' or e.use_dlaa or e.use_oidn_render):
+        yield "需 NRD 完整，关闭 DLAA 和输出 OIDN"
+    if (h.gi_mode != 'DIFFUSE' or h.gi_reconstruction != 'TEMPORAL' or h.gi_samples != 1
+            or h.debug_mode != 'BEAUTY' or not o.hwrt_diffuse_filter):
+        yield "需时域漫反射、基础 1 采样、滤波与正常输出"
+    if h.cache_mode in {'SHARC_REFERENCE', 'SHARC_REF_THREE', 'SHARC_REF_FOUR'}:
+        yield "需退出参考缓存模式"
+    if not e.use_raytracing or e.ray_tracing_method != 'HARDWARE':
+        yield "完整反射需开启硬件追踪"
+    if not (o.use_denoise and o.denoise_spatial and o.denoise_temporal):
+        yield "完整镜面重建需开启空间与时域滤波"
+    if scene.camera and getattr(scene.camera.data, "type", None) == 'PANO':
+        yield "全景相机使用独立积分路径"
+
+
+class RENDER_OT_hwrt_film_output(bpy.types.Operator):
+    """设置八次投影、每次三个 GI 方向，启用硬件反射、紧凑缓存和 NRD 完整重建。修改共享光照与降噪选项，保留帧率、尺寸、快门和输出路径"""
+    bl_idname = "render.hwrt_film_output"
+    bl_label = "应用 8 × 3 输出设置"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        s = context.scene
+        return s and s.is_editable and s.render.engine == HWRT
+
+    def execute(self, context):
+        s = context.scene
+        h = s.hwrt
+        e = h.raster
+        if s.camera and getattr(s.camera.data, "type", None) == 'PANO':
+            self.report({'WARNING'}, "全景相机不支持该预设，已保留原设置")
+            return {'CANCELLED'}
+        _apply((
+            (e, dict(taa_render_samples=8, time_limit=0.0, use_raytracing=True,
+                     ray_tracing_method='HARDWARE', use_dlaa=False, use_oidn_render=False)),
+            (e.ray_tracing_options, _AUTO_TRACE),
+            (h, dict(gi_mode='DIFFUSE', gi_secondary=True, gi_samples=1, gi_adaptive=True,
+                     gi_sky_mis=True, gi_cache_guard=True, gi_reuse=True, cache_mode='SHARC_COMPACT',
+                     gi_reconstruction='TEMPORAL', debug_mode='BEAUTY',
+                     viewport_reconstruction='NRD_FULL', use_film_quality_output=True)),
+        ))
+        limits = tuple(_rt_output_limits(s))
+        if limits:
+            self.report({'WARNING'}, "，".join(limits))
+        else:
+            self.report({'INFO'}, "已设置 RT Film 8 × 3，保留帧率、尺寸和输出路径")
+        return {'FINISHED'}
+
+
+class RENDER_OT_hwrt_recommended(bpy.types.Operator):
+    """启用自动滤波、命中纹理、射线压缩与镜中缓存共享，退出诊断显示。仅替换已移除的旧模式，保留采样数和其他自定义参数"""
+    bl_idname = "render.hwrt_recommended"
+    bl_label = "应用推荐设置"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene and context.scene.is_editable and context.scene.render.engine == HWRT
+
+    def execute(self, context):
+        _apply(_recommended(context.scene))
+        return {'FINISHED'}
 
 
 def _settings(scene, index):
@@ -259,10 +440,10 @@ def _settings(scene, index):
                  gi_reconstruction='FULL_SPATIAL' if index == 3 else 'TEMPORAL',
                  cache_mode='OFF', debug_mode='BEAUTY')),
         (e, dict(use_shadows=True, use_raytracing=True, ray_tracing_method='HARDWARE',
-                 taa_samples=vp, taa_render_samples=final, use_taa_reprojection=True,
+                 taa_samples=vp, taa_render_samples=final, **_AUTO_RASTER,
                  use_shadow_jitter_viewport=index >= 2, use_fast_gi=False, use_ddgi=False)),
         (t, dict(resolution_scale=scale, hwrt_bounces=bounces, hwrt_shadow_samples=lights,
-                 hwrt_textures=True, hwrt_compact=True, hwrt_filter=True, hwrt_debug=False)),
+                 **_AUTO_TRACE)),
     )
 
 
@@ -288,15 +469,12 @@ class RENDER_OT_hwrt_profile(bpy.types.Operator):
     @classmethod
     def description(cls, context, properties):
         tip = next((p[2] for p in _PROFILES if p[0] == properties.profile), "设置当前场景的光追质量")
-        return tip + "。启用光追阴影、间接光和反射，关闭实验缓存与诊断显示"
+        return tip + "。视口 8 次，最终渲染 16 次。启用光追阴影、间接光和反射，关闭实验缓存与诊断显示"
 
     def execute(self, context):
         scene = context.scene
         index = next(i for i, p in enumerate(_PROFILES) if p[0] == self.profile)
-        for obj, values in _settings(scene, index):
-            for key, value in values.items():
-                if getattr(obj, key) != value:
-                    setattr(obj, key, value)
+        _apply(_settings(scene, index))
         self.report({'INFO'}, "已应用“%s”预设" % _PROFILES[index][1])
         return {'FINISHED'}
 
@@ -314,7 +492,7 @@ class _HWRTPanel:
 
 
 class RENDER_PT_hwrt(_HWRTPanel, bpy.types.Panel):
-    bl_label = "性能预设 · HWRT"
+    bl_label = "EEVEE_RT · 性能预设"
 
     def draw(self, context):
         import gpu
@@ -331,6 +509,11 @@ class RENDER_PT_hwrt(_HWRTPanel, bpy.types.Panel):
             layout.label(text="自定义参数", icon='PREFERENCES')
         e = scene.hwrt.raster
         layout.label(text="视口 %s  ·  渲染 %d" % (e.taa_samples or "持续", e.taa_render_samples))
+        if scene.hwrt.debug_mode != 'BEAUTY' or e.ray_tracing_options.hwrt_debug:
+            layout.label(text="诊断显示会影响出图", icon='ERROR')
+        if any(getattr(obj, key) != value for obj, values in _recommended(scene)
+               for key, value in values.items()):
+            layout.operator("render.hwrt_recommended", icon='FILE_REFRESH')
         if scene.camera and scene.camera.data.type == 'PANO':
             layout.label(text="全景使用贴图阴影", icon='INFO')
 
@@ -346,13 +529,17 @@ class RENDER_PT_hwrt_shadows(_HWRTPanel, bpy.types.Panel):
         if not h.raster.use_shadows:
             return
         control(layout, s, "shadow_mode")
+        if h.shadow_mode != 'OFF':
+            layout.prop(h, "shadow_policy", text="阴影页策略")
+            if h.shadow_policy == 'ELIGIBLE':
+                layout.label(text="RTX 优先，缺少覆盖时保留贴图", icon='INFO')
+            elif h.shadow_policy == 'AUDIT':
+                layout.label(text="对照模式，保留阴影页开销", icon='INFO')
         if h.shadow_mode == 'ALL':
             control(layout, s, "shadow_samples")
             control(layout, s, "shadow_limit")
         elif h.shadow_mode == 'SUN':
             layout.label(text="在灯光属性指定主光", icon='LIGHT_SUN')
-        if h.shadow_mode != 'OFF':
-            layout.label(text="其他表面用阴影贴图", icon='INFO')
 
 
 class RENDER_PT_hwrt_gi(_HWRTPanel, bpy.types.Panel):
@@ -364,9 +551,35 @@ class RENDER_PT_hwrt_gi(_HWRTPanel, bpy.types.Panel):
         layout = self.layout
         control(layout, s, "gi_mode")
         if h.gi_mode == 'DIFFUSE':
-            for key in ("gi_reconstruction", "gi_samples", "gi_distance", "gi_clamp"):
+            for key in ("gi_reconstruction", "gi_samples", "cache_mode"):
                 control(layout, s, key)
             control(layout, s, "gi_secondary", _hardware(h.raster))
+            box = layout.box()
+            box.label(text="实验性 GI")
+            box.prop(h, "gi_adaptive", text="自适应采样与稀疏修补")
+            box.prop(h, "gi_sky_mis", text="完整环境与天空重要性采样")
+            box.prop(h, "gi_emitters", text="发光三角形采样")
+            if h.gi_emitters and h.gi_clamp > 0.0:
+                box.label(text="启用发光采样需将亮度钳制设为零", icon='INFO')
+            row = box.row()
+            row.active = h.gi_samples == 1 and not h.gi_emitters
+            row.prop(h, "gi_reuse", text="时空重采样")
+            if h.gi_reuse and not row.active:
+                box.label(text="复用需要单射线并关闭发光采样", icon='INFO')
+            row = box.row()
+            row.active = h.cache_mode != 'OFF'
+            row.prop(h, "gi_cache_guard", text="多反弹缓存几何保护")
+            if h.cache_mode != 'OFF' and h.gi_secondary:
+                box.prop(h.raster.ray_tracing_options, "hwrt_shared_irradiance", text="共享镜中辐照度")
+            box.prop(h, "gi_light_samples", text="次级阴影采样（0 为全灯）")
+            if h.gi_light_samples:
+                box.label(text="少于 8 盏灯时保留全灯计算", icon='INFO')
+            control(box, s, "debug_mode")
+            header, body = layout.panel("hwrt_gi_limits", default_closed=True)
+            header.label(text="距离与亮度")
+            if body:
+                control(body, s, "gi_distance")
+                control(body, s, "gi_clamp")
 
 
 def _hardware(e):
@@ -386,13 +599,13 @@ class RENDER_PT_hwrt_reflections(_HWRTPanel, bpy.types.Panel):
         control(layout, s, "ray_tracing_method")
         control(layout, s, "resolution_scale")
         if _hardware(e):
-            for key in ("hwrt_bounces", "hwrt_max_roughness", "hwrt_max_distance", "hwrt_shadow_samples",
-                        "hwrt_textures", "hwrt_compact", "hwrt_filter"):
-                control(layout, s, key)
-        if e.ray_tracing_method in {'SCREEN', 'HYBRID'}:
-            for key in ("screen_trace_quality", "screen_trace_thickness", "use_backface_hit"):
-                control(layout, s, key)
-            control(layout, s, "backface_radiance_scale", e.ray_tracing_options.use_backface_hit)
+            control(layout, s, "hwrt_bounces")
+            control(layout, s, "hwrt_max_roughness")
+            header, body = layout.panel("hwrt_reflection_limits", default_closed=True)
+            header.label(text="距离与镜中灯光")
+            if body:
+                control(body, s, "hwrt_max_distance")
+                control(body, s, "hwrt_shadow_samples")
 
 
 class RENDER_PT_hwrt_sampling(_HWRTPanel, bpy.types.Panel):
@@ -401,39 +614,81 @@ class RENDER_PT_hwrt_sampling(_HWRTPanel, bpy.types.Panel):
 
     def draw(self, context):
         s = context.scene
-        e = s.hwrt.raster
-        t = e.ray_tracing_options
-        layout = self.layout
-        for heading, fields in (
-                ("视口与最终渲染", ("taa_samples", "taa_render_samples", "time_limit", "use_taa_reprojection",
-                                "use_oidn_viewport", "use_oidn_render", "use_dlaa")),
-                ("阴影滤波", ("use_shadow_bilateral", "use_shadow_temporal", "use_shadow_atrous"))):
-            layout.label(text=heading)
-            for key in fields:
-                control(layout, s, key)
-        if e.use_raytracing:
-            layout.label(text="反射滤波")
-            control(layout, s, "use_denoise")
-            if t.use_denoise:
-                control(layout, s, "denoise_spatial")
-                control(layout, s, "denoise_temporal", t.denoise_spatial)
-                control(layout, s, "denoise_bilateral", t.denoise_spatial and t.denoise_temporal)
-
-
-class RENDER_PT_hwrt_cache(_HWRTPanel, bpy.types.Panel):
-    bl_label = "辐射缓存 · 实验"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    def draw(self, context):
-        s = context.scene
+        self.layout.operator("render.hwrt_film_quality", icon='SHADING_RENDERED')
+        self.layout.operator("render.hwrt_film_45", icon='TIME')
+        self.layout.prop(s.hwrt, "use_film_pacing", text="平稳播放 · 1080p / 45 FPS")
+        if s.hwrt.use_film_pacing:
+            r = s.render
+            if ((r.resolution_x, r.resolution_y, r.resolution_percentage) != (1920, 1080, 100)
+                    or abs(r.fps / r.fps_base - 45) >= 0.01 or s.sync_mode != 'NONE'):
+                self.layout.label(text="需 1080p、45 FPS 和逐帧播放", icon='INFO')
+            else:
+                self.layout.label(text="全屏预览可延后提交，最多 10 毫秒")
+        self.layout.prop(s.hwrt, "viewport_reconstruction", text="RTX 重建")
         h = s.hwrt
-        active = h.gi_mode == 'DIFFUSE' and h.gi_secondary and _hardware(h.raster)
-        if not active:
-            self.layout.label(text="需要镜中间接光", icon='INFO')
-        control(self.layout, s, "cache_mode", active or h.cache_mode != 'OFF')
-        if h.cache_mode != 'OFF':
-            control(self.layout, s, "cache_spacing", active)
-            self.layout.label(text="每视图上限 64 MiB")
+        if not h.viewport_reconstruction.startswith(('DLSS_', 'OPTIX')):
+            box = self.layout.box()
+            box.label(text="RT Film · 播放重建与静帧独立累积")
+            row = box.row()
+            row.active = (h.gi_adaptive and h.gi_samples == 1 and h.gi_mode != 'OFF' and
+                          h.gi_reconstruction == 'TEMPORAL' and h.viewport_reconstruction != 'COMPATIBLE')
+            row.prop(h, "use_film_budget", text="按 45 FPS 预算增加间接光采样")
+            if h.use_film_budget and row.active:
+                box.label(text="先提高漫反射采样，余量用于反射中的间接光")
+                if h.gi_reuse:
+                    box.label(text="加采样时暂停单候选复用", icon='INFO')
+            elif not row.active:
+                box.label(text="需开启自适应、单采样和时域 GI", icon='INFO')
+        if s.hwrt.viewport_reconstruction != 'COMPATIBLE':
+            if s.hwrt.viewport_reconstruction.startswith('DLSS_'):
+                rr = s.hwrt.viewport_reconstruction.startswith('DLSS_RR')
+                self.layout.label(text="RR · 光追降噪与重建" if rr else "SR · 超分辨率", icon='INFO')
+                self.layout.label(text="RTX / Vulkan · 透视镜头 · 关闭过扫描")
+                self.layout.label(text="DLSS 接管重建，暂停 OIDN 和独立 DLAA")
+                if rr:
+                    self.layout.label(text="实时视口由 RR 统一处理反射、间接光和阴影")
+            elif s.hwrt.viewport_reconstruction == 'OPTIX':
+                self.layout.label(text="OptiX · 原生分辨率 · CUDA / Vulkan", icon='INFO')
+                self.layout.label(text="交互时域降噪，最终渲染逐帧独立")
+                self.layout.label(text="透视相机 · 关闭过扫描 · 暂停 OIDN 和 DLAA")
+            elif s.hwrt.raster.use_oidn_viewport or s.hwrt.raster.use_dlaa:
+                self.layout.label(text="请关闭视口 OIDN 和 DLAA 以启用统一重建", icon='ERROR')
+            elif s.hwrt.viewport_reconstruction in {'NRD','NRD_FULL'}:
+                if s.hwrt.gi_reconstruction != 'TEMPORAL' or s.hwrt.gi_mode == 'OFF':
+                    self.layout.label(text="NRD 需要间接光和时域 GI", icon='ERROR')
+                else:
+                    if s.hwrt.viewport_reconstruction == 'NRD_FULL':
+                        self.layout.label(text="RELAX 漫反射与镜面 · 视口和输出", icon='INFO')
+                        if s.hwrt.raster.use_shadows and s.hwrt.shadow_mode == 'ALL' and s.hwrt.shadow_samples > 1:
+                            self.layout.label(text="多采样阴影独立滤波，跳过 SIGMA")
+                        elif s.hwrt.raster.use_shadows and s.hwrt.shadow_mode == 'ALL':
+                            self.layout.label(text="单采样阴影可使用 SIGMA")
+                        if s.hwrt.raster.use_oidn_render:
+                            self.layout.label(text="最终渲染 OIDN 优先", icon='INFO')
+                    else:
+                        self.layout.label(text="交互间接光 · NRD 不可用时回退原生滤波", icon='INFO')
+            else:
+                self.layout.label(text="原生 GPU 滤波 · 仅渲染视口", icon='INFO')
+        for key in ("taa_samples", "taa_render_samples"):
+            control(self.layout, s, key)
+        block = self.layout.box()
+        block.label(text="RT Film · 单帧与序列")
+        block.operator("render.hwrt_film_output", icon='RENDER_ANIMATION')
+        block.prop(h, "use_film_quality_output", text="8 次首面 · 每次 3 个 GI 方向")
+        if h.use_film_quality_output:
+            limits = tuple(_rt_output_limits(s))
+            if limits:
+                for message in limits:
+                    block.label(text=message, icon='INFO')
+            else:
+                block.label(text="配置就绪，逐投影重建漫反射和镜面")
+                block.label(text="实际执行取决于设备及镜头采样条件")
+
+        if not s.hwrt.viewport_reconstruction.startswith(('DLSS_', 'OPTIX')):
+            for key in ("use_oidn_viewport", "use_oidn_render", "use_dlaa"):
+                control(self.layout, s, key)
+        if s.hwrt.raster.time_limit > 0:
+            control(self.layout, s, "time_limit")
 
 
 class RENDER_PT_hwrt_compatibility(_HWRTPanel, bpy.types.Panel):
@@ -445,13 +700,9 @@ class RENDER_PT_hwrt_compatibility(_HWRTPanel, bpy.types.Panel):
         s = context.scene
         e = s.hwrt.raster
         layout.operator("render.hwrt_copy_settings", icon='COPYDOWN')
-        control(layout, s, "light_threshold")
         col = layout.column()
         col.active = e.use_shadows
-        col.label(text="阴影贴图与体积")
-        for key in ("shadow_ray_count", "shadow_step_count", "shadow_resolution_scale", "use_shadow_jitter_viewport"):
-            control(col, s, key)
-        control(col, s, "use_shadow_poisson", e.shadow_ray_count > 1)
+        control(col, s, "shadow_resolution_scale")
         control(col, s, "use_volumetric_shadows")
         control(col, s, "volumetric_shadow_samples", e.use_volumetric_shadows)
         layout.label(text="太阳光纹理投影")
@@ -459,28 +710,17 @@ class RENDER_PT_hwrt_compatibility(_HWRTPanel, bpy.types.Panel):
         control(layout, s, "sun_size")
 
 
-class RENDER_PT_hwrt_debug(_HWRTPanel, bpy.types.Panel):
-    bl_label = "光追诊断"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    def draw(self, context):
-        s = context.scene
-        h = s.hwrt
-        control(self.layout, s, "debug_mode", h.gi_mode == 'DIFFUSE' or h.debug_mode != 'BEAUTY')
-        control(self.layout, s, "hwrt_debug", _hardware(h.raster) or h.raster.ray_tracing_options.hwrt_debug)
-        if h.debug_mode != 'BEAUTY' or h.raster.ray_tracing_options.hwrt_debug:
-            self.layout.label(text="诊断会影响出图", icon='ERROR')
-
-
 classes = (
     RENDER_OT_hwrt_copy_settings,
     RENDER_OT_hwrt_profile,
+    RENDER_OT_hwrt_recommended,
+    RENDER_OT_hwrt_film_quality,
+    RENDER_OT_hwrt_film_45,
+    RENDER_OT_hwrt_film_output,
     RENDER_PT_hwrt,
     RENDER_PT_hwrt_shadows,
     RENDER_PT_hwrt_gi,
     RENDER_PT_hwrt_reflections,
     RENDER_PT_hwrt_sampling,
-    RENDER_PT_hwrt_cache,
     RENDER_PT_hwrt_compatibility,
-    RENDER_PT_hwrt_debug,
 )

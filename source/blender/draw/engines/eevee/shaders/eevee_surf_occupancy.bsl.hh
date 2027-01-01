@@ -65,7 +65,7 @@ void surf_occupancy([[resource_table]] SurfOccupancy &srt,
   }
 
   float offset = sampling.rng_1D_get(SAMPLING_VOLUME_W);
-  float jitter = volume_froxel_jitter(texel, offset) * uni.uniform_buf.volumes.inv_tex_size.z;
+  float jitter = volume_froxel_jitter(uni, texel, offset) * uni.uniform_buf.volumes.inv_tex_size.z;
   float volume_z = view_z_to_volume_z(uni, view, vPz) + jitter;
 
   if (srt.use_fast_method) {

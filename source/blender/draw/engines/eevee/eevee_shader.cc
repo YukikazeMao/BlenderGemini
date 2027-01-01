@@ -110,6 +110,16 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
   };
 
 #define AS_SPAN(arr) Span<eShaderType>(arr, ARRAY_SIZE(arr))
+  /* Queue large ray-query modules before the material sync that first consumes them. */
+  {
+    const eShaderType gi[] = {HWRT_GI_TRACE, HWRT_GI_RESOLVE, HWRT_GI_WAVELET, HWRT_GI_COMBINE};
+    const eShaderType reflection[] = {HWRT_REFLECTION, RAY_HWRT_COMPACT, HWRT_REFLECTION_RESOLVE,
+                                      HWRT_RAY_ROUTE};
+    const eShaderType shadow[] = {HWRT_LIGHT_DOUBLE, HWRT_LIGHT_SINGLE, SHADOW_TILEMAP_TAG_USAGE_HWRT};
+    request(HWRT_VIEW_GI, AS_SPAN(gi));
+    request(HWRT_VIEW_REFLECTION, AS_SPAN(reflection));
+    request(HWRT_VIEW_SHADOW, AS_SPAN(shadow));
+  }
   {
     /* These are the slowest shaders by far. Submitting them first make sure they overlap with
      * other shaders compilation. */
@@ -143,6 +153,28 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        FILM_PASS_CONVERT_COLOR,
                                        FILM_PASS_CONVERT_CRYPTOMATTE};
     request(FILM_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    /* Share Blender's output codecs and external reconstruction bridges,
+     * without warming legacy color accumulation or display pipelines. */
+    const eShaderType rt_film[] = {RENDERPASS_CLEAR,
+                                   HWRT_FILM_COVERAGE,
+                                   HWRT_FILM_RESOLVE,
+                                   HWRT_FILM_INTEGRATE,
+                                   HWRT_FILM_PRESENT,
+                                   HWRT_FILM_PANORAMA,
+                                   HWRT_FILM_PASSES,
+                                   HWRT_FILM_PASSES_PANORAMA,
+                                   FILM_CRYPTOMATTE_POST,
+                                   FILM_OIDN_COMBINE,
+                                   FILM_DLAA_PREP,
+                                   FILM_DLAA_RESOLVE,
+                                   FILM_PASS_CONVERT_COMBINED,
+                                   FILM_PASS_CONVERT_DEPTH,
+                                   FILM_PASS_CONVERT_VALUE,
+                                   FILM_PASS_CONVERT_COLOR,
+                                   FILM_PASS_CONVERT_CRYPTOMATTE};
+    request(HWRT_FILM_SHADERS, AS_SPAN(rt_film));
   }
   {
     const eShaderType shader_list[] = {DEFERRED_CAPTURE_EVAL};
@@ -340,6 +372,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
   switch (shader_type) {
     case AMBIENT_OCCLUSION_PASS:
       return "eevee_ambient_occlusion_pass";
+    case FILM_RASTER_SEED:
+      return "eevee_film_raster_seed";
+    case FILM_RASTER_RESOLVE:
+      return "eevee_film_raster_resolve";
     case FILM_COPY:
       return "eevee_film_copy_frag";
     case FILM_COMP:
@@ -374,6 +410,52 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_hwrt_gi_combine";
     case HWRT_GI_TRACE:
       return "eevee_hwrt_gi_trace";
+    case HWRT_DI_INITIAL:
+      return "eevee_deferred_di_initial";
+    case HWRT_DI_SPATIAL:
+      return "eevee_deferred_di_spatial";
+    case HWRT_SKY_BUILD:
+      return "eevee_hwrt_sky_build";
+    case HWRT_RECEIVERS:
+      return "eevee_hwrt_receivers";
+    case HWRT_GRID_CLASSIFY:
+      return "eevee_hwrt_grid_classify";
+    case HWRT_GRID_INVALIDATE:
+      return "eevee_hwrt_grid_invalidate";
+    case HWRT_GRID_MERGE:
+      return "eevee_hwrt_grid_merge";
+    case HWRT_GRID_QUERY:
+      return "eevee_hwrt_grid_query";
+    case HWRT_U_TEMPORAL:
+      return "eevee_hwrt_u_temporal";
+    case HWRT_U_BLUR:
+      return "eevee_hwrt_u_blur";
+    case HWRT_U_RELAX:
+      return "eevee_hwrt_u_relax";
+    case HWRT_U_TRACE:
+      return "eevee_hwrt_u_trace";
+    case HWRT_U_DIRECT:
+      return "eevee_hwrt_u_direct";
+    case HWRT_U_PENUMBRA:
+      return "eevee_hwrt_u_penumbra";
+    case HWRT_FILM_COVERAGE:
+      return "eevee_hwrt_film_coverage";
+    case HWRT_FILM_RESOLVE:
+      return "eevee_hwrt_film_resolve";
+    case HWRT_FILM_INTEGRATE:
+      return "eevee_hwrt_film_integrate";
+    case HWRT_FILM_PRESENT:
+      return "eevee_hwrt_film_present";
+    case HWRT_FILM_PANORAMA:
+      return "eevee_hwrt_film_panorama";
+    case HWRT_FILM_PASSES:
+      return "eevee_hwrt_film_passes";
+    case HWRT_FILM_PASSES_PANORAMA:
+      return "eevee_hwrt_film_passes_panorama";
+    case HWRT_U_GEOM:
+      return "eevee_hwrt_u_geom";
+    case HWRT_GI_WAVELET:
+      return "eevee_hwrt_gi_wavelet";
     case HWRT_GI_RESOLVE:
       return "eevee_hwrt_gi_resolve";
     case HWRT_LIGHT_SINGLE:
@@ -396,6 +478,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_deferred_sphere_eval";
     case DEFERRED_PLANAR_EVAL:
       return "eevee_deferred_planar_eval";
+    case HWRT_THICKNESS_AMEND:
+      return "eevee_hwrt_thickness_amend";
     case DEFERRED_THICKNESS_AMEND:
       return "eevee_deferred_thickness_amend";
     case DEFERRED_TILE_CLASSIFY:
@@ -476,6 +560,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_depth_of_field_tiles_flatten";
     case DOF_DEPTH_FROM_LINEAR:
       return "eevee_depth_of_field_depth_from_linear";
+    case HWRT_ALPHA_PACK:
+      return "eevee_light_hwrt_alpha_pack";
     case LIGHT_COOKIE_PACK:
       return "eevee_light_cookie_pack";
     case LIGHT_CULLING_DEBUG:
@@ -496,6 +582,14 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_raytracing_denoise_spatial";
     case RAY_DENOISE_TEMPORAL:
       return "eevee_raytracing_denoise_temporal";
+    case HWRT_FILM_SEQUENCE:
+      return "eevee_hwrt_film_sequence";
+    case HWRT_NRD_RESOLVE:
+      return "eevee_raytracing_denoise_nrd_resolve";
+    case HWRT_FILM_REFLECT:
+      return "eevee_raytracing_denoise_guided";
+    case HWRT_REFLECTION_RESOLVE:
+      return "eevee_raytracing_denoise_reflected";
     case RAY_DENOISE_BILATERAL:
       return "eevee_raytracing_denoise_bilateral";
     case RAY_GENERATE:
@@ -504,6 +598,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_ray_trace_fallback";
     case RAY_TRACE_PLANAR:
       return "eevee_ray_trace_planar";
+    case HWRT_RAY_ROUTE:
+      return "eevee_hwrt_ray_route";
     case RAY_HWRT_COMPACT:
       return "eevee_hwrt_compact";
     case RAY_HWRT_TRACE:
@@ -512,6 +608,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_hwrt_reflection";
     case HWRT_OBSERVE:
       return "eevee_hwrt_observe";
+    case HWRT_MIRROR_MERGE:
+      return "eevee_hwrt_mirror_merge";
+    case HWRT_REFLECTION_GRID:
+      return "eevee_hwrt_reflection_grid";
     case HWRT_REFLECTION_CACHED:
       return "eevee_hwrt_reflection_cached";
     case HWRT_CACHE_RESOLVE:
@@ -620,6 +720,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_shadow_tag_usage_volume";
     case SHADOW_VIEW_VISIBILITY:
       return "eevee_shadow_view_visibility";
+    case HWRT_SUBSURFACE:
+      return "eevee_subsurface_rt_convolve";
     case SUBSURFACE_CONVOLVE:
       return "eevee_subsurface_convolve";
     case SUBSURFACE_SETUP:
@@ -652,6 +754,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_volume_resolve";
     case VOLUME_SCATTER:
       return "eevee_volume_scatter";
+    case HWRT_VOLUME_SCATTER:
+      return "eevee_volume_scatter_hwrt";
     case VOLUME_SCATTER_WITH_LIGHTS:
       return "eevee_volume_scatter_with_lights";
     /* To avoid compiler warning about missing case. */
@@ -1296,6 +1400,12 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
    * SlotAllocator.
    * Similarly all compilation_constant setting needs to happen before this point. */
 
+  const bool hwrt_fragment = ((shader_uuid >> 11u) & 1u) != 0 &&
+                             (pipeline_type == MAT_PIPE_FORWARD ||
+                              (pipeline_type == MAT_PIPE_DEFERRED &&
+                               (use_shader_to_rgba || use_lighting_nodes)));
+  info.compilation_constant(gpu::shader::Type::bool_t, "use_hwrt_fragment", hwrt_fragment);
+
   SlotAllocator slots = add_pipeline_create_info(info,
                                                  pipeline_type,
                                                  geometry_type,
@@ -1748,13 +1858,18 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
                                                eMaterialPipeline pipeline_type,
                                                eMaterialGeometry geometry_type,
                                                bool deferred_compilation,
-                                               blender::Material *default_mat)
+                                               blender::Material *default_mat,
+                                               bool fragment_hwrt)
 {
   eMaterialDisplacement displacement_type = to_displacement_type(blender_mat->displacement_method);
   eMaterialThickness thickness_type = to_thickness_type(blender_mat->thickness_mode);
 
   uint64_t shader_uuid = shader_uuid_from_material_type(
       pipeline_type, geometry_type, displacement_type, thickness_type, blender_mat->blend_flag);
+  /* The low eleven bits are the legacy material type. Do not let the GPUMaterial
+   * cache alias a ray-query fragment with any other engine or a probe capture. */
+  shader_uuid |= uint64_t(fragment_hwrt) << 11u;
+
 
   /* GSplats require transparency independent of the material type; default material must
    * be replaced for e.g. transmittance to be present. */

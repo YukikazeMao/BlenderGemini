@@ -12,6 +12,15 @@
 
 namespace eevee::light {
 
+/* Shared between tiled partitioning and the estimator. A sampleable lamp
+ * has positive proposal support everywhere in its conservative tile. */
+bool di_eligible(LightData lamp)
+{
+  return (lamp.flags & LIGHT_HWRT_SHADOW) != 0 && lamp.point_power >= 0.0f &&
+         all(greaterThanEqual(lamp.color, float3(0.0f))) &&
+         reduce_max(lamp.color) * lamp.point_power < 1.0e15f;
+}
+
 uint bitfield_mask(uint bit_width, uint bit_min)
 {
   /* Cannot bit shift more than 31 positions. */
@@ -26,7 +35,7 @@ uint zbin_mask(uint word_index, uint zbin_min, uint zbin_max)
   uint local_min = max(zbin_min, word_start);
   uint local_max = min(zbin_max, word_end);
   uint mask_width = local_max - local_min + 1;
-  return bitfield_mask(mask_width, local_min);
+  return local_max >= local_min ? bitfield_mask(mask_width, local_min - word_start) : 0u;
 }
 
 int culling_z_to_zbin(float scale, float bias, float z)
@@ -68,6 +77,8 @@ struct VisibleLightIterator {
   uint local_max_index;
   uint local_word_idx;
   uint local_word;
+  uint local_mask;
+  uint di_exact;
 
   LightIteratorPhase phase;
 
@@ -83,8 +94,10 @@ struct VisibleLightIterator {
       return;
     }
 
-    local_word = words[tile_word_offset + local_word_idx];
+    /* The second table contains just the disjoint exact emitters. */
+    local_word = words[di_exact + tile_word_offset + local_word_idx];
     local_word &= zbin_mask(local_word_idx, local_min_index, local_max_index);
+    local_word &= (local_word_idx == 0u) ? local_mask : ~0u;
 /* Ensure all threads inside a subgroup get the same value to reduce VGPR usage. */
 #ifdef GPU_METAL
     /* Waiting to implement extensions support. We need:
@@ -117,7 +130,11 @@ struct VisibleLightIterator {
     zbin_index = clamp(zbin_index, 0, CULLING_ZBIN_COUNT - 1);
     uint zbin_data = zbins[zbin_index];
     local_min_index = zbin_data & 0xFFFFu;
-    local_max_index = zbin_data >> 16u;
+    local_max_index = min(zbin_data >> 16u, max(1u, culling.local_lights_len) - 1u);
+    if (culling.local_lights_len == 0u || local_min_index > local_max_index) {
+      local_min_index = 65535u;
+      local_max_index = 0u;
+    }
     /* Ensure all threads inside a subgroup get the same value to reduce VGPR usage. */
 #ifdef GPU_METAL
     /* Waiting to implement extensions support. We need:
@@ -129,9 +146,21 @@ struct VisibleLightIterator {
     local_min_index = simd_broadcast_first(simd_min(local_min_index));
     local_max_index = simd_broadcast_first(simd_max(local_max_index));
 #endif
+    local_mask = ~0u;
+    di_exact = 0u;
     light_set = receiver_light_set;
 
     phase = LIGHT_ITER_PHASE_INIT;
+  }
+
+  void restrict_exact(uint offset)
+  {
+    di_exact = offset;
+  }
+
+  void restrict_first_word(uint mask)
+  {
+    local_mask = mask;
   }
 
   bool next(const eevee::LightRenderData &lrd)
@@ -162,7 +191,7 @@ struct VisibleLightIterator {
         while (local_word_idx <= word_max) {
           int bit_index = findLSB(local_word);
           if (bit_index != -1) {
-            local_word &= ~1u << uint(bit_index);
+            local_word &= local_word - 1u;
             index = int(local_word_idx * 32u + uint(bit_index));
             return true;
           }
@@ -212,7 +241,7 @@ struct VisibleLightIterator {
  * If ResourceT is not needed, just pass LightRenderData again. */
 template<typename CallbackT, typename ResourceT>
 void foreach_visible(
-    const LightRenderData &srt, float2 pixel, float linear_view_z, CallbackT &cb, ResourceT &res)
+    const LightRenderData &srt, float2 pixel, float linear_view_z, uint table_offset, CallbackT &cb, ResourceT &res)
 {
   const LightCullingData &culling = srt.light_cull_buf;
   const auto &zbins = srt.light_zbin_buf;
@@ -256,7 +285,13 @@ void foreach_visible(
     uint word_min = min_index >> 5u;
     uint word_max = max_index >> 5u;
     for (uint word_idx = word_min; word_idx <= word_max; word_idx++) {
-      uint word = words[tile_word_offset + word_idx];
+      uint word = words[table_offset + tile_word_offset + word_idx];
+      if (table_offset != 0u && table_offset == culling.volume_offset &&
+          culling.depth_offset != 0u)
+      {
+        uint row = (uint(zbin_index) >> 2u) * culling.tile_word_len;
+        word = word & words[culling.depth_offset + row + word_idx];
+      }
       word &= zbin_mask(word_idx, min_index, max_index);
       /* Ensure all threads inside a subgroup get the same value to reduce VGPR usage. */
 #ifdef GPU_METAL

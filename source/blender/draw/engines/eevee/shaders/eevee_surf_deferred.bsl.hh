@@ -172,7 +172,8 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
       gbuf_data.closure[i] = sd.closure_get_resolved(kg.pipe, i, alpha_rcp);
     }
   }
-  const bool use_object_id = pipe.use_sss || use_light_linking || use_terminator_offset ||
+  const bool use_object_id = (uni.uniform_buf.scene.hwrt_surface_ids != 0u) ||
+                             pipe.use_sss || use_light_linking || use_terminator_offset ||
                              (uni.uniform_buf.scene.light_override_active != 0u);
 
   float3 gbuffer_dither = sampling.rng_3D_get(SAMPLING_GBUFFER_U);
@@ -230,6 +231,17 @@ void surf_deferred([[resource_table]] KernelGlobals &kg,
       srt.write_normal_data(
           out_texel, uni.pipeline_buf.gbuffer_additional_data_layer_id, gbuf.additional_info);
     }
+  }
+
+  /* The optional image view starts after the framebuffer header. Only the
+   * HWRT main view allocates layer 2. Preserve depth before projection rounding. */
+  if (imageSize(srt.gbuf_header_img).z > 2 - GBUF_HEADER_FB_LAYER_COUNT) {
+    float view_z = view.is_perspective() ? -1.0f / frag_co.w : view.point_world_to_view(sd.P).z;
+    if (pipe.is_mesh && view.is_perspective()) {
+      float2 uv = frag_co.xy / float2(imageSize(srt.gbuf_header_img).xy);
+      view_z = hwrt_receiver_z(view, uv, interp.P, sd.Ng, view_z);
+    }
+    srt.write_header_data(out_texel, 2, floatBitsToUint(view_z));
   }
 
   if (flag_test(gbuf.used_layers, OBJECT_ID)) {

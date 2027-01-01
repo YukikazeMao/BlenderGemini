@@ -76,6 +76,7 @@ set(SRC
   intern/gpu_context.cc
   intern/gpu_debug.cc
   intern/gpu_dlaa.cc
+  intern/gpu_nrd.cc
   intern/gpu_framebuffer.cc
   intern/gpu_immediate.cc
   intern/gpu_immediate_util.cc
@@ -164,6 +165,7 @@ set(SRC
   GPU_material.hh
   GPU_matrix.hh
   GPU_pass.hh
+  GPU_pipeline_warmup.hh
   GPU_platform.hh
   GPU_platform_backend_enum.h
   GPU_primitive.hh

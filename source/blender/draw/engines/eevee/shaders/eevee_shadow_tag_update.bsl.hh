@@ -67,6 +67,23 @@ void tag_update_vert([[resource_table]] TagUpdate &srt,
     }
   }
 
+  /* For viewport mesh clusters, bound the orthographic projection directly.
+   * A page is one raster pixel. Include half a pixel to hit both boundary
+   * centers and four shadow texels for projection and raster rounding. */
+  if (!is_local_light(tilemap.light_type) && bounds.bounding_corners[3].w == -1.0f) {
+    float3 center = transform_point(tilemap.viewmat, bounds.bounding_sphere.xyz);
+    float4 clip = tilemap.winmat * float4(center, 1.0f);
+    float3 axis_x = transform_direction(tilemap.viewmat, bounds.bounding_corners[1].xyz);
+    float3 axis_y = transform_direction(tilemap.viewmat, bounds.bounding_corners[2].xyz);
+    float3 axis_z = transform_direction(tilemap.viewmat, bounds.bounding_corners[3].xyz);
+    float2 half_size = 0.5f * (abs((tilemap.winmat * float4(axis_x, 0.0f)).xy) +
+                               abs((tilemap.winmat * float4(axis_y, 0.0f)).xy) +
+                               abs((tilemap.winmat * float4(axis_z, 0.0f)).xy));
+    float guard = 1.04f / float(SHADOW_TILEMAP_RES);
+    out_position = float4(clip.xy + v_in.pos.xy * (half_size + guard), 0.0f, 1.0f);
+    return;
+  }
+
   const float3 ls_N = v_in.pos;
   /* Convert from -1..1 box shape to 0..1 box. */
   const float3 ls_P = max(float3(0), v_in.pos);

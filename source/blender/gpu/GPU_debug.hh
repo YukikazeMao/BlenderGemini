@@ -61,6 +61,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "BLI_index_range.hh"
 
 #include <string>
@@ -69,6 +71,17 @@ namespace blender {
 
 #define GPU_DEBUG_SHADER_COMPILATION_GROUP "Shader Compilation"
 #define GPU_DEBUG_SHADER_SPECIALIZATION_GROUP "Shader Specialization"
+
+/** Optional offline Vulkan pass boundaries. Labels must have static lifetime.
+ * Feedback is read from completed submissions only. Never waits on a query. */
+void GPU_offline_mark(const char *label, uint64_t ticket, int frame, int sample, bool log);
+double GPU_offline_light_us(uint64_t ticket, int sample);
+
+/** A non-blocking graphics-queue interval. End is recorded immediately
+ * before the last pass. Zero means unavailable or still in flight. */
+uint64_t GPU_view_interval_begin(int frame);
+void GPU_view_interval_end(uint64_t ticket, int frame);
+double GPU_view_interval_ms(uint64_t ticket);
 
 void GPU_debug_group_begin(const char *name);
 void GPU_debug_group_end();
@@ -115,6 +128,17 @@ void *GPU_debug_capture_scope_create(const char *name);
  */
 bool GPU_debug_capture_scope_begin(void *scope);
 void GPU_debug_capture_scope_end(void *scope);
+
+/* Optional compute instrumentation. The producer copies this value into the
+ * render graph. Only static string literals may outlive the recording thread. */
+inline thread_local const char *gpu_dispatch_label = nullptr;
+
+class ScopedDispatchLabel {
+  const char *previous_ = gpu_dispatch_label;
+ public:
+  explicit ScopedDispatchLabel(const char *label) { gpu_dispatch_label = label; }
+  ~ScopedDispatchLabel() { gpu_dispatch_label = previous_; }
+};
 
 namespace gpu {
 

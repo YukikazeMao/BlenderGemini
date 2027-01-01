@@ -327,7 +327,13 @@ template bool shadow_map_trace<ShadowRayPunctual>(ShadowRenderData &,
 
 /* Compute the world space offset of the shading position required for
  * stochastic percentage closer filtering of shadow-maps. */
-float3 shadow_pcf_offset(float3 L, float3 Ng, float2 random)
+float3 shadow_pcf_disk(float2 random)
+{
+  float radius = sqrt(random.x);
+  return float3(sample_circle(random.y) * radius, radius);
+}
+
+float3 shadow_pcf_offset_from_disk(float3 L, float3 Ng, float3 disk)
 {
   /* Angle between Light and normal. */
   float cos_theta = abs(dot(L, Ng));
@@ -337,16 +343,18 @@ float3 shadow_pcf_offset(float3 L, float3 Ng, float2 random)
   float cone_height = saturate(sin_theta * safe_rcp(cos_theta));
   /* We choose a random disk distribution because it is rotationally invariant.
    * This saves us the trouble of getting the correct orientation for punctual. */
-  float distance_to_center = sqrt(random.x);
-  float2 disk_sample = sample_circle(random.y) * distance_to_center;
-  /* Set the samples on a cone up to 45 degree. */
-  float3 cone_sample = float3(disk_sample, distance_to_center * cone_height);
+  float3 cone_sample = float3(disk.xy, disk.z * cone_height);
   /* Setup the cone around the light vector. */
   float3 pcf_offset = from_up_axis(L) * cone_sample;
   /* Offset the cone in normal direction to avoid self shadowing
    * when angle is greater than 45 degrees. */
   pcf_offset += Ng * saturate(sin_theta - cos_theta);
   return pcf_offset;
+}
+
+float3 shadow_pcf_offset(float3 L, float3 Ng, float2 random)
+{
+  return shadow_pcf_offset_from_disk(L, Ng, shadow_pcf_disk(random));
 }
 
 /**
@@ -453,44 +461,56 @@ float shadow_terminator_offset(float3 N,
   return offset_amount * shadow_terminator_normal_offset;
 }
 
+/* Constant for one receiver and projection. The rectangular light sequence is
+ * selected later, because it uses a different sampling dimension. */
+struct ShadowReceiverSample {
+  float4 noise;
+  float3 disk;
+};
+
+ShadowReceiverSample shadow_receiver_sample(ShadowRenderData &srd, float2 frag_co)
+{
+  ShadowReceiverSample result;
+  result.noise = float4(0.5f);
+  float2 pcf = float2(0.0f);
+  if (srd.constants.shadow_random) [[static_branch]] {
+    result.noise = srd.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER);
+    pcf = result.noise.xy;
+    if (!srd.constants.shadow_static_noise) [[static_branch]] {
+      pcf = fract(pcf + srd.sampling.rng_2D_get(SAMPLING_SHADOW_X));
+    }
+  }
+  result.disk = shadow_pcf_disk(pcf);
+  return result;
+}
+
 /**
  * Evaluate shadowing by casting rays toward the light direction.
  * Returns light visibility.
  */
-float shadow_eval(ShadowRenderData &srd,
-                  LightData light,
-                  const bool is_directional,
-                  const bool is_transmission,
-                  bool is_translucent_with_thickness,
-                  float2 frag_co,
-                  Thickness thickness, /* Only used if is_transmission is true. */
-                  float3 P,
-                  float3 Ng,
-                  float3 N,
-                  float terminator_normal_offset,
-                  float terminator_geometry_offset,
-                  float soft_shadow_scale,
-                  int ray_count,
-                  int ray_step_count)
+float shadow_eval_sample(ShadowRenderData &srd,
+                         LightData light,
+                         const bool is_directional,
+                         const bool is_transmission,
+                         bool is_translucent_with_thickness,
+                         ShadowReceiverSample receiver,
+                         Thickness thickness, /* Only used if is_transmission is true. */
+                         float3 P,
+                         float3 Ng,
+                         float3 N,
+                         float terminator_normal_offset,
+                         float terminator_geometry_offset,
+                         float soft_shadow_scale,
+                         int ray_count,
+                         int ray_step_count)
 {
-  /* Case of surfel light eval. */
-  float3 random_shadow_3d = float3(0.5f);
-  float sector_jitter = 0.0f;
-  float2 random_pcf_2d = float2(0.0f);
-
+  float3 random_shadow_3d = receiver.noise.rgb;
+  float sector_jitter = receiver.noise.a - 0.5f;
   if (srd.constants.shadow_random) [[static_branch]] {
-    float4 noise = srd.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER);
-    random_shadow_3d = noise.rgb;
-    sector_jitter = noise.a - 0.5f;
-    random_pcf_2d = random_shadow_3d.xy;
-
     if (!srd.constants.shadow_static_noise) [[static_branch]] {
-      /* Rectangles use Cartesian coordinates. Keep the original leaped Halton sequence
-       * shared with ray tracing instead of the angular ordering used by disks and cones. */
       float3 shift = (light.type == LIGHT_RECT) ? srd.sampling.rng_3D_get(SAMPLING_RAYTRACE_U) :
                                                  srd.sampling.rng_3D_get(SAMPLING_SHADOW_U);
       random_shadow_3d = fract(random_shadow_3d + shift);
-      random_pcf_2d = fract(random_pcf_2d + srd.sampling.rng_2D_get(SAMPLING_SHADOW_X));
     }
   }
 
@@ -525,7 +545,7 @@ float shadow_eval(ShadowRenderData &srd,
   /* Avoid self intersection with respect to numerical precision. */
   P = offset_ray(P, N_bias);
   /* Stochastic Percentage Closer Filtering. */
-  P += (light.filter_radius * texel_radius) * shadow_pcf_offset(L, Ng, random_pcf_2d);
+  P += (light.filter_radius * texel_radius) * shadow_pcf_offset_from_disk(L, Ng, receiver.disk);
   /* Add normal bias to avoid aliasing artifacts. */
   P += N_bias * shadow_normal_offset(Ng, L, texel_radius);
 
@@ -539,6 +559,19 @@ float shadow_eval(ShadowRenderData &srd,
   lNg = (is_transmission) ? -lNg : lNg;
   /* Don't do a any horizon clipping in this case as the closure is lit from both sides. */
   lNg = (is_transmission && is_translucent_with_thickness) ? float3(0.0f) : lNg;
+
+  /* Hammersley(0, 1) is exactly (0, 0). Keep the original fract, step
+   * jitter, ray construction and early-hit test, without a dynamic ray loop. */
+  if (ray_count == 1) {
+    float2 xy = fract(random_shadow_3d.xy);
+    if (is_directional) {
+      ShadowRayDirectional ray = shadow_ray_generate_directional(
+          light, xy, lP, texel_radius, soft_shadow_scale);
+      return shadow_map_trace(srd, ray, ray_step_count, random_shadow_3d.z) ? 0.0f : 1.0f;
+    }
+    ShadowRayPunctual ray = shadow_ray_generate_punctual(light, xy, lP, soft_shadow_scale);
+    return shadow_map_trace(srd, ray, ray_step_count, random_shadow_3d.z) ? 0.0f : 1.0f;
+  }
 
   /* A stratified Poisson disk for the supported two to four rays. One point in
    * each equal-area annulus, rotated as a set using blue noise. Bounded sector
@@ -577,6 +610,40 @@ float shadow_eval(ShadowRenderData &srd,
   }
   /* Average samples. */
   return saturate(1.0f - surface_hit / float(ray_count));
+}
+
+/* Standalone shader nodes can use a different position for each evaluation. */
+float shadow_eval(ShadowRenderData &srd,
+                  LightData light,
+                  const bool is_directional,
+                  const bool is_transmission,
+                  bool is_translucent_with_thickness,
+                  float2 frag_co,
+                  Thickness thickness, /* Only used if is_transmission is true. */
+                  float3 P,
+                  float3 Ng,
+                  float3 N,
+                  float terminator_normal_offset,
+                  float terminator_geometry_offset,
+                  float soft_shadow_scale,
+                  int ray_count,
+                  int ray_step_count)
+{
+  return shadow_eval_sample(srd,
+                            light,
+                            is_directional,
+                            is_transmission,
+                            is_translucent_with_thickness,
+                            shadow_receiver_sample(srd, frag_co),
+                            thickness,
+                            P,
+                            Ng,
+                            N,
+                            terminator_normal_offset,
+                            terminator_geometry_offset,
+                            soft_shadow_scale,
+                            ray_count,
+                            ray_step_count);
 }
 
 /** \} */

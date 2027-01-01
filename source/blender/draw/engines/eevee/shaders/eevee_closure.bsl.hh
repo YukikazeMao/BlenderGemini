@@ -7,6 +7,28 @@
 #include "eevee_bxdf.bsl.hh"
 #include "gpu_shader_codegen_lib.glsl"
 
+/* The screen fallback and GPU queue must make the identical decision for
+ * a lane, including at a roughness or transmission boundary. */
+bool rt_lobe_eligible(ClosureUndetermined cl, float roughness, float threshold, int flags)
+{
+  if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
+    return roughness <= threshold;
+  }
+  if ((flags & (1 << 29)) == 0 || roughness > threshold) {
+    return false;
+  }
+  /* Test the actual lobe width too. At near-unity IOR the perceived
+   * roughness alone also admits frosted or invalid entry surfaces. */
+  if (cl.type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID) {
+    return to_closure_thin_refraction(cl).roughness < 0.15f;
+  }
+  if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID) {
+    ClosureRefraction glass = to_closure_refraction(cl);
+    return glass.roughness < 0.15f && glass.ior >= 0.25f && glass.ior <= 4.0f;
+  }
+  return false;
+}
+
 /* Return the apparent roughness of a closure compared to a GGX reflection lobe. */
 float closure_apparent_roughness_get(ClosureUndetermined cl)
 {

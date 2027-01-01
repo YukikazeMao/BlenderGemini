@@ -8,6 +8,7 @@
 
 #include "GPU_ray_tracing.hh"
 #include "GPU_capabilities.hh"
+#include "GPU_context.hh"
 
 #include "gpu_backend.hh"
 
@@ -15,6 +16,11 @@
 
 using namespace blender;
 using namespace blender::gpu;
+
+bool GPU_ray_query_aabb_support()
+{
+  return GPU_ray_query_support() && GPU_backend_get_type() == GPU_BACKEND_VULKAN;
+}
 
 TopLevelAS *GPU_ray_tracing_tlas_alloc(const char *name)
 {

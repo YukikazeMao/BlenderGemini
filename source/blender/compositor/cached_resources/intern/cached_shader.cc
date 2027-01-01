@@ -3,10 +3,13 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 
 #include "BLI_hash.hh"
+#include "BLI_path_utils.hh"
+#include "BLI_time.hh"
 
 #include "GPU_shader.hh"
 
@@ -88,11 +91,18 @@ void CachedShaderContainer::reset()
 
 gpu::Shader *CachedShaderContainer::get(const char *info_name, ResultPrecision precision)
 {
+  const bool trace = BLI_getenv("EEVEE_PASS_TRACE") != nullptr;
+  const double started = trace ? BLI_time_now_seconds() : 0.0;
+  const int64_t before = map_.size();
   const CachedShaderKey key(info_name, precision);
 
   auto &cached_shader = *map_.lookup_or_add_cb(
       key, [&]() { return std::make_unique<CachedShader>(info_name, precision); });
 
+  if (trace) {
+    std::fprintf(stderr, "CompShader name=%s miss=%d us=%.3f\n", info_name,
+                 int(before != map_.size()), (BLI_time_now_seconds() - started) * 1e6);
+  }
   cached_shader.needed = true;
   return cached_shader.shader();
 }

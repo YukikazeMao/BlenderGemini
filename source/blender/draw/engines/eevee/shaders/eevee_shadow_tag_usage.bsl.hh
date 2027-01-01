@@ -152,24 +152,34 @@ struct TagUsage {
       tag_usage_tile(light, coord.tilemap_tile, lod, coord.tilemap_index);
     }
     else {
+      /* Each axis has two independent endpoints. X or Y wins at some
+       * corner iff it strictly beats both other minimum magnitudes.
+       * The cubemap selector sends all ties (including X == Y) to Z. */
+      float3 a = lP - float3(radius);
+      float3 b = lP + float3(radius);
+      float3 nearest = min(abs(a), abs(b));
+      float x_limit = max(nearest.y, nearest.z);
+      float y_limit = max(nearest.x, nearest.z);
+      float z_limit = max(nearest.x, nearest.y);
+      bool tie = abs(a.x) == abs(a.y) || abs(a.x) == abs(b.y) ||
+                 abs(b.x) == abs(a.y) || abs(b.x) == abs(b.y);
       uint faces = 0u;
-      for (int x = -1; x <= 1; x += 2) {
-        for (int y = -1; y <= 1; y += 2) {
-          for (int z = -1; z <= 1; z += 2) {
-            float3 _lP = lP + float3(x, y, z) * radius;
-            faces |= 1u << shadow_punctual_face_index_get(_lP);
-          }
+      for (int i = 0; i < 2; i++) [[unroll]] {
+        float3 p = i == 0 ? a : b;
+        if (abs(p.x) > x_limit) {
+          faces |= p.x > 0.0f ? 2u : 4u;
+        }
+        if (abs(p.y) > y_limit) {
+          faces |= p.y > 0.0f ? 8u : 16u;
+        }
+        if (tie || abs(p.z) >= z_limit) {
+          faces |= p.z > 0.0f ? 32u : 1u;
         }
       }
-
-      for (int face_id = 0; face_id < 6; face_id++) {
-        if ((faces & (1u << uint(face_id))) == 0u) {
-          continue;
-        }
-
-        if (face_id >= light.local_tilemap_count()) {
-          continue;
-        }
+      faces &= (1u << uint(light.local_tilemap_count())) - 1u;
+      while (faces != 0u) {
+        int face_id = findLSB(faces);
+        faces &= faces - 1u;
         int tilemap_index = light.tilemap_index + face_id;
         float3 _lP = shadow_punctual_local_position_to_face_local(face_id, lP);
 
@@ -195,9 +205,14 @@ struct TagUsage {
         ShadowCoordinates coord_min = shadow_punctual_coordinates(light, _lP - offset, face_id);
         ShadowCoordinates coord_max = shadow_punctual_coordinates(light, _lP + offset, face_id);
 
-        for (uint x = coord_min.tilemap_tile.x; x <= coord_max.tilemap_tile.x; x++) {
-          for (uint y = coord_min.tilemap_tile.y; y <= coord_max.tilemap_tile.y; y++) {
-            tag_usage_tile(light, uint2(x, y), lod, tilemap_index);
+        /* Many receiver texels collapse onto one physical LOD tile. */
+        if (all(lessThanEqual(coord_min.tilemap_tile, coord_max.tilemap_tile))) {
+          uint2 lo = coord_min.tilemap_tile >> uint(lod);
+          uint2 hi = coord_max.tilemap_tile >> uint(lod);
+          for (uint x = lo.x; x <= hi.x; x++) {
+            for (uint y = lo.y; y <= hi.y; y++) {
+              tag_usage_tile(light, uint2(x, y) << uint(lod), lod, tilemap_index);
+            }
           }
         }
       }
@@ -216,10 +231,18 @@ struct TagPixelCtx {
   float radius;
   int lod_bias;
   bool skip_hwrt;
+  bool volume_directional;
 
   void eval_directional(TagUsage &srt, uint index, LightData light)
   {
     if (skip_hwrt && (light.flags & LIGHT_HWRT_SHADOW) != 0) {
+      return;
+    }
+    /* Volume scattering uses shadow_directional_coordinates at the receiver,
+     * not a coarser cascade. An orthographic cascade index is also a position.
+     * A bias there can discard the only page actually sampled. */
+    if (volume_directional) {
+      srt.shadow_tag_usage_tilemap_directional(index, P, V, 0.0f, 0);
       return;
     }
     srt.shadow_tag_usage_tilemap_directional(index, P, V, radius, lod_bias);
@@ -257,6 +280,7 @@ template void light::foreach_visible<shadow::usage::TagPixelCtx, shadow::usage::
     const LightRenderData &,
     float2,
     float,
+    uint,
     shadow::usage::TagPixelCtx &,
     shadow::usage::TagUsage &);
 
@@ -306,9 +330,10 @@ void tag_usage_opaque([[resource_table]] TagUsageOpaque &srt,
       .radius = 0.0f,
       .lod_bias = 0,
       .skip_hwrt = srt.skip_hwrt_opaque != 0,
+      .volume_directional = false,
   };
 
-  light::foreach_visible(tag.light_data, float2(global_id.xy), vP.z, ctx, tag);
+  light::foreach_visible(tag.light_data, float2(global_id.xy), vP.z, 2u * tag.light_data.light_cull_buf.volume_offset, ctx, tag);
 }
 
 struct TagUsageHWRT {
@@ -358,9 +383,10 @@ void tag_usage_hwrt([[resource_table]] TagUsageHWRT &srt,
       .radius = 0.0f,
       .lod_bias = 0,
       .skip_hwrt = skip,
+      .volume_directional = false,
   };
 
-  light::foreach_visible(tag.light_data, float2(global_id.xy), vP.z, ctx, tag);
+  light::foreach_visible(tag.light_data, float2(global_id.xy), vP.z, 2u * tag.light_data.light_cull_buf.volume_offset, ctx, tag);
 }
 
 struct TagUsageSurfel {
@@ -397,11 +423,17 @@ void tag_usage_surfel([[resource_table]] TagUsageSurfel &srt,
   light::foreach(tag.light_data, ctx, tag);
 }
 
+struct VolumeTagOptions {
+  /* 0: native, 1: mixed receiver fallback, 2: skip RT lights, 3: all RT. */
+  [[push_constant]] const int volume_shadow_mode;
+};
+
 /**
  * This pass scans all volume froxels and tags tiles needed for shadowing.
  */
 [[compute, local_size(VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE, VOLUME_GROUP_SIZE)]]
 void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
+                      [[resource_table]] const VolumeTagOptions &options,
                       [[resource_table]] TagUsage &tag,
                       [[resource_table]] const Uniform &uni,
                       [[resource_table]] const draw::View &views,
@@ -410,8 +442,15 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
                       [[global_invocation_id]] const uint3 global_id)
 {
   int3 froxel = int3(global_id);
+  if (tag.light_data.light_cull_buf.depth_offset != 0u &&
+      (froxel.x | 7) < uni.uniform_buf.volumes.tex_size.x)
+  {
+    froxel.x = (int(global_id.x) & ~4) | ((int(global_id.z) & 1) << 2);
+    froxel.z = (int(global_id.z) & ~1) | ((int(global_id.x) >> 2) & 1);
+  }
 
-  if (any(greaterThanEqual(froxel, uni.uniform_buf.volumes.tex_size))) {
+  if (options.volume_shadow_mode == 3 ||
+      any(greaterThanEqual(froxel, uni.uniform_buf.volumes.tex_size))) {
     return;
   }
 
@@ -425,12 +464,15 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
   const ViewMatrices view = views.get(0);
 
   float offset = sampling.rng_1D_get(SAMPLING_VOLUME_W);
-  float jitter = random::interleaved_gradient(float2(froxel.xy), 0.0f, offset);
-
-  float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, jitter)) *
+  bool exact = options.volume_shadow_mode != 0;
+  float jitter = volume_froxel_jitter(uni, froxel.xy, offset);
+  /* Match scatter_main. Primary RT receivers no longer implicitly request the
+   * VSM pages surrounding a volume. Its own sample must therefore be covered. */
+  float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, exact ? 0.5f - jitter : jitter)) *
                uni.uniform_buf.volumes.inv_tex_size;
   float3 ss_P = volume_resolve_to_screen(uni, view, uvw);
-  float3 vP = view.point_screen_to_view(float3(ss_P.xy, ss_P.z));
+  float3 vP = exact ? volume_jitter_to_view(uni, view, uvw) :
+                      view.point_screen_to_view(float3(ss_P.xy, ss_P.z));
   float3 P = view.point_view_to_world(vP);
 
   float depth = texelFetch(hiz.hiz_tx, froxel.xy, uni.uniform_buf.volumes.tile_size_lod).r;
@@ -448,10 +490,12 @@ void tag_usage_volume([[resource_table]] UnifiedVolumeProperties &volume,
       .V = view.world_incident_vector(P),
       .radius = 0.01f,
       .lod_bias = bias,
-      .skip_hwrt = false,
+      .skip_hwrt = options.volume_shadow_mode == 2,
+      .volume_directional = exact,
   };
 
-  light::foreach_visible(tag.light_data, pixel, vP.z, ctx, tag);
+  uint mask_base = 2u * tag.light_data.light_cull_buf.volume_offset;
+  light::foreach_visible(tag.light_data, pixel, vP.z, mask_base, ctx, tag);
 }
 
 }  // namespace eevee::shadow::usage

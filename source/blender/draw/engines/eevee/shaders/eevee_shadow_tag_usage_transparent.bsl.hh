@@ -281,9 +281,10 @@ void tag_usage_frag([[resource_table]] TagUsageTransparent &srt,
         .radius = step_radius,
         .lod_bias = 0,
         .skip_hwrt = false,
+        .volume_directional = false,
     };
 
-    light::foreach_visible(tag.light_data, pixel, vP.z, ctx, tag);
+    light::foreach_visible(tag.light_data, pixel, vP.z, 2u * tag.light_data.light_cull_buf.volume_offset, ctx, tag);
   }
 }
 

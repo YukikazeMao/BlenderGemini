@@ -14,6 +14,8 @@
 #include "GPU_capabilities.hh"
 
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
+#include "engines/eevee_hwrt/hwrt_options.hh"
 #include "BLI_path_utils.hh"
 #include <cstdio>
 #include "eevee_pipeline.hh"
@@ -21,7 +23,9 @@
 #include "BKE_global.hh"
 #include "eevee_shadow.hh"
 
+#include "GPU_context.hh"
 #include "GPU_debug.hh"
+#include "GPU_pipeline_warmup.hh"
 
 #include "draw_common.hh"
 
@@ -210,10 +214,10 @@ void ShadowPipeline::sync()
     draw::PassMain::Sub &pass = render_ps_.sub("Shadow.Surface");
     pass.state_set(state);
     pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
-    pass.bind_ssbo(SHADOW_RENDER_VIEW_BUF_SLOT, &inst_.shadows.render_view_buf_);
-    pass.bind_image(SHADOW_ATLAS_IMG_SLOT, inst_.shadows.atlas_tx_);
-    pass.bind_ssbo(SHADOW_RENDER_MAP_BUF_SLOT, &inst_.shadows.render_map_buf_);
-    pass.bind_ssbo(SHADOW_PAGE_INFO_SLOT, &inst_.shadows.pages_infos_data_);
+    pass.bind_ssbo(SHADOW_RENDER_VIEW_BUF_SLOT, &inst_.shadows.render_view_binding_);
+    pass.bind_image(SHADOW_ATLAS_IMG_SLOT, &inst_.shadows.atlas_tx_);
+    pass.bind_ssbo(SHADOW_RENDER_MAP_BUF_SLOT, &inst_.shadows.render_map_binding_);
+    pass.bind_ssbo(SHADOW_PAGE_INFO_SLOT, &inst_.shadows.page_info_binding_);
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.sampling);
     surface_double_sided_ps_ = &pass.sub("Shadow.Surface.Double-Sided");
@@ -233,6 +237,13 @@ PassMain::Sub *ShadowPipeline::surface_material_add(blender::Material *material,
 
 void ShadowPipeline::render(View &view)
 {
+  if (auto *meter = offline_schedule(inst_); meter && meter->trace && !render_ps_.is_empty()) {
+    inst_.manager->ensure_visibility(view);
+    inst_.manager->generate_commands(render_ps_, view);
+    meter->mark(meter->packet ? "V2.Surface" : "V1.Surface");
+    inst_.manager->submit_only(render_ps_, view);
+    return;
+  }
   inst_.manager->submit(render_ps_, view);
 }
 
@@ -570,6 +581,7 @@ void ForwardPipeline::transparent_add(const Object *ob,
     PassMain::Sub *pass = &transparent_ps_.sub(GPU_material_get_name(gpumat), sorting_value);
     pass->state_set(prepass_state);
     pass->material_set(*inst_.manager, gpumat, true, inst_.anisotropic_filtering);
+    inst_.rt_scene.register_fragment(*pass, gpumat);
     if (bind_previous_layer) {
       pass->bind_texture(HIZ_PREVIOUS_LAYER_TEX_SLOT, &inst_.hiz_buffer.back.ref_tx_);
       pass->bind_texture(RADIANCE_PREVIOUS_LAYER_TEX_SLOT, &inst_.render_buffers.combined_tx);
@@ -587,6 +599,7 @@ void ForwardPipeline::transparent_add(const Object *ob,
     PassMain::Sub *pass = &transparent_ps_.sub(GPU_material_get_name(gpumat), sorting_value);
     pass->state_set(material_state);
     pass->material_set(*inst_.manager, gpumat, true, inst_.anisotropic_filtering);
+    inst_.rt_scene.register_fragment(*pass, gpumat);
     if (bind_previous_layer) {
       pass->bind_texture(HIZ_PREVIOUS_LAYER_TEX_SLOT, &inst_.hiz_buffer.back.ref_tx_);
       pass->bind_texture(RADIANCE_PREVIOUS_LAYER_TEX_SLOT, &inst_.render_buffers.combined_tx);
@@ -665,7 +678,35 @@ void ForwardPipeline::render(View &view,
     std::fprintf(stderr, "HWRTForward opaque=%d transparent=%d\n",
                  int(has_opaque_), int(has_transparent_));
   }
-  inst_.shadows.render(view, extent, covered_by_bounds);
+  const bool omit = covered_by_bounds && inst_.is_hwrt_engine &&
+                    hwrt::options().map_policy(inst_.scene->hwrt.shadow_policy) == hwrt::Options::Eligible &&
+                    inst_.rt_scene.fragment_complete() && !inst_.lights.hwrt_map_count() &&
+                    !inst_.volume.needs_shadow_tagging() && !inst_.shadows.has_offset_requests() &&
+                    inst_.debug_mode == eDebugMode::DEBUG_NONE;
+  if (inst_.is_hwrt_engine && hwrt::options().stats) {
+    std::fprintf(stderr, "EEVEE_RT_FORWARD skip=%d bounds=%d fragments=%d maps=%d volume=%d\n",
+                 int(omit), int(covered_by_bounds), int(inst_.rt_scene.fragment_complete()),
+                 inst_.lights.hwrt_map_count(), int(inst_.volume.needs_shadow_tagging()));
+  }
+  /* In a transparent-only forward layer no opaque prepass changed the depth.
+   * Native volume requests and transparent bounds were tagged before shading.
+   * Volume resolve writes color only. Never carry the
+   * decision across views, samples or syncs. */
+  const bool same_receivers = !inst_.is_hwrt_engine && inst_.is_image_render &&
+      !inst_.is_viewport() && !inst_.is_baking() && !inst_.ddgi_active() &&
+      !has_opaque_ && !inst_.pipelines.deferred.is_empty() &&
+      inst_.volume.shadow_tag_mode() == 0 && !inst_.pipelines.has_raycast &&
+      inst_.debug_mode == eDebugMode::DEBUG_NONE &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && !BLI_getenv("EEVEE_NO_REUSE");
+  if (BLI_getenv("EEVEE_AUDIT") && inst_.sampling.sample_index() == 1) {
+    std::fprintf(stderr, "VSM reuse=%d opaque=%d transp=%d empty=%d vol=%d ray=%d\n",
+                 int(same_receivers),int(has_opaque_),int(has_transparent_),
+                 int(inst_.pipelines.deferred.is_empty()),int(inst_.volume.needs_shadow_tagging()),
+                 int(inst_.pipelines.has_raycast));
+  }
+  if (!omit && !same_receivers) {
+    inst_.shadows.render(view, extent, covered_by_bounds);
+  }
   inst_.volume_probes.set_view(view);
   inst_.sphere_probes.set_view(view);
 
@@ -800,6 +841,7 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
 
 void DeferredLayer::begin_sync()
 {
+  needs_amend_ = false;
   /* Make alpha hash scale sub-pixel so that it converges to a noise free image.
    * If there is motion, use pixel scale for stability. */
   bool alpha_hash_subpixel_scale = !inst_.is_viewport() || !inst_.velocity.camera_has_motion();
@@ -843,6 +885,10 @@ static int diffuse_shadow_filters(const Instance &inst)
   if (!(inst.settings().flag & SCE_EEVEE_SHADOW_ENABLED)) {
     return 0;
   }
+  if (inst.film.rr_direct() ||
+      (inst.is_hwrt_engine && hwrt::options().filter == hwrt::Options::Off)) {
+    return 0;
+  }
   const int flags = inst.settings().shadow_filter_flags;
   int filters = flags & (SCE_EEVEE_SHADOW_BILATERAL | SCE_EEVEE_SHADOW_ATROUS);
   /* Film accumulates static and offline samples. Only reuse shadow history in
@@ -862,11 +908,25 @@ bool DeferredLayer::do_split_direct_indirect_radiance(const Instance &inst)
 
 void DeferredLayer::end_sync(bool is_first_pass,
                              bool is_last_pass,
-                             bool next_layer_has_transmission)
+                             bool next_layer_has_transmission,
+                             gpu::PipelineWarmupBatch &warmup)
 {
   prepass_.end_sync();
 
   const bool has_any_closure = closure_bits_ != 0;
+  di_neighbors_ = 0;
+  di_temporal_ = false;
+  di_separate_ = false;
+  hwrt_transmit_ = inst_.is_hwrt_engine &&
+                   hwrt::options().extended_shadows(inst_.scene->hwrt.shadow_policy) &&
+                   hwrt::Options::flag("BLENDER_HWRT_TRANSMISSION", true) &&
+                   inst_.wants_hwrt_shadows() && inst_.lights.hwrt_shadow_count() > 0 &&
+                   inst_.rt_scene.shadow_queries_ready();
+  hwrt_amend_ = hwrt_transmit_ && inst_.rt_scene.shadow_coverage_complete() && needs_amend_ && inst_.lights.hwrt_map_count() == 0 &&
+                hwrt::Options::flag("BLENDER_HWRT_AMEND", true) &&
+                inst_.shaders.static_shader_get(HWRT_THICKNESS_AMEND) != nullptr;
+
+  di_bound_ = false;
   use_hwrt_gi_ = is_first_pass && this == &inst_.pipelines.deferred.opaque_layer_ &&
                  (closure_bits_ & CLOSURE_DIFFUSE) &&
                  inst_.wants_hwrt_gi() && inst_.rt_scene.is_valid();
@@ -949,10 +1009,15 @@ void DeferredLayer::end_sync(bool is_first_pass,
       pass.init();
 
       /* TODO(fclem): Could also skip if no material uses thickness from shadow. */
-      if (closure_bits_ & CLOSURE_TRANSMISSION) {
+      if ((closure_bits_ & CLOSURE_TRANSMISSION) && needs_amend_) {
         PassSimple::Sub &sub = pass.sub("Eval.ThicknessFromShadow");
-        gpu::Shader *amend_sh = inst_.shaders.static_shader_get(DEFERRED_THICKNESS_AMEND);
+        gpu::Shader *amend_sh = inst_.shaders.static_shader_get(
+            hwrt_amend_ ? HWRT_THICKNESS_AMEND : DEFERRED_THICKNESS_AMEND);
         sub.shader_set(amend_sh);
+        if (hwrt_amend_) {
+          inst_.rt_scene.bind_shadow_inputs(sub);
+          sub.bind_texture("u_header_tx", &inst_.gbuffer.header_tx);
+        }
         sub.bind_resources(inst_.lights);
         sub.bind_resources(inst_.shadows);
         sub.bind_resources(inst_.hiz_buffer.front);
@@ -976,7 +1041,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
         /* Use depth test to reject background pixels which have not been stencil cleared. */
         /* WORKAROUND: Avoid rasterizer discard by enabling stencil write, but the shaders actually
          * use no fragment output. */
-        sub.state_set(DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL | DRW_STATE_DEPTH_LESS);
+        const DRWState light_state = DRW_STATE_WRITE_STENCIL | DRW_STATE_STENCIL_EQUAL |
+                                     DRW_STATE_DEPTH_LESS;
+        sub.state_set(light_state);
         sub.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
         sub.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
         sub.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
@@ -984,6 +1051,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
         auto set_specialization_constants =
             [&](PassSimple::Sub &sub, gpu::Shader *sh, bool use_transmission) {
               sub.specialize_constant(sh, "render_pass_shadow_id", rbuf_data.shadow_id);
+              sub.specialize_constant(sh, "full_diffuse_world",
+                                      use_hwrt_gi_ && inst_.full_gi_environment() &&
+                                      !(inst_.scene->hwrt.gi_features & 16));
               sub.specialize_constant(sh, "use_split_indirect", use_split_indirect);
               sub.specialize_constant(sh, "use_lightprobe_eval", use_lightprobe_eval);
               sub.specialize_constant(sh, "use_transmission", use_transmission);
@@ -993,12 +1063,108 @@ void DeferredLayer::end_sync(bool is_first_pass,
         /* Submit the more costly ones first to avoid long tail in occupancy.
          * See page 78 of "SIGGRAPH 2023: Unreal Engine Substrate" by Hillaire & de Rousiers. */
 
-        const bool trace_shadows = is_first_pass && inst_.wants_hwrt_shadows() &&
+        const bool trace_shadows = (is_first_pass || hwrt_transmit_) && inst_.wants_hwrt_shadows() &&
                                    inst_.lights.hwrt_shadow_count() > 0 &&
                                    inst_.rt_scene.is_valid();
         const eShaderType light_type = trace_shadows ? HWRT_LIGHT_SINGLE : DEFERRED_LIGHT_SINGLE;
-        for (int i = min_ii(3, closure_count_) - 1; i >= 0; i--) {
-          gpu::Shader *sh = inst_.shaders.static_shader_get(eShaderType(light_type + i));
+        const int count = min_ii(3, closure_count_);
+        OfflineSchedule *schedule = offline_schedule(inst_);
+        const bool tiles = schedule && this == &inst_.pipelines.deferred.opaque_layer_ &&
+                           !trace_shadows && schedule->lighting(count);
+        const uint32_t variant = 1u << (count + 4 * int(use_transmission) + 8 * int(trace_shadows));
+        /* F12 uses the same static variants as the viewport. Queue them
+         * together instead of paying serial driver compilation at first draw. */
+        const bool warm = inst_.is_hwrt_engine && count > 1 &&
+                          !(warmed_light_variants_ & variant) &&
+                          GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+                          !BLI_getenv("BLENDER_HWRT_SERIAL_START");
+        for (int i = count - 1; i >= 0; i--) {
+          gpu::Shader *sh = tiles ? schedule->light[i] :
+                                    inst_.shaders.static_shader_get(eShaderType(light_type + i));
+          auto draw_light = [&](int key) {
+            if (tiles) {
+              if (schedule->tiled && (schedule->tile_classes & (1u << key))) {
+                sub.bind_ssbo("work_tiles", schedule->lists);
+                sub.draw_procedural_indirect(GPU_PRIM_TRIS, schedule->draws[key]);
+              }
+              else {
+                sub.bind_ssbo("work_tiles", schedule->fullscreen);
+                sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+              }
+            }
+            else {
+              sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+            }
+          };
+          int native_mode = 0;
+          if (trace_shadows) {
+            /* BLI_getenv reuses one static buffer on Windows. Parse before the next call. */
+            const char *proposal = BLI_getenv("BLENDER_HWRT_DI_PROPOSAL");
+            const int proposal_mode = proposal && STREQ(proposal, "uniform") ? 1 :
+                                      proposal && STREQ(proposal, "power") ? 2 : 3;
+            const bool modern_di = hwrt::options().stage >= 2;
+            /* Transmission has its own stencil draw with DI explicitly disabled.
+             * Its mere presence must not disable RIS on all opaque pixels. */
+            const bool native = is_first_pass && inst_.is_hwrt_engine && inst_.lights.di_active();
+            di_bound_ = true;
+            const char *neighbors = BLI_getenv("BLENDER_HWRT_DI_SPATIAL");
+            const int spatial = (modern_di && !neighbors) || (neighbors && STREQ(neighbors, "2")) ? 2 :
+                                neighbors && STREQ(neighbors, "4") ? 4 : 0;
+            const bool temporal = inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                                  (modern_di ? hwrt::Options::flag("BLENDER_HWRT_DI_TEMPORAL", true) :
+                                               BLI_getenv("BLENDER_HWRT_DI_TEMPORAL") != nullptr) &&
+                                  inst_.lights.di_local_count() > 0 && inst_.lights.di_local_count() <= 32;
+            const bool bypass = !modern_di && BLI_getenv("BLENDER_HWRT_DI_AUTO") && inst_.lights.di_local_count() <= 4;
+            if (native && !bypass && (modern_di || spatial || temporal) &&
+                inst_.shaders.static_shader_get(HWRT_DI_INITIAL) &&
+                inst_.shaders.static_shader_get(HWRT_DI_SPATIAL)) {
+              di_separate_ = true;
+              di_neighbors_ = spatial;
+              di_temporal_ = temporal;
+            }
+            const int mode = di_separate_ ? (modern_di ? 5 : 4) :
+                             (!native || bypass || modern_di) ? 0 : proposal_mode;
+            if (native && BLI_getenv("BLENDER_HWRT_DI_AUDIT")) {
+              std::fprintf(stderr, "NativeDIConfig mode=%d neighbors=%d temporal=%d bypass=%d\n",
+                           mode, di_neighbors_, int(di_temporal_), int(bypass));
+            }
+            native_mode = mode;
+            sub.specialize_constant(sh, "hwrt_native_di", mode);
+          }
+          if (warm) {
+            for (int t = 0; t <= int(use_transmission); ++t) {
+              auto constants = GPU_shader_get_default_constant_state(sh);
+              auto set = [&](const char *name, auto value) {
+                constants.set_value(GPU_shader_get_constant(sh, name), value);
+              };
+              set("render_pass_shadow_id", int(rbuf_data.shadow_id));
+              set("full_diffuse_world", use_hwrt_gi_ && inst_.full_gi_environment() &&
+                                      !(inst_.scene->hwrt.gi_features & 16));
+              set("use_split_indirect", use_split_indirect);
+              set("use_lightprobe_eval", use_lightprobe_eval);
+              set("use_transmission", bool(t));
+              set("shadow_ray_count", int(shadow_scene.ray_count));
+              set("shadow_ray_step_count", int(shadow_scene.step_count));
+              if (trace_shadows) {
+                set("hwrt_native_di", t ? 0 : native_mode);
+              }
+              gpu::shader::PipelineState state{};
+              state.primitive(GPU_PRIM_TRIS)
+                  .state(draw::to_write_mask(light_state),
+                         draw::to_blend(light_state),
+                         draw::to_face_cull_test(light_state),
+                         draw::to_depth_test(light_state),
+                         draw::to_stencil_test(light_state),
+                         draw::to_stencil_op(light_state),
+                         draw::to_provoking_vertex(light_state))
+                  .viewports(1)
+                  .depth_format(gpu::TextureTargetFormat::SFLOAT_32_DEPTH_UINT_8)
+                  .stencil_format(gpu::TextureTargetFormat::SFLOAT_32_DEPTH_UINT_8)
+                  .color_format(gpu::TextureTargetFormat::SFLOAT_16_16_16_16);
+              state.specialization_constants_.extend(constants.values);
+              warmup.jobs.append({sh, std::move(state)});
+            }
+          }
           set_specialization_constants(sub, sh, false);
           sub.shader_set(sh);
           sub.bind_image("direct_radiance_imgs", &direct_radiance_txs_);
@@ -1015,20 +1181,30 @@ void DeferredLayer::end_sync(bool is_first_pass,
           sub.bind_resources(inst_.volume_probes);
           if (trace_shadows) {
             inst_.rt_scene.bind_shadow_inputs(sub);
+            sub.bind_texture("di_result_tx", &di_result_);
+            sub.bind_texture("u_shadow_tx", &penumbra_tx_);
+            sub.push_constant("hwrt_di_seed", inst_.sampling.rng_pointer(SAMPLING_RAYTRACE_X));
             sub.push_constant("hwrt_shadow_samples", inst_.scene->hwrt.shadow_samples);
+            sub.push_constant("u_transmit", hwrt_transmit_);
           }
           uint8_t compare_mask = uint8_t(StencilBits::CLOSURE_COUNT_0) |
                                  uint8_t(StencilBits::CLOSURE_COUNT_1) |
                                  uint8_t(StencilBits::TRANSMISSION);
           sub.state_stencil(0x0u, i + 1, compare_mask);
-          sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+          draw_light(i);
           if (use_transmission) {
             /* Separate pass for transmission BSDF as their evaluation is quite costly. */
+            if (trace_shadows) {
+              sub.specialize_constant(sh, "hwrt_native_di", 0);
+            }
             set_specialization_constants(sub, sh, true);
             sub.shader_set(sh);
             sub.state_stencil(0x0u, (i + 1) | uint8_t(StencilBits::TRANSMISSION), compare_mask);
-            sub.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+            draw_light(i + 3);
           }
+        }
+        if (warm) {
+          warmed_light_variants_ |= variant;
         }
       }
     }
@@ -1050,6 +1226,7 @@ void DeferredLayer::end_sync(bool is_first_pass,
                                (rbuf_data.specular_light_id != -1) ||
                                    (rbuf_data.specular_color_id != -1));
       pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
+      pass.specialize_constant(sh, "track_invalid_light", inst_.track_invalid_light);
       pass.specialize_constant(
           sh, "use_fast_gi", use_raytracing_ && inst_.raytracing.use_fast_gi());
       pass.specialize_constant(sh, "use_raytracing", use_raytracing_);
@@ -1069,11 +1246,15 @@ void DeferredLayer::end_sync(bool is_first_pass,
       pass.specialize_constant(sh,
                                "render_passes_denoising_specular_albedo_enabled",
                                rbuf_data.denoising_specular_albedo_id != -1);
+      /* Do not change user-requested denoising passes for offline compositing. */
+      const bool rr_guides = inst_.film.rr_direct();
+      pass.specialize_constant(sh, "rr_guides", rr_guides);
       pass.specialize_constant(sh,
                                "use_albedo_roughness_weighting",
-                               (inst_.view_layer->eevee.denoising_pass_flags &
-                                EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
+                               !rr_guides && (inst_.view_layer->eevee.denoising_pass_flags &
+                                             EEVEE_DENOISING_PASS_USE_ALBEDO_ROUGHNESS_WEIGHTING) != 0);
       pass.shader_set(sh);
+      pass.bind_ssbo("invalid_light_buf", inst_.invalid_light_buf);
       /* Use stencil test to reject pixels not written by this layer. */
       DRWState combine_state = DRW_STATE_WRITE_COLOR | DRW_STATE_STENCIL_NEQUAL;
       if (use_hwrt_gi_) {
@@ -1132,6 +1313,7 @@ PassMain::Sub *DeferredLayer::material_add(blender::Material *blender_mat, GPUMa
   /* Set stencil for some deferred specialized shaders. */
   uint8_t material_stencil_bits = 0u;
   if (blender_mat->blend_flag & MA_BL_THICKNESS_FROM_SHADOW) {
+    needs_amend_ = true;
     material_stencil_bits |= uint8_t(StencilBits::THICKNESS_FROM_SHADOW);
   }
   /* We use this opportunity to clear the stencil bits. The undefined areas are discarded using the
@@ -1284,11 +1466,12 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   }
   const bool diffuse = !is_refraction_layer && closure_count_ > 0 &&
                        (closure_bits_ & CLOSURE_DIFFUSE);
-  const int filters = diffuse ? diffuse_shadow_filters(inst_) : 0;
+  int filters = diffuse ? diffuse_shadow_filters(inst_) : 0;
   if (!(filters & SCE_EEVEE_SHADOW_TEMPORAL)) {
     rt_buffer.shadow_history.release();
   }
   if (closure_count_ == 0) {
+    rt_buffer.reconstruction.release();
     return radiance_behind_tx;
   }
 
@@ -1308,8 +1491,16 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   GPU_framebuffer_bind(prepass_fb);
   /* Clear stencil buffer so that prepass can tag it. Then draw a full-screen triangle that will
    * clear AOVs for all the pixels touched by this layer. */
-  GPU_framebuffer_clear_stencil(prepass_fb, 0xFFu);
-  prepass_.render(render_view, rb.depth_tx, true);
+  const bool restored = !is_refraction_layer && inst_.film.raster_repeat();
+  if (restored) {
+    inst_.film.raster_surface(true);
+  }
+  else {
+    GPU_framebuffer_clear_stencil(prepass_fb, 0xFFu);
+    offline_mark(inst_, "Prepass");
+    prepass_.render(render_view, rb.depth_tx, true);
+  }
+  inst_.film.raster_clock("prepass");
   if (!clear_aovs_ps_.is_empty()) {
     inst_.manager->submit(clear_aovs_ps_);
   }
@@ -1322,10 +1513,13 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   inst_.sphere_probes.set_view(render_view);
   /* Keep VSM for thickness, transmission, node light queries, linked lights and
    * candidate-level opacity fallback. Transparent bounds and volume tagging stay live. */
-  const bool skip_primary = !is_refraction_layer && inst_.wants_hwrt_shadows() &&
+  const bool fragments = inst_.is_hwrt_engine && inst_.rt_scene.fragment_complete();
+  const bool ray_layer = hwrt_transmit_ && (!needs_amend_ || hwrt_amend_ ||
+                                            !(closure_bits_ & CLOSURE_TRANSMISSION));
+  const bool skip_primary = (!is_refraction_layer || ray_layer) && inst_.wants_hwrt_shadows() &&
                             !BLI_getenv("BLENDER_HWRT_REFERENCE_VSM") &&
                             inst_.lights.hwrt_shadow_count() > 0 &&
-                            !(closure_bits_ & CLOSURE_SHADER_TO_RGBA) &&
+                            (fragments || !(closure_bits_ & CLOSURE_SHADER_TO_RGBA)) &&
                             inst_.rt_scene.shadow_coverage_complete();
   if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
     std::fprintf(stderr,
@@ -1336,19 +1530,71 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   }
   const bool map_refraction = is_refraction_layer && inst_.wants_hwrt_shadows() &&
                               inst_.lights.hwrt_shadow_count() > 0 &&
-                              !(closure_bits_ & CLOSURE_SHADER_TO_RGBA) &&
+                              (fragments || !(closure_bits_ & CLOSURE_SHADER_TO_RGBA)) &&
                               inst_.rt_scene.shadow_coverage_complete() &&
                               !BLI_getenv("BLENDER_HWRT_REFERENCE_VSM");
   const bool map_transmission = map_refraction ||
                                 (skip_primary && (closure_bits_ & CLOSURE_TRANSMISSION));
-  if (!map_transmission) {
+  bool no_maps = false;
+  const auto policy = inst_.is_hwrt_engine ?
+                          hwrt::options().map_policy(inst_.scene->hwrt.shadow_policy) :
+                          hwrt::Options::Legacy;
+  if (inst_.is_hwrt_engine && (policy != hwrt::Options::Legacy || hwrt::options().stats)) {
+    const bool empty = hwrt::options().extended_shadows(inst_.scene->hwrt.shadow_policy) &&
+                       inst_.lights.no_light_sources() &&
+                       !inst_.is_baking() && inst_.debug_mode == eDebugMode::DEBUG_NONE &&
+                       hwrt::options().direct != hwrt::Options::VSM &&
+                       !BLI_getenv("BLENDER_HWRT_REFERENCE_VSM");
+    const uint reasons = empty ? 0u : uint(!skip_primary || !inst_.rt_scene.is_valid()) |
+                         (uint(inst_.lights.hwrt_map_count() > 0) << 1u) |
+                         (uint((map_transmission || is_refraction_layer) && !ray_layer) << 2u) |
+                         (uint(!fragments && inst_.pipelines.forward.has_receivers()) << 3u) |
+                         (uint(inst_.shadows.has_offset_requests() || (!fragments && inst_.shadows.has_box_requests())) << 4u) |
+                         (uint(inst_.volume.needs_shadow_tagging()) << 5u) |
+                         (uint(inst_.debug_mode != eDebugMode::DEBUG_NONE || inst_.is_baking()) << 6u) |
+                         (uint(!fragments && bool(closure_bits_ & CLOSURE_SHADER_TO_RGBA)) << 7u);
+    no_maps = reasons == 0 && policy == hwrt::Options::Eligible;
+    if (hwrt::options().stats) {
+      std::fprintf(stderr,
+                   "HWRTRoute layer=%d traced=%d maps=%d demand=%u skip=%d sample=%d\n",
+                   int(is_refraction_layer), inst_.lights.hwrt_shadow_count(),
+                   inst_.lights.hwrt_map_count(), reasons, int(no_maps),
+                   int(inst_.sampling.sample_index()));
+      std::fprintf(stderr,
+                   "EEVEE_RT_ROUTE requested=%d policy=%d override=%d extended=%d "
+                   "skip_primary_maps=%d tlas=%d coverage=%d fragments=%d transmission=%d "
+                   "query_ready=%d volume=%d offset=%d boxes=%d node=%d debug=%d decision=%s\n",
+                   inst_.scene->hwrt.shadow_policy, int(policy), int(hwrt::options().maps_override),
+                   int(hwrt::options().extended_shadows(inst_.scene->hwrt.shadow_policy)),
+                   int(skip_primary), int(inst_.rt_scene.is_valid()),
+                   int(inst_.rt_scene.shadow_coverage_complete()), int(fragments),
+                   int(hwrt_transmit_), int(inst_.rt_scene.shadow_queries_ready()),
+                   int(inst_.volume.needs_shadow_tagging()),
+                   int(inst_.shadows.has_offset_requests()), int(inst_.shadows.has_box_requests()),
+                   int(bool(closure_bits_ & CLOSURE_SHADER_TO_RGBA)),
+                   int(inst_.debug_mode != eDebugMode::DEBUG_NONE || inst_.is_baking()),
+                   no_maps ? "skip" : map_transmission ? "defer" : "render");
+    }
+  }
+  if (no_maps) {
+    inst_.shadows.skip_hwrt_view();
+  }
+  else if (!map_transmission) {
     inst_.shadows.render(render_view, extent, skip_primary);
   }
 
-  inst_.gbuffer.bind(gbuffer_fb);
-  inst_.manager->submit(gbuffer_ps_, render_view);
+  inst_.film.raster_clock("hiz_shadow");
+  if (!restored) {
+    inst_.gbuffer.bind(gbuffer_fb);
+    offline_mark(inst_, "GBuffer");
+    inst_.manager->submit(gbuffer_ps_, render_view);
+    if (!is_refraction_layer && inst_.film.raster_active()) {
+      inst_.film.raster_surface(false);
+    }
+  }
+  inst_.film.raster_clock("gbuffer");
 
-  if (map_transmission) {
+  if (map_transmission && !no_maps) {
     /* Plain deferred materials produce their G-buffer without consulting VSM. Wait for
      * the header, then service only those pixels that actually need transmission. */
     GPU_framebuffer_bind(prepass_fb);
@@ -1356,47 +1602,288 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     inst_.shadows.render(render_view, extent, skip_primary, inst_.gbuffer.header_tx);
   }
 
-  /* Update hardware RT SSS thickness and VBAO after G-Buffer & Hi-Z are ready. */
-  if (closure_bits_ & CLOSURE_SSS) {
-    inst_.rt_thickness.render(render_view, extent, is_refraction_layer);
+  const bool di_reservoir = !is_refraction_layer && hwrt::options().stage >= 2 && di_separate_;
+  if (di_reservoir) {
+    filters = 0;
+    rt_buffer.shadow_history.release();
   }
+  auto &reconstruction = rt_buffer.reconstruction;
+  if (di_bound_) {
+    penumbra_tx_ = inst_.rt_scene.shadow_fallback();
+  }
+  if (!is_refraction_layer && inst_.is_hwrt_engine) {
+    const bool can_filter = inst_.wants_hwrt_shadows() && inst_.rt_scene.shadow_coverage_complete() &&
+                            inst_.lights.hwrt_shadow_count() > 0 && !inst_.camera.is_panoramic();
+    rt_mark(inst_, "RT.Guides");
+    reconstruction.begin(inst_, render_view, extent, use_hwrt_gi_,
+                         can_filter ? inst_.lights.soft_count() : 0, di_reservoir);
+    if (di_bound_) {
+      rt_mark(inst_, "RT.Penumbra");
+      penumbra_tx_ = reconstruction.shadows(inst_, render_view);
+      if (penumbra_tx_) {
+        /* Keep hard boundaries and specular highlights unfiltered. Never
+         * denoise the same direct-light signal again after the BRDF. */
+        filters = 0;
+        rt_buffer.shadow_history.release();
+      }
+      else {
+        penumbra_tx_ = inst_.rt_scene.shadow_fallback();
+      }
+    }
+  }
+
+  /* Update hardware RT SSS thickness and VBAO after G-Buffer & Hi-Z are ready. */
+  if (inst_.rt_thickness && (closure_bits_ & CLOSURE_SSS)) {
+    inst_.rt_thickness->render(render_view, extent, is_refraction_layer);
+  }
+  offline_mark(inst_, "VBAO");
   inst_.vbao.render(
       render_view, extent, use_raytracing_ && inst_.raytracing.use_fast_gi(), inst_.ddgi_active());
 
-  /* Only three layers of closures are ever written,. */
+  const bool direct_display = di_reservoir && reconstruction.direct_active;
   direct_radiance_txs_.acquire_2d_array(extent,
-                                        filters ? 6 : min_ii(closure_count_, 3),
+                                        direct_display ? 5 : filters ? 6 : min_ii(closure_count_, 3),
                                         gpu::TextureFormat::DEFERRED_RADIANCE_FORMAT,
                                         usage_rw);
-  if (filters) {
-    /* Zero metadata marks untouched pixels, including sky and non-diffuse closures. */
-    direct_radiance_txs_.clear(uint4(0u));
+  if (filters || direct_display) {
+    /* Light evaluation overwrites the active lobes. Both shadow and DI filters
+     * reject a zero owner before reading the payload, including neighbor taps.
+     * Leave inactive radiance alone, just invalidate the last (owner) layer. */
+    if (inst_.is_hwrt_engine && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+        hwrt::Options::flag("BLENDER_HWRT_OWNER_CLEAR", true))
+    {
+      direct_radiance_txs_.ensure_layer_views();
+      const uint4 zero(0u);
+      GPU_texture_clear(
+          direct_radiance_txs_.layer_view(direct_display ? 4 : 5), GPU_DATA_UINT, &zero[0]);
+    }
+    else {
+      direct_radiance_txs_.clear(uint4(0u));
+    }
   }
-  direct_radiance_txs_.ensure_layer_views();
 
+  auto trace_reflections = [&]() {
+    if (inst_.is_hwrt_engine) { inst_.film.raster_clock("gi"); }
+    if (use_raytracing_) {
+      if (raster_held_) {
+        return;
+      }
+      if (!is_refraction_layer && inst_.film.raster_active()) {
+        inst_.film.raster_trace_count();
+      }
+      if (!is_refraction_layer && (inst_.film.raster_fast() || inst_.film.raster_group_rays())) {
+        inst_.film.raster_seed(render_view, rt_buffer, extent);
+      }
+      offline_mark(inst_, "Raytrace");
+      indirect_result_ = inst_.raytracing.render(
+          rt_buffer, radiance_behind_tx, closure_bits_, render_view, use_hwrt_gi_);
+    }
+  };
   if (use_hwrt_gi_) {
-    hwrt_gi_result_ = rt_buffer.diffuse_history.render(inst_, render_view, extent);
-  }
-  if (use_raytracing_) {
-    indirect_result_ = inst_.raytracing.render(
-        rt_buffer, radiance_behind_tx, closure_bits_, render_view, use_hwrt_gi_);
-  }
-  else if (use_split_radiance_) {
-    indirect_result_ = inst_.raytracing.alloc_only(rt_buffer);
+    hwrt_gi_result_ = rt_buffer.diffuse_history.render(
+        inst_, render_view, extent, reconstruction, trace_reflections);
   }
   else {
+    trace_reflections();
+  }
+  if (inst_.is_hwrt_engine) { inst_.film.raster_clock("indirect"); }
+  if (inst_.is_hwrt_engine && hwrt::options().stats) {
+    const bool tracing = use_raytracing_ && !raster_held_;
+    const bool wanted = inst_.wants_hwrt_gi();
+    const char *gi = use_hwrt_gi_ ? (hwrt_gi_result_ ? "rt" : "no_result") :
+                     !wanted ? "disabled" : is_refraction_layer ? "layer" :
+                     !(closure_bits_ & CLOSURE_DIFFUSE) ? "no_diffuse" :
+                     !inst_.rt_scene.is_valid() ? "no_scene" : "not_primary";
+    std::fprintf(stderr,
+                 "EEVEE_RT_LAYER layer=%d sample=%d closures=%d trace=%d held=%d "
+                 "reflection=%d refraction=%d diffuse=%d gi=%s fast_gi=%d "
+                 "transmission_shadow=%d thickness_rt=%d\n",
+                 int(is_refraction_layer), int(inst_.sampling.sample_index()), closure_count_,
+                 int(tracing), int(raster_held_), int(bool(closure_bits_ & CLOSURE_REFLECTION)),
+                 int(bool(closure_bits_ & CLOSURE_REFRACTION)), int(bool(closure_bits_ & CLOSURE_DIFFUSE)),
+                 gi, int(tracing && inst_.raytracing.use_fast_gi()), int(hwrt_transmit_),
+                 int(hwrt_amend_));
+  }
+  if (!use_raytracing_ && use_split_radiance_) {
+    indirect_result_ = inst_.raytracing.alloc_only(rt_buffer);
+  }
+  else if (!use_raytracing_) {
     indirect_result_ = inst_.raytracing.alloc_dummy(rt_buffer);
   }
 
+  /* The subsurface pass writes back into closure zero. Restore the raw
+   * indirect input, never filter a previous sample's diffusion twice. */
+  if (!is_refraction_layer && use_raytracing_ && inst_.film.raster_group_rays() &&
+      (closure_bits_ & CLOSURE_SSS))
+  {
+    gpu::Texture *input = indirect_result_.closures[0];
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    if (raster_held_) {
+      GPU_texture_copy(input, raster_sss_input_);
+    }
+    else {
+      raster_sss_input_.ensure_2d(GPU_texture_format(input),
+                                  int2(GPU_texture_width(input), GPU_texture_height(input)));
+      GPU_texture_copy(raster_sss_input_, input);
+    }
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  }
+  auto &history = rt_buffer.direct_history;
+  if (!is_refraction_layer && !di_temporal_ && history.valid) {
+    history.valid = false;
+    history.frames[0].free();
+    history.frames[1].free();
+  }
+  if (di_bound_) {
+    constexpr auto format = gpu::TextureFormat::UINT_32_32_32_32;
+    constexpr auto usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+    const bool separate = di_separate_;
+    di_result_.acquire_2d(separate ? extent : int2(1), format, usage);
+    if (separate) {
+      const int index = history.index;
+      const int2 dims = di_temporal_ ? extent : int2(1);
+      const bool resized = history.frames[index].ensure_2d(format, dims, usage);
+      const bool changed = history.frames[1 - index].ensure_2d(format, dims, usage);
+      const int frame = inst_.scene->r.cfra;
+      const Object *camera = inst_.camera_orig_object ? inst_.camera_orig_object : inst_.scene->camera;
+      const bool reuse = di_temporal_ && history.valid && !resized && !changed &&
+                         (hwrt::options().stage < 2 || (reconstruction.active && reconstruction.reuse)) &&
+                         history.camera == camera && history.ids == inst_.lights.di_ids() &&
+                         history.geometry == inst_.rt_scene.surface_version() &&
+                         history.lighting == inst_.rt_scene.radiance_version() &&
+                         (frame == history.frame || frame == history.frame + 1) &&
+                         !inst_.camera.camera_changed() && !inst_.camera.overscan_changed() &&
+                         !inst_.velocity.camera_changed_projection() && !inst_.is_transforming &&
+                         inst_.film.get_data().use_history;
+      TextureFromPool initial("HWRT.DI.Initial");
+      initial.acquire_2d(extent, format, usage);
+      GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+      for (bool spatial : {false, true}) {
+        PassSimple pass(spatial ? "HWRT.DI.Spatial" : "HWRT.DI.Initial");
+        pass.init();
+        pass.state_set(DRW_STATE_NO_DRAW);
+        pass.shader_set(inst_.shaders.static_shader_get(spatial ? HWRT_DI_SPATIAL : HWRT_DI_INITIAL));
+        pass.bind_resources(inst_.lights);
+        pass.bind_resources(inst_.hiz_buffer.front);
+        pass.push_constant("di_seed", inst_.sampling.rng_get(SAMPLING_RAYTRACE_X));
+        if (spatial) {
+          pass.bind_resources(inst_.gbuffer);
+          pass.bind_texture("di_init_tx", &initial);
+          inst_.rt_scene.bind_shadow_inputs(pass);
+          pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+          pass.push_constant("di_shift", inst_.sampling.rng_3d_get(SAMPLING_SHADOW_U));
+          pass.push_constant("di_rays", std::clamp(int(inst_.scene->hwrt.shadow_samples), 1, 64));
+          pass.bind_image("di_spatial_img", &di_result_);
+          pass.push_constant("neighbors", di_neighbors_);
+        }
+        else {
+          pass.bind_resources(inst_.gbuffer);
+          inst_.lights.bind_di_keys(pass);
+          pass.bind_texture("di_prev_tx", &history.frames[index]);
+          pass.bind_image("di_next_img", &history.frames[1 - index]);
+          pass.push_constant("prev_vp", history.vp);
+          pass.push_constant("prev_depth", history.depth);
+          pass.push_constant("di_auto", hwrt::options().stage < 2 && BLI_getenv("BLENDER_HWRT_DI_AUTO") != nullptr);
+          pass.push_constant("history_mode", !di_temporal_ ? 0 : reuse ? 2 : 1);
+          pass.bind_image("di_init_img", &initial);
+        }
+        pass.dispatch(int3(math::divide_ceil(extent, int2(8)), 1));
+        pass.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+        inst_.manager->submit(pass, render_view);
+      }
+      if (BLI_getenv("BLENDER_HWRT_DI_AUDIT")) {
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+        const int n = extent.x * extent.y;
+        Array<uint4> records(n);
+        GPU_texture_read(di_result_, GPU_DATA_UINT, 0, records.data());
+        int invalid = 0;
+        int lit = 0;
+        for (const uint4 &result : records) {
+          if (hwrt::options().stage >= 2) {
+            invalid += result.w == 0u && (result.x || result.y || result.z);
+            lit += result.x || result.y || result.z;
+          }
+          else if (result.y) {
+            const float w = int_as_float(result.y);
+            invalid += result.x >= uint(inst_.lights.di_local_count()) || !std::isfinite(w) ||
+                       w <= 0.0f;
+          }
+        }
+        std::fprintf(stderr, "HWRTDIResult invalid=%d lit=%d size=%d\n", invalid, lit, n);
+        GPU_texture_read(initial, GPU_DATA_UINT, 0, records.data());
+        int accepted = 0;
+        int selected = 0;
+        for (const uint4 &entry : records) {
+          accepted += int(entry.x >> 31);
+          selected += int(entry.y != 0u);
+        }
+        std::fprintf(stderr, "NativeDILoad selected=%d total=%d\n", selected, n);
+        std::fprintf(stderr, "NativeDIHistory frame=%d enabled=%d reuse=%d accepted=%d neighbors=%d\n",
+                     frame, int(di_temporal_), int(reuse), accepted, di_neighbors_);
+      }
+      history.valid = di_temporal_;
+      history.frame = frame;
+      history.camera = camera;
+      history.ids = inst_.lights.di_ids();
+      history.geometry = inst_.rt_scene.surface_version();
+      history.lighting = inst_.rt_scene.radiance_version();
+      history.vp = render_view.persmat();
+      const float4x4 &m = render_view.viewmat();
+      history.depth = -float4(m[0][2], m[1][2], m[2][2], m[3][2]);
+      history.index = 1 - index;
+      initial.release();
+    }
+  }
   GPU_framebuffer_bind(combined_fb);
+  if (inst_.is_hwrt_engine) { inst_.film.raster_clock("before_light"); }
+  if (auto *schedule = offline_schedule(inst_);
+      schedule && schedule->tiled && this == &inst_.pipelines.deferred.opaque_layer_)
+  {
+    schedule->mark("Light.Classify", true);
+    schedule->build_lists(inst_.gbuffer.header_tx);
+    GPU_framebuffer_bind(combined_fb);
+  }
+  auto *timer = offline_schedule(inst_);
+  const bool measured = timer && this == &inst_.pipelines.deferred.opaque_layer_;
+  if (timer) {
+    timer->mark(measured ? (timer->tiled ? "Light.Tile" : "Light.Full") : "Refraction", measured);
+  }
+  rt_mark(inst_, is_refraction_layer ? "RT.RefractedLight" : "RT.DirectLight");
   inst_.manager->submit(eval_light_ps_, render_view);
+  if (timer) {
+    timer->mark("AfterLight", measured);
+  }
+  inst_.film.raster_clock("light");
+  if (di_reservoir && BLI_getenv("BLENDER_HWRT_TEST_FENCES")) {
+    GPU_finish();
+    std::fprintf(stderr, "HWRTFence opaque=1\n");
+  }
+  if (di_bound_) {
+    di_result_.release();
+  }
+  if (direct_display) {
+    rt_mark(inst_, "RT.FilterDirect");
+    reconstruction.filter_direct(inst_, render_view, direct_radiance_txs_);
+    if (BLI_getenv("BLENDER_HWRT_TEST_FENCES")) {
+      GPU_finish();
+      std::fprintf(stderr, "HWRTFence direct=1\n");
+    }
+  }
   if (filters) {
+    rt_mark(inst_, "RT.FilterShadow");
     filter_diffuse_shadows(inst_, render_view, extent, direct_radiance_txs_,
                            rt_buffer.shadow_history, filters);
   }
 
+  if (inst_.is_hwrt_engine) {
+    inst_.film.raster_clock("shadow_filter");
+  }
+  offline_mark(inst_, "SSS");
   inst_.subsurface.render(
       direct_radiance_txs_, indirect_result_.closures[0], closure_bits_, render_view);
+  if (inst_.is_hwrt_engine && (closure_bits_ & CLOSURE_SSS)) {
+    inst_.film.raster_clock("subsurface");
+  }
 
   radiance_feedback_tx_ = rt_buffer.feedback_ensure(!use_feedback_output_, extent);
 
@@ -1409,6 +1896,7 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   }
 
   GPU_framebuffer_bind(combined_fb);
+  offline_mark(inst_, "Combine");
   inst_.manager->submit(combine_ps_, render_view);
 
   if (use_feedback_output_ && !modify_radiance) {
@@ -1416,11 +1904,21 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     GPU_texture_copy(radiance_feedback_tx_, rb.combined_tx);
   }
 
-  indirect_result_.release();
+  raster_held_ = !is_refraction_layer && use_raytracing_ && inst_.film.raster_group_rays() &&
+                 inst_.film.raster_hold();
+  if (!raster_held_) {
+    indirect_result_.release();
+  }
   direct_radiance_txs_.release();
+
+  reconstruction.finish(inst_, render_view);
+  if (!is_refraction_layer && inst_.is_hwrt_engine && inst_.rt_scene.is_valid()) {
+    inst_.lights.publish_direct_view();
+  }
 
   inst_.pipelines.deferred.debug_draw(render_view, combined_fb);
 
+  inst_.film.raster_clock("combine");
   return use_feedback_output_ ? radiance_feedback_tx_ : nullptr;
 }
 
@@ -1442,8 +1940,13 @@ void DeferredPipeline::end_sync()
 {
   Instance &inst = opaque_layer_.inst_;
 
-  opaque_layer_.end_sync(true, refraction_layer_.is_empty(), refraction_layer_.has_transmission());
-  refraction_layer_.end_sync(opaque_layer_.is_empty(), true, false);
+  gpu::PipelineWarmupBatch batch;
+  opaque_layer_.end_sync(
+      true, refraction_layer_.is_empty(), refraction_layer_.has_transmission(), batch);
+  refraction_layer_.end_sync(opaque_layer_.is_empty(), true, false, batch);
+  if (!batch.jobs.is_empty()) {
+    gpu::warm_graphics_pipelines(batch.jobs);
+  }
 
   inst.pipelines.data.gbuffer_additional_data_layer_id = this->normal_layer_count() - 1;
 

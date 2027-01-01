@@ -57,7 +57,9 @@ struct [[host_shared]] VolumesInfoData {
   /* Amount of history to blend during the scatter phase. */
   float history_opacity;
 
-  float _pad1;
+  /* Bit 0 validates medium history. Bit 1 skips exact vacuum and stabilizes
+   * the small optical-depth limit. */
+  int validate_history;
 };
 
 #ifndef GPU_SHADER

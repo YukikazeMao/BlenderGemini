@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "draw_model.bsl.hh"
+#include "eevee_hwrt_shadow_lib.bsl.hh"
 #include "eevee_gbuffer_types.bsl.hh"
 #include "eevee_hiz.bsl.hh"
 #include "eevee_light_data.bsl.hh"
@@ -85,7 +87,7 @@ struct FromShadowEvalCtx {
 
 namespace eevee {
 template void light::foreach_visible<thickness::FromShadowEvalCtx, ShadowRenderData>(
-    const LightRenderData &, float2, float, thickness::FromShadowEvalCtx &, ShadowRenderData &);
+    const LightRenderData &, float2, float, uint, thickness::FromShadowEvalCtx &, ShadowRenderData &);
 }  // namespace eevee
 
 namespace eevee {
@@ -149,7 +151,7 @@ void amend_frag([[resource_table]] ThicknessAmend &srt,
       .pcf_random = random::pcg_4d(float4(frag_co.xyz, sampling.rng_1D_get(SAMPLING_SHADOW_X))).xy,
   };
 
-  light::foreach_visible(lrd, frag_co.xy, vPz, ctx, srd);
+  light::foreach_visible(lrd, frag_co.xy, vPz, 0u, ctx, srd);
 
   /* The apparent thickness of an object behind its surface considering all shadow maps
    * available. If no shadow-map has a record of the other side of the surface, do not amend
@@ -165,6 +167,107 @@ void amend_frag([[resource_table]] ThicknessAmend &srt,
     imageStore(srt.gbuf_normal_img, int3(texel, int(data_layer)), float4(data_packed, 0.0f, 0.0f));
   }
 }
+
+
+/* A closest accepted exit from the receiver itself, never a foreground
+ * occluder. An open mesh or an entering hit returns the authored thickness. */
+struct UThickness {
+  [[resource_table]] hwrt::ShadowQuery query;
+  [[sampler(GBUF_HEADER_TEX_SLOT)]] usampler2DArray u_header_tx;
+  [[image(0, read_write, UNORM_16_16)]] image2DArray gbuf_normal_img;
+
+  float exit_distance(uint receiver, float3 P, float3 Ng, float3 L, float bound, uint link) const
+  {
+    if (receiver == 0u || dot(Ng, L) >= -0.001f) {
+      return -1.0f;
+    }
+    float bias = min(0.001f * bound, max(1.0e-5f, reduce_max(abs(P)) * 1.5e-6f));
+    rayQuery ray;
+    rayQueryInitialize(ray, query.shadow_as, gpu_RayFlagsNoOpaque, 0x02u,
+                       P + bias * L, 0.0f, L, bound);
+    while (rayQueryProceed(ray)) {
+      if (rayQueryGetIntersectionType(ray, false) != gpu_RayQueryCandidateIntersectionTriangle) {
+        continue;
+      }
+      uint id = rayQueryGetIntersectionInstanceId(ray, false);
+      uint draw_index = floatBitsToUint(query.shadow_coverage[id * 2u + 1u].x);
+      if (receiver != draw_index || !query.linked(id, link)) {
+        continue;
+      }
+      float d = rayQueryGetIntersectionT(ray, false);
+      if (d < bias && rayQueryGetIntersectionFrontFace(ray, false)) {
+        continue;
+      }
+      rayQueryConfirmIntersection(ray);
+    }
+    if (rayQueryGetIntersectionType(ray, true) == gpu_RayQueryCommittedIntersectionNone ||
+        rayQueryGetIntersectionFrontFace(ray, true)) {
+      return -1.0f;
+    }
+    return rayQueryGetIntersectionT(ray, true) + bias;
+  }
+};
+
+[[fragment]] [[early_fragment_tests]]
+void u_thickness_frag([[resource_table]] UThickness &srt,
+                      [[resource_table]] const draw::View &views,
+                      [[resource_table]] const LightRenderData &lrd,
+                      [[resource_table]] const Uniform &uni,
+                      [[resource_table]] const HiZ &hiz,
+                      [[resource_table]] const draw::Infos &infos,
+                      [[in]] const VertOut &v_out,
+                      [[frag_coord]] const float4 frag_co)
+{
+  int2 p = int2(frag_co.xy);
+  ::gbuffer::Header header = ::gbuffer::Header::from_data(texelFetch(srt.u_header_tx, int3(p, 0), 0).x);
+  if (!header.use_object_id()) {
+    return;
+  }
+  uint receiver = texelFetch(srt.u_header_tx, int3(p, 1), 0).x;
+  if (receiver == 0u) {
+    return;
+  }
+  uchar set_id = uchar(receiver_light_set_get(infos.get(receiver)));
+  int layer = int(uni.pipeline_buf.gbuffer_additional_data_layer_id);
+  float2 layer_data = imageLoad(srt.gbuf_normal_img, int3(p, layer)).xy;
+  Thickness t = ::gbuffer::thickness_unpack(layer_data.x);
+  if (t.value() <= 0.0f) {
+    return;
+  }
+  const ViewMatrices view = views.get(0);
+  float3 P = view.point_screen_to_world(float3(v_out.uv, texelFetch(hiz.hiz_tx, p, 0).x));
+  float3 normal = ::gbuffer::normal_unpack(imageLoad(srt.gbuf_normal_img, int3(p, 0)).rg);
+  float3 Ng = header.geometry_normal(normal);
+  float vPz = dot(view.forward(), P - view.position());
+  float sum = 0.0f;
+  float norm = 0.0f;
+  light::VisibleLightIterator it;
+  it.init(lrd, frag_co.xy, vPz, uint(set_id));
+  while (it.next(lrd)) {
+    LightData lamp = lrd.light_buf[it.index_get()];
+    if ((lamp.flags & LIGHT_HWRT_SHADOW) == 0 ||
+        !light::light_linking_affects_receiver(lamp.light_set_membership, set_id)) {
+      continue;
+    }
+    bool sun = it.is_directional();
+    LightVector lv = LightVector::get(lamp, sun, P);
+    if (light_attenuation_surface(lamp, sun, lv) < LIGHT_ATTENUATION_THRESHOLD) {
+      continue;
+    }
+    float bound = sun ? t.value() : min(t.value(), lv.dist);
+    float d = srt.exit_distance(receiver, P, Ng, lv.L, bound, uint(lamp.flags) >> 24u);
+    if (d > t.value() * 0.001f && d < bound) {
+      sum += d;
+      norm += 1.0f;
+    }
+  }
+  if (norm > 0.0f) {
+    layer_data.x = ::gbuffer::thickness_pack(Thickness::from(sum / norm, t.mode()));
+    imageStore(srt.gbuf_normal_img, int3(p, layer), float4(layer_data, 0.0f, 0.0f));
+  }
+}
+
+PipelineGraphic hwrt_thickness_amend(amend_vert, u_thickness_frag);
 
 PipelineGraphic deferred_thickness_amend(amend_vert,
                                          amend_frag,

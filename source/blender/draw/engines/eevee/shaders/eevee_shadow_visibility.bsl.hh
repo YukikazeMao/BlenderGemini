@@ -37,25 +37,14 @@ struct ViewVisibility {
                           blocker_shadow_set_get(object_infos));
   }
 
-  void mask_visibility_bit(uint view_id, uint3 global_id)
-  {
-    constexpr uint visibility_word_per_draw = uint(SHADOW_VIEW_MAX) / 32u;
-    uint index = global_id.x * visibility_word_per_draw + (view_id / 32u);
-    visibility_buf[index] &= ~(1u << (view_id & 31u));
-  }
-
   /* Returns true if visibility needs to be disabled. */
   bool non_culling_tests(uint view_id, uint resource_id)
   {
-    if (shadow_linking_affects_caster(view_id, resource_id) == false) {
-      /* Object doesn't cast shadow from this light. */
-      return true;
-    }
     if (view_culling.get(view_id).bound_sphere.w == -1.0f) {
-      /* View disabled. */
+      /* The tail of a partially filled batch has no linking work. */
       return true;
     }
-    return false;
+    return !shadow_linking_affects_caster(view_id, resource_id);
   }
 };
 
@@ -69,6 +58,9 @@ void comp_main([[resource_table]] ViewVisibility &srt,
     return;
   }
 
+  /* One invocation owns both words. Build the masks in registers instead
+   * of read-modify-writing the SSBO once for every invisible view. */
+  uint2 visible = uint2(0xffffffffu);
   ObjectBounds bounds = srt.bounds_buf[global_id.x];
 
   if (drw_bounds_are_valid(bounds)) {
@@ -82,22 +74,18 @@ void comp_main([[resource_table]] ViewVisibility &srt,
 
     for (uint view_id = 0u; view_id < uint(SHADOW_VIEW_MAX); view_id++) {
       if (srt.non_culling_tests(view_id, global_id.x)) {
-        srt.mask_visibility_bit(view_id, global_id);
-      }
-      else if (culling.get(view_id).bound_sphere.w == -1.0f) {
-        /* View disabled. */
-        srt.mask_visibility_bit(view_id, global_id);
+        visible[view_id >> 5u] &= ~(1u << (view_id & 31u));
       }
       else if (culling.intersect_view(inscribed_sphere, view_id) == true) {
         /* Visible. */
       }
       else if (culling.intersect_view(bounding_sphere, view_id) == false) {
         /* Not visible. */
-        srt.mask_visibility_bit(view_id, global_id);
+        visible[view_id >> 5u] &= ~(1u << (view_id & 31u));
       }
       else if (culling.intersect_view(box, view_id) == false) {
         /* Not visible. */
-        srt.mask_visibility_bit(view_id, global_id);
+        visible[view_id >> 5u] &= ~(1u << (view_id & 31u));
       }
     }
   }
@@ -105,10 +93,12 @@ void comp_main([[resource_table]] ViewVisibility &srt,
     /* Culling is disabled, but we need to mask the bits for disabled views. */
     for (uint view_id = 0u; view_id < uint(SHADOW_VIEW_MAX); view_id++) {
       if (srt.non_culling_tests(view_id, global_id.x)) {
-        srt.mask_visibility_bit(view_id, global_id);
+        visible[view_id >> 5u] &= ~(1u << (view_id & 31u));
       }
     }
   }
+  srt.visibility_buf[global_id.x * 2u] = visible.x;
+  srt.visibility_buf[global_id.x * 2u + 1u] = visible.y;
 }
 
 PipelineCompute view_visibility(eevee::shadow::comp_main);

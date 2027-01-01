@@ -152,9 +152,17 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
   const bool is_volume = ELEM(pipeline_type, MAT_PIPE_VOLUME_OCCUPANCY, MAT_PIPE_VOLUME_MATERIAL);
   blender::Material *default_mat = is_volume ? default_volume : default_surface;
 
+  const bool fragment_hwrt = probe_capture == MAT_PROBE_NONE &&
+                             ELEM(pipeline_type, MAT_PIPE_FORWARD, MAT_PIPE_DEFERRED) &&
+                             inst_.is_hwrt_engine && inst_.rt_scene.fragment_variant();
   MaterialPass matpass = MaterialPass();
   matpass.gpumat = inst_.shaders.material_shader_get(
-      blender_mat, ntree, pipeline_type, geometry_type, use_deferred_compilation, default_mat);
+      blender_mat, ntree, pipeline_type, geometry_type, use_deferred_compilation, default_mat,
+      fragment_hwrt);
+  if (fragment_hwrt && GPU_material_status(matpass.gpumat) == GPU_MAT_FAILED) {
+    matpass.gpumat = inst_.shaders.material_shader_get(
+        blender_mat, ntree, pipeline_type, geometry_type, false, default_mat, false);
+  }
 
   const bool is_forward = ELEM(pipeline_type,
                                MAT_PIPE_FORWARD,
@@ -227,6 +235,14 @@ MaterialPass MaterialModule::material_pass_get(Object *ob,
       matpass.sub_pass = &shader_sub->sub(GPU_material_get_name(matpass.gpumat));
       matpass.sub_pass->material_set(
           *inst_.manager, matpass.gpumat, true, inst_.anisotropic_filtering);
+      if (probe_capture == MAT_PROBE_NONE &&
+          (pipeline_type == MAT_PIPE_FORWARD ||
+           (pipeline_type == MAT_PIPE_DEFERRED &&
+            (GPU_material_flag_get(matpass.gpumat, GPU_MATFLAG_SHADER_TO_RGBA) ||
+             GPU_material_flag_get(matpass.gpumat, GPU_MATFLAG_LIGHTING)))))
+      {
+        inst_.rt_scene.register_fragment(*matpass.sub_pass, matpass.gpumat);
+      }
     }
     else {
       matpass.sub_pass = nullptr;

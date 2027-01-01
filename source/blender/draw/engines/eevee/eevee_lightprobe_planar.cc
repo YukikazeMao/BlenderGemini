@@ -6,6 +6,9 @@
  * \ingroup eevee
  */
 
+#include "BKE_main.hh"
+#include "DNA_lightprobe_types.h"
+#include "DEG_depsgraph_query.hh"
 #include "eevee_lightprobe_planar.hh"
 #include "eevee_instance.hh"
 
@@ -58,6 +61,17 @@ void PlanarProbeModule::init()
     /* TODO(jbakker): should we check on the subtype as well? Now it also populates even when
      * there are other light probes in the scene. */
     update_probes_ = DEG_id_type_any_exists(inst_.depsgraph, ID_LP);
+    if (update_probes_ && inst_.film.raster_active()) {
+      if (const Main *main = DEG_get_bmain(inst_.depsgraph)) {
+        update_probes_ = false;
+        for (const blender::LightProbe &probe : main->lightprobes) {
+          if (probe.type == LIGHTPROBE_TYPE_PLANE) {
+            update_probes_ = true;
+            break;
+          }
+        }
+      }
+    }
   }
 
   do_display_draw_ = false;

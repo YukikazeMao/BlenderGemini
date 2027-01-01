@@ -197,6 +197,7 @@ void VKBuffer::read_async(VKContext &context, void *data)
   VKDevice &device = VKBackend::get().device;
   device.wait_for_timeline(async_timeline_);
   async_timeline_ = 0;
+  invalidate_mapped_memory();
   memcpy(data, mapped_memory_, size_in_bytes_);
 }
 
@@ -209,6 +210,8 @@ void VKBuffer::read(VKContext &context, void *data) const
   context.flush_render_graph(RenderGraphFlushFlags::SUBMIT |
                              RenderGraphFlushFlags::WAIT_FOR_COMPLETION |
                              RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
+  /* read() is const. Invalidate a potentially non-coherent host allocation. */
+  vmaInvalidateAllocation(VKBackend::get().device.mem_allocator_get(), allocation_, 0, size_in_bytes_);
   memcpy(data, mapped_memory_, size_in_bytes_);
 }
 

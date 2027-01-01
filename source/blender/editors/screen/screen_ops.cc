@@ -6,6 +6,7 @@
  * \ingroup edscr
  */
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fmt/format.h>
@@ -18,6 +19,7 @@
 #include "BLI_listbase.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_time.hh"
 #include "BLI_utildefines.hh"
 
@@ -6555,6 +6557,37 @@ static void screen_animation_region_tag_redraw(
   ED_region_tag_redraw(region);
 }
 
+/* Ordinary timers advance to the next wall-clock multiple even if an
+ * animation tick was late by an entire frame. Sequential playback draws
+ * exactly one frame per event, so that lost time is permanent. For the RT
+ * Film preset, repay a bounded portion of it across subsequent timer ticks.
+ * Frame numbers and audio sync are untouched. Only explicit opt-in applies. */
+static void animation_film_deadline(wmTimer &timer, ScreenAnimData &play, const bool enabled)
+{
+  if (!enabled || (play.flag & (ANIMPLAY_FLAG_REVERSE | ANIMPLAY_FLAG_JUMPED))) {
+    play.sequential_deadline = 0.0;
+    return;
+  }
+  const double period = timer.time_step;
+  const double now = timer.time_last;
+  const double late = now - play.sequential_deadline;
+  if (play.sequential_deadline == 0.0 || late < -period || late > 3.0 * period) {
+    /* A seek, a modal operation or a long compile starts a new epoch. */
+    play.sequential_deadline = now;
+  }
+  /* Up to one and a half frames of debt, recovered at no more than one
+   * quarter frame per tick. Always allow time for input and other editors. */
+  const double debt = std::clamp(now - play.sequential_deadline, 0.0, 1.5 * period);
+  play.sequential_deadline = now + period - debt;
+  timer.time_next = now + period - std::min(debt, period * 0.25);
+  static const bool trace = BLI_getenv("BLENDER_HWRT_FILM_TRACE") != nullptr;
+  if (trace) {
+    fprintf(stderr, "FilmCadence frame=%d dt=%.3f debt=%.3f next=%.3f\n",
+            play.scene->r.cfra, 1000.0 * timer.time_delta, 1000.0 * debt,
+            1000.0 * (timer.time_next - now));
+  }
+}
+
 // #define PROFILE_AUDIO_SYNC
 
 static wmOperatorStatus screen_animation_step_invoke(bContext *C,
@@ -6747,10 +6780,20 @@ static wmOperatorStatus screen_animation_step_invoke(bContext *C,
     }
   }
 
+  bool film_view = false;
+  const bool film_preset = !sync && !sad->do_scene_syncing && !(scene->audio.flag & AUDIO_SYNC) &&
+                           STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE_HWRT) &&
+                           (scene->hwrt.gi_features & 128) != 0 &&
+                           scene->r.xsch == 1920 && scene->r.ysch == 1080 && scene->r.size == 100 &&
+                           std::abs(scene->frames_per_second() - 45.0) < 0.01;
   for (wmWindow &window : wm->windows) {
     bScreen *win_screen = WM_window_get_active_screen(&window);
 
     for (ScrArea &area : win_screen->areabase) {
+      if (film_preset && win_screen == screen && area.spacetype == SPACE_VIEW3D) {
+        const View3D *v3d = area.spacedata.first_as<View3D>();
+        film_view |= v3d && v3d->shading.type == OB_RENDER;
+      }
       for (ARegion &region : area.regionbase) {
         bool redraw = false;
         if (&region == sad->region) {
@@ -6789,6 +6832,13 @@ static wmOperatorStatus screen_animation_step_invoke(bContext *C,
   /* TODO: this may make evaluation a bit slower if the value doesn't change...
    * any way to avoid this? */
   wt->time_step = (1.0 / scene->frames_per_second());
+  if (film_view || sad->sequential_deadline != 0.0) {
+    static const bool enabled = []() {
+      const char *mode = BLI_getenv("BLENDER_HWRT_FILM_PACING");
+      return !mode || !STREQ(mode, "0");
+    }();
+    animation_film_deadline(*wt, *sad, film_view && enabled);
+  }
 
   if (do_stop_playback) {
     stop_playback(C);

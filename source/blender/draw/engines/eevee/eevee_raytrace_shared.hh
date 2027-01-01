@@ -12,6 +12,51 @@
 
 #include "GPU_shader_shared_utils.hh"
 
+/* Per-view SHaRC buffer layout in 32-bit words and dispatch flags.
+ * The primary list and the mirror update queue use the same scratch range
+ * in non-overlapping dispatches. Keep host and BSL addressing identical. */
+#define HWRT_GRID_SLOT_WORDS 12u
+/* Compact mode reserves two counters (padded to uint4), an active slot
+ * list and the opposite-end candidate, never a full primary snapshot. */
+#define HWRT_COMPACT_HEADER_WORDS 4u
+#define HWRT_COMPACT_SLOT_WORDS 2u
+#define HWRT_MIRROR_SLOT_WORDS 16u
+#define HWRT_MIRROR_RECORD_WORDS 9u
+#define HWRT_GRID_REPORT_WORDS 92
+#define HWRT_GI_SEGMENT 536870912
+#define HWRT_GI_GEOMETRY_GUARD 268435456
+#define HWRT_GI_L1 16777216
+#define HWRT_GI_NET_SHIFT 25
+#define HWRT_GI_NET_MASK (7 << HWRT_GI_NET_SHIFT)
+#define HWRT_GI_STORE 1048576
+#define HWRT_GI_ODD 8388608
+#define HWRT_GI_RESAMPLE 2097152
+#define HWRT_GI_PREVIOUS 4194304
+#define HWRT_GI_RECORD 12u
+#define HWRT_SCREEN_AUDIT 262144
+#define HWRT_PATH_RECURSIVE 524288
+#define HWRT_GRID_MODE_MASK 7
+#define HWRT_GRID_OBSERVE 1
+#define HWRT_GRID_QUALITY 2
+#define HWRT_GRID_FAST 3
+#define HWRT_GRID_ADAPTIVE 4
+#define HWRT_GRID_COUNTS 8
+#define HWRT_GRID_INTERLEAVED 16
+#define HWRT_GRID_VARIANCE 32
+#define HWRT_GRID_TEMPORAL 64
+#define HWRT_GRID_MIRROR 128
+#define HWRT_PATH 256
+#define HWRT_PATH_UPDATE 512
+#define HWRT_PATH_REFERENCE 1024
+#define HWRT_PATH_DIRECTION 2048
+#define HWRT_PATH_RESPONSIVE 4096
+#define HWRT_PATH_SUPPORT 8192
+#define HWRT_PATH_DEPTH 16384
+#define HWRT_PATH_COMPACT 32768
+#define HWRT_PATH_THREE 65536
+#define HWRT_PATH_FOUR 131072
+#define HWRT_PATH_WORDS 16u
+
 #ifndef GPU_SHADER
 namespace blender::eevee {
 #endif
@@ -104,6 +149,8 @@ struct [[host_shared]] RayTraceData {
   int hwrt_lights;
   int hwrt_instances;
   int hwrt_sample;
+  /** Bits 13..28 carry the diffuse sequence shift. Bit 29 selects clear
+   * transmission and bit 30 allows perceptual reflected sample allocation. */
   int hwrt_options;
   int hwrt_shadow_samples;
   int hwrt_queue_limit;
@@ -112,7 +159,7 @@ struct [[host_shared]] RayTraceData {
   float hwrt_diffuse_distance;
   float hwrt_diffuse_clamp;
   int hwrt_diffuse_samples;
-  int _pad_diffuse;
+  int split_reflection;
 
   struct ScreenThicknessParameters fast_gi_thickness;
   struct ScreenThicknessParameters ray_thickness;

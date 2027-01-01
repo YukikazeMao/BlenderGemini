@@ -44,6 +44,20 @@ class VelocityModule {
     /** ID key to retrieve the corresponding #VelocityGeometryData after copy. */
     uint64_t id;
   };
+  struct RasterSteps {
+    Map<ObjectKey, VelocityObjectData> objects;
+    VelocityObjectBuf transforms;
+    VelocityGeometryBuf positions;
+    CameraData camera{};
+    int count = 0;
+    bool valid = false;
+  };
+
+  bool raster_motion = false;
+  bool raster_tracking = false;
+  void raster_begin(RasterSteps &steps, bool continuous);
+  void raster_end(RasterSteps &steps, bool complete);
+
   struct VelocityGeometryData {
     /** VertBuf not yet ready to be copied to the #VelocityGeometryBuf. */
     std::variant<std::monostate, gpu::Batch *, gpu::VertBuf *> pos_buf;

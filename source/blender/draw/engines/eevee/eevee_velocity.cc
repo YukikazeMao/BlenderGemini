@@ -21,6 +21,8 @@
 
 #include "DRW_engine.hh"
 #include "GPU_capabilities.hh"
+#include "GPU_context.hh"
+#include "BLI_path_utils.hh"
 #include "draw_cache.hh"
 #include "draw_cache_impl.hh"
 
@@ -38,6 +40,47 @@ namespace blender::eevee {
 /** \name VelocityModule
  *
  * \{ */
+
+/* Keep only the completed previous step. An animation must not evaluate the
+ * scene at t+1 or retain a reference to a batch belonging to a past frame. */
+void VelocityModule::raster_begin(RasterSteps &steps, bool continuous)
+{
+  raster_tracking = true;
+  raster_motion = continuous && steps.valid;
+  steps.valid = false;
+  if (raster_motion) {
+    velocity_map = std::move(steps.objects);
+    VelocityObjectBuf::swap(*object_steps[STEP_PREVIOUS], steps.transforms);
+    VelocityGeometryBuf::swap(*geometry_steps[STEP_PREVIOUS], steps.positions);
+    object_steps_usage[STEP_PREVIOUS] = steps.count;
+    *camera_steps[STEP_PREVIOUS] = steps.camera;
+    step_time[STEP_PREVIOUS] = float(inst_.scene->r.cfra - 1);
+  }
+  next_step_ = STEP_PREVIOUS;
+}
+
+void VelocityModule::raster_end(RasterSteps &steps, bool complete)
+{
+  if (!complete || !raster_tracking) {
+    return;
+  }
+  for (auto &v : velocity_map.values()) {
+    v.obj.ofs[STEP_PREVIOUS] = v.obj.ofs[STEP_CURRENT];
+    v.geo.ofs[STEP_PREVIOUS] = v.geo.ofs[STEP_CURRENT];
+    v.geo.len[STEP_PREVIOUS] = v.geo.len[STEP_CURRENT];
+    v.obj.ofs[STEP_CURRENT] = v.obj.ofs[STEP_NEXT] = -1;
+    v.geo.ofs[STEP_CURRENT] = v.geo.ofs[STEP_NEXT] = -1;
+    v.geo.len[STEP_CURRENT] = v.geo.len[STEP_NEXT] = 0;
+    v.obj.resource_index = uint(-1);
+    v.id = 0;
+  }
+  steps.objects = std::move(velocity_map);
+  VelocityObjectBuf::swap(*object_steps[STEP_CURRENT], steps.transforms);
+  VelocityGeometryBuf::swap(*geometry_steps[STEP_CURRENT], steps.positions);
+  steps.count = object_steps_usage[STEP_CURRENT];
+  steps.camera = *camera_steps[STEP_CURRENT];
+  steps.valid = true;
+}
 
 void VelocityModule::init()
 {
@@ -106,6 +149,14 @@ void VelocityModule::step_sync(eVelocityStep step, float time)
       });
 
   geometry_steps_fill();
+  /* Submit the prepared endpoint before set_time re-evaluates the scene.
+   * Keep dependency graph and animation callbacks on the render thread. */
+  if (inst_.is_image_render && !inst_.is_hwrt_engine && !inst_.is_viewport() &&
+      !inst_.is_baking() && !inst_.ddgi_active() && inst_.motion_blur.postfx_enabled() &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && !BLI_getenv("EEVEE_SERIAL_ENDPOINTS"))
+  {
+    GPU_flush();
+  }
 }
 
 void VelocityModule::step_camera_sync()
@@ -262,6 +313,22 @@ void VelocityModule::geometry_steps_fill()
     }
     return;
   }
+  /* Offline TAA reads current positions directly from the mesh. Only prev/next
+   * are bound as geometry SSBOs. Preserve vertex counts for topology checks;
+   * viewport and temporal history must still retain current positions. */
+  if (step_ == STEP_CURRENT && inst_.is_image_render && !inst_.is_hwrt_engine &&
+      !inst_.is_viewport() && !inst_.is_baking() && !raster_tracking &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && !BLI_getenv("EEVEE_KEEP_CURR_COPY"))
+  {
+    for (VelocityObjectData &vel : velocity_map.values()) {
+      const VelocityGeometryData &geom = geometry_map.lookup_default(vel.id, VelocityGeometryData());
+      vel.geo.len[step_] = geom.len;
+      vel.geo.ofs[step_] = geom.ofs;
+      vel.id = 0;
+    }
+    geometry_map.clear();
+    return;
+  }
   geometry_steps[step_]->resize(max_ii(16, dst_ofs));
 
   DRW_submission_start();
@@ -397,6 +464,14 @@ void VelocityModule::end_sync()
                           (vel.geo.len[STEP_CURRENT] == vel.geo.len[STEP_PREVIOUS]) &&
                           (vel.geo.len[STEP_CURRENT] == vel.geo.len[STEP_NEXT]);
     }
+    if (raster_tracking) {
+      vel.geo.do_deform = raster_motion && vel.geo.len[STEP_CURRENT] > 0 &&
+                          vel.geo.ofs[STEP_PREVIOUS] != uint(-1) &&
+                          vel.geo.len[STEP_CURRENT] == vel.geo.len[STEP_PREVIOUS];
+      vel.obj.ofs[STEP_NEXT] = vel.obj.ofs[STEP_PREVIOUS];
+      vel.geo.ofs[STEP_NEXT] = vel.geo.ofs[STEP_PREVIOUS];
+      vel.geo.len[STEP_NEXT] = vel.geo.len[STEP_PREVIOUS];
+    }
     indirection_buf[vel.obj.resource_index] = vel;
     /* Reset for next sync. */
     vel.obj.resource_index = uint(-1);
@@ -441,6 +516,10 @@ bool VelocityModule::object_is_deform(const Object *ob)
 
 bool VelocityModule::camera_has_motion() const
 {
+  if (raster_motion) {
+    /* Preserve the invalid sentinel for the camera-only fallback. */
+    return true;
+  }
   /* Only valid after sync. */
   if (inst_.is_viewport()) {
     /* Viewport has no next step. */

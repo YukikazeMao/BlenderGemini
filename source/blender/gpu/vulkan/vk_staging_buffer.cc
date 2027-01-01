@@ -28,11 +28,16 @@ VKStagingBuffer::VKStagingBuffer(const VKBuffer &device_buffer,
       usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   }
 
+  /* Readback is not an upload. Request CPU-cached memory, as in
+   * VKTexture::read_sub, to avoid reading large frames through write-combined BAR. */
+  const bool readback = direction == Direction::DeviceToHost;
   host_buffer_.create(region_size_,
                       usage,
-                      VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+                      readback ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST :
+                                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                       VMA_ALLOCATION_CREATE_MAPPED_BIT |
-                          VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                          (readback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT :
+                                      VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT),
                       0.4f,
                       false,
                       "StagingBuffer");

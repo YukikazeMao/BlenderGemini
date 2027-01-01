@@ -676,7 +676,15 @@ void setup([[global_invocation_id]] const uint3 global_id,
 
   float3 ssP_prev = view.ndc_to_screen(project_point(uni.raytrace_buf.history_persmat, P));
 
-  float4 radiance = textureLod(srt.in_radiance_tx, ssP_prev.xy, 0.0f);
+  /* The initial history matrix is zero. Do not sample undefined coordinates
+   * or broadcast a non-finite feedback texel through the radiance mip chain. */
+  float4 radiance = float4(0.0f);
+  if (!any(isnan(ssP_prev.xy)) && !any(isinf(ssP_prev.xy))) {
+    radiance = textureLod(srt.in_radiance_tx, ssP_prev.xy, 0.0f);
+    if (any(isnan(radiance)) || any(isinf(radiance))) {
+      radiance = float4(0.0f);
+    }
+  }
   radiance = colorspace::brightness_clamp_max(radiance, uni.uniform_buf.clamp.surface_indirect);
   imageStoreFast(srt.out_radiance_mip0, texel, radiance);
 
@@ -736,10 +744,12 @@ struct Constants {
   [[specialization_constant(2)]] const int slice_count;
   [[specialization_constant(8)]] const int step_count;
   [[specialization_constant(false)]] const bool ao_only;
+  [[specialization_constant(false)]] const bool local_budget;
 };
 
 struct Scan {
   [[sampler(0)]] const sampler2D screen_radiance_tx;
+  [[sampler(4)]] const sampler2D coverage_tx;
   [[sampler(1)]] const sampler2D screen_normal_tx;
 };
 
@@ -793,6 +803,17 @@ void scan([[work_group_id]] const uint3 group_id,
   float4 noise = util_tx.fetch(float2(texel), UTIL_BLUE_NOISE_LAYER);
   noise = fract(noise + sampling.rng_3D_get(SAMPLING_AO_U).xyzx);
 
+  /* Spend extra horizon directions at disocclusions on the first sample.
+   * Neighboring stable pixels retain the configured baseline. */
+  int slices = constants.slice_count;
+  if (constants.local_budget && uni.raytrace_buf.hwrt_sample == 1 &&
+      all(equal(textureSize(srt.coverage_tx, 0).xy, extent)))
+  {
+    float coverage = texelFetch(srt.coverage_tx, texel_fullres, 0).a;
+    if (coverage < 0.75f && slices < 8) {
+      slices += min(2, slices);
+    }
+  }
   SphericalHarmonicL1<float4> result = eevee::fast_gi::eval<SphericalHarmonicL1<float4>>(
       uni,
       view,
@@ -806,7 +827,7 @@ void scan([[work_group_id]] const uint3 group_id,
       uni.uniform_buf.ao.pixel_size,
       uni.uniform_buf.ao.gi_distance,
       uni.uniform_buf.ao.angle_bias,
-      constants.slice_count,
+      slices,
       constants.step_count,
       false,
       constants.ao_only);

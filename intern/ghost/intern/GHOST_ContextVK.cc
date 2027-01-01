@@ -643,6 +643,11 @@ struct GHOST_InstanceVK {
     device_features.drawIndirectFirstInstance = VK_TRUE;
     device_features.samplerAnisotropy = device.features.features.samplerAnisotropy;
     device_features.wideLines = device.features.features.wideLines;
+#ifdef _WIN64
+    /* The optional NRD SPIR-V backend uses formatless storage writes. */
+    device_features.shaderStorageImageWriteWithoutFormat =
+        device.features.features.shaderStorageImageWriteWithoutFormat;
+#endif
 
     VkDeviceCreateInfo device_create_info = {};
     device_create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1924,6 +1929,7 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     /* External memory extensions. */
 #ifdef _WIN32
     optional_device_extensions.append(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+    optional_device_extensions.append(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
 #elif defined(__APPLE__)
 #else /* Linux */
     optional_device_extensions.append(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
@@ -1965,7 +1971,6 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.extend({
 #  ifdef _WIN32
         VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
-        VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
 
         VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME,
 #  elif defined(__APPLE__)

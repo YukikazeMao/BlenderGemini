@@ -131,14 +131,8 @@ struct ShadowTileMapPool {
   Vector<uint> free_indices;
   /** Pool containing shadow tile structure on CPU. */
   Pool<ShadowTileMap> tilemap_pool;
-  /** Sorted descriptions for each tile-map in the pool. Updated each frame. */
-  ShadowTileMapDataBuf tilemaps_data = {"tilemaps_data"};
-  /** Previously used tile-maps that needs to release their tiles/pages. Updated each frame. */
-  ShadowTileMapDataBuf tilemaps_unused = {"tilemaps_unused"};
-  /** All possible tiles. A range of tiles tile is referenced by a tile-map. */
-  ShadowTileDataBuf tiles_data = {"tiles_data"};
-  /** Clip range for directional shadows. Updated on GPU. Persistent. */
-  ShadowTileMapClipBuf tilemaps_clip = {"tilemaps_clip"};
+  /** CPU-only until the first consumer requests actual shadow pages. */
+  Vector<ShadowTileMapData> tilemaps_data;
   /** Texture equivalent of ShadowTileDataBuf but grouped by light. */
   Texture tilemap_tx = {"tilemap_tx"};
   /** Number of free tile-maps at the end of the previous sync. */
@@ -181,11 +175,29 @@ struct ShadowObject {
 class ShadowPunctual;
 class ShadowDirectional;
 
+/* Persistent data only. Draw passes, manager references and shadow views
+ * must be rebuilt in the current frame context. */
+struct RasterShadowCache {
+  ShadowTileDataBuf tiles{"Raster tiles"};
+  ShadowTileMapClipBuf clips{"Raster clips"};
+  ShadowPageHeapBuf free_pages{"Raster free pages"};
+  ShadowPageCacheBuf cached_pages{"Raster cached pages"};
+  ShadowPagesInfoDataBuf info{"Raster page info"};
+  ObjectBoundsBuf bounds{"Raster previous bounds"};
+  Texture maps{"Raster page table"};
+  Map<ObjectKey, ShadowObject> casters;
+  Vector<ShadowTileMapData> layout;
+  uint64_t update = 0;
+  int capacity = 0;
+  bool valid = false;
+};
+
 class ShadowModule {
   friend ShadowPunctual;
   friend ShadowDirectional;
   friend ShadowPipeline;
   friend ShadowTileMapPool;
+  friend class LightModule;
 
  public:
   /** Need to be first because of destructor order. */
@@ -234,27 +246,12 @@ class ShadowModule {
   PassSimple caster_update_ps_ = {"CasterUpdate"};
   PassSimple jittered_transparent_caster_update_ps_ = {"TransparentCasterUpdate"};
   PassSimple update_propagate_ps_ = {"CasterUpdatePropagate"};
-  /** List of Resource IDs (to get bounds) for tagging passes. */
-  StorageVectorBuffer<uint, 128> past_casters_updated_ = {"PastCastersUpdated"};
-  StorageVectorBuffer<uint, 128> curr_casters_updated_ = {"CurrCastersUpdated"};
-  StorageVectorBuffer<uint, 128> jittered_transparent_casters_ = {"JitteredTransparentCasters"};
-  /** List of Resource IDs (to get bounds) for getting minimum clip-maps bounds. */
-  StorageVectorBuffer<uint, 128> curr_casters_ = {"CurrCasters"};
+  Vector<uint> past_casters_updated_;
+  Vector<uint> curr_casters_updated_;
+  Vector<uint> jittered_transparent_casters_;
+  Vector<uint> curr_casters_;
   /** Empty framebuffer to rasterize bounding boxes for update tagging. */
   Framebuffer update_tag_fb_ = {"update_tag_fb"};
-
-  /** Indirect arguments for page clearing. */
-  DispatchIndirectBuf clear_dispatch_buf_ = {"clear_dispatch_buf"};
-  /** Indirect arguments for TBDR Tile Page passes. */
-  DrawIndirectBuf tile_draw_buf_ = {"tile_draw_buf"};
-  /** A compact stream of rendered tile coordinates in the shadow atlas. */
-  StorageArrayBuffer<uint, SHADOW_RENDER_MAP_SIZE, true> dst_coord_buf_ = {"dst_coord_buf"};
-  /** A compact stream of rendered tile coordinates in the framebuffer. */
-  StorageArrayBuffer<uint, SHADOW_RENDER_MAP_SIZE, true> src_coord_buf_ = {"src_coord_buf"};
-  /** Same as dst_coord_buf_ but is not compact. More like a linear texture. */
-  StorageArrayBuffer<uint, SHADOW_RENDER_MAP_SIZE, true> render_map_buf_ = {"render_map_buf"};
-  /** View to viewport index mapping and other render-only related data. */
-  ShadowRenderViewBuf render_view_buf_ = {"render_view_buf"};
 
   int3 dispatch_depth_scan_size_;
   int2 usage_tag_fb_resolution_;
@@ -265,9 +262,9 @@ class ShadowModule {
   int skip_hwrt_opaque_ = 0;
   gpu::Texture *receiver_header_tx_ = nullptr;
   bool has_box_requests_ = false;
+  bool has_offset_requests_ = false;
 
-  /* Statistics that are read back to CPU after a few frame (to avoid stall). */
-  SwapChain<ShadowStatisticsBuf, 5> statistics_buf_;
+
 
   /** \} */
 
@@ -279,18 +276,17 @@ class ShadowModule {
   /** Atlas containing all physical pages. */
   Texture atlas_tx_ = {"shadow_atlas_tx_"};
 
-  /** Pool of unallocated pages waiting to be assigned to specific tiles in the tile-map atlas. */
-  ShadowPageHeapBuf pages_free_data_ = {"PagesFreeBuf"};
-  /** Pool of cached tiles waiting to be reused. */
-  ShadowPageCacheBuf pages_cached_data_ = {"PagesCachedBuf"};
-  /** Information for book keeping and debug. */
-  ShadowPagesInfoDataBuf pages_infos_data_ = {"PagesInfosBuf"};
-
   int3 copy_dispatch_size_;
   int3 scan_dispatch_size_;
   int rendering_tilemap_;
   int rendering_lod_;
   bool do_full_update_ = true;
+  RasterShadowCache *raster_cache_ = nullptr;
+  bool raster_imported_ = false;
+  bool raster_synced_ = false;
+  bool raster_reuse_ = false;
+  void raster_exchange();
+
 
   /** \} */
 
@@ -316,8 +312,62 @@ class ShadowModule {
                             bool debug_freeze) override;
   };
 
-  /** Multi-View containing a maximum of 64 view to be rendered with the shadow pipeline. */
-  ShadowView shadow_multi_view_ = {"ShadowMultiView", inst_, render_view_buf_};
+  /* A view can switch from all ray queries to mixed rendering within a sync.
+   * Passes recorded before this decision bind through stable pointer slots. */
+  struct PageResources {
+    /** Sorted descriptions for each tile-map in the pool. Updated each frame. */
+    ShadowTileMapDataBuf tilemaps_data = {"tilemaps_data"};
+    /** Previously used tile-maps that needs to release their tiles/pages. Updated each frame. */
+    ShadowTileMapDataBuf tilemaps_unused = {"tilemaps_unused"};
+    /** All possible tiles. A range of tiles tile is referenced by a tile-map. */
+    ShadowTileDataBuf tiles_data = {"tiles_data"};
+    /** Clip range for directional shadows. Updated on GPU. Persistent. */
+    ShadowTileMapClipBuf tilemaps_clip = {"tilemaps_clip"};
+    /** List of Resource IDs (to get bounds) for tagging passes. */
+    StorageVectorBuffer<uint, 128> past_casters_updated_ = {"PastCastersUpdated"};
+    StorageVectorBuffer<uint, 128> curr_casters_updated_ = {"CurrCastersUpdated"};
+    StorageVectorBuffer<uint, 128> jittered_transparent_casters_ = {"JitteredTransparentCasters"};
+    /** List of Resource IDs (to get bounds) for getting minimum clip-maps bounds. */
+    StorageVectorBuffer<uint, 128> curr_casters_ = {"CurrCasters"};
+    /** Indirect arguments for page clearing. */
+    DispatchIndirectBuf clear_dispatch_buf_ = {"clear_dispatch_buf"};
+    /** Indirect arguments for TBDR Tile Page passes. */
+    DrawIndirectBuf tile_draw_buf_ = {"tile_draw_buf"};
+    /** A compact stream of rendered tile coordinates in the shadow atlas. */
+    StorageArrayBuffer<uint, SHADOW_RENDER_MAP_SIZE, true> dst_coord_buf_ = {"dst_coord_buf"};
+    /** A compact stream of rendered tile coordinates in the framebuffer. */
+    StorageArrayBuffer<uint, SHADOW_RENDER_MAP_SIZE, true> src_coord_buf_ = {"src_coord_buf"};
+    /** Same as dst_coord_buf_ but is not compact. More like a linear texture. */
+    StorageArrayBuffer<uint, SHADOW_RENDER_MAP_SIZE, true> render_map_buf_ = {"render_map_buf"};
+    /** View to viewport index mapping and other render-only related data. */
+    ShadowRenderViewBuf render_view_buf_ = {"render_view_buf"};
+
+    /** Pool of unallocated pages waiting to be assigned to specific tiles in the tile-map atlas. */
+    ShadowPageHeapBuf pages_free_data_ = {"PagesFreeBuf"};
+    /** Pool of cached tiles waiting to be reused. */
+    ShadowPageCacheBuf pages_cached_data_ = {"PagesCachedBuf"};
+    /** Information for book keeping and debug. */
+    ShadowPagesInfoDataBuf pages_infos_data_ = {"PagesInfosBuf"};
+
+    /* Statistics that are read back to CPU after a few frame (to avoid stall). */
+    SwapChain<ShadowStatisticsBuf, 5> statistics_buf_;
+    ShadowView shadow_multi_view_;
+    explicit PageResources(Instance &inst);
+  };
+  std::unique_ptr<PageResources> pages_;
+  gpu::StorageBuf *map_binding_ = nullptr;
+  gpu::StorageBuf *tile_binding_ = nullptr;
+  gpu::StorageBuf *clip_binding_ = nullptr;
+  gpu::StorageBuf *render_view_binding_ = nullptr;
+  gpu::StorageBuf *render_map_binding_ = nullptr;
+  gpu::StorageBuf *page_info_binding_ = nullptr;
+  bool on_demand_ = false;
+  bool pending_pages_ = false;
+  uint64_t map_bytes_ = 0;
+  uint64_t atlas_bytes_ = 0;
+  void ensure_atlas();
+  void finish_pages();
+  void release_pages();
   /** Framebuffer with the atlas_tx attached. */
   Framebuffer render_fb_ = {"shadow_write_framebuffer"};
 
@@ -348,8 +398,19 @@ class ShadowModule {
 
  public:
   ShadowModule(Instance &inst, ShadowSceneData &data);
-
+  bool has_offset_requests() const
+  {
+    return has_offset_requests_;
+  }
+  bool has_box_requests() const
+  {
+    return has_box_requests_;
+  }
+  void skip_hwrt_view();
   void report_page_usage();
+
+  void raster_begin(RasterShadowCache &cache, bool continuous);
+  void raster_end(bool completed);
 
   void swap_atlas(Texture &storage)
   {

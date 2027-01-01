@@ -15,10 +15,79 @@
 #include "gpu_context_private.hh"
 
 #include "GPU_debug.hh"
+#include "GPU_context.hh"
 
 namespace blender {
 
 using namespace blender::gpu;
+
+#ifdef WITH_VULKAN_BACKEND
+namespace gpu {
+void vk_offline_mark(const char *, uint64_t, int, int, bool);
+double vk_offline_light_us(uint64_t, int);
+uint64_t vk_view_interval_begin(int frame);
+void vk_view_interval_end(uint64_t ticket, int frame);
+double vk_view_interval_ms(uint64_t ticket);
+}  // namespace gpu
+#endif
+
+void GPU_offline_mark(const char *label, uint64_t ticket, int frame, int sample, bool log)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    gpu::vk_offline_mark(label, ticket, frame, sample, log);
+  }
+#else
+  UNUSED_VARS(label, ticket, frame, sample, log);
+#endif
+}
+
+double GPU_offline_light_us(uint64_t ticket, int sample)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    return gpu::vk_offline_light_us(ticket, sample);
+  }
+#else
+  UNUSED_VARS(ticket, sample);
+#endif
+  return 0.0;
+}
+
+uint64_t GPU_view_interval_begin(int frame)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    return gpu::vk_view_interval_begin(frame);
+  }
+#else
+  UNUSED_VARS(frame);
+#endif
+  return 0;
+}
+
+void GPU_view_interval_end(uint64_t ticket, int frame)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (ticket && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    gpu::vk_view_interval_end(ticket, frame);
+  }
+#else
+  UNUSED_VARS(ticket, frame);
+#endif
+}
+
+double GPU_view_interval_ms(uint64_t ticket)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (ticket && GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    return gpu::vk_view_interval_ms(ticket);
+  }
+#else
+  UNUSED_VARS(ticket);
+#endif
+  return 0.0;
+}
 
 void GPU_debug_group_begin(const char *name)
 {

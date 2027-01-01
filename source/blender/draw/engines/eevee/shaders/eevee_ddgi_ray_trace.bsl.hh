@@ -40,7 +40,10 @@ void ray_trace_main([[global_invocation_id]] const uint3 global_id,
 
   float3 local_pos = probe_local_pos_raw(ddgi.ddgi_data, probe_coord) + probe_meta.xyz;
   float3 ray_origin = (ddgi.ddgi_data.volume_to_world * float4(local_pos, 1.0f)).xyz;
-  float3 ray_dir = ray_direction(ray_idx, rays_per_probe, ddgi.ddgi_data.random_rotation_quat);
+  /* The prefix of a larger Fibonacci sphere covers only a spherical cap.
+   * Match the classifier's full-sphere sequence for the reactivation budget. */
+  int trace_count = probe_meta.w > 0.5f ? min(rays_per_probe, 32) : rays_per_probe;
+  float3 ray_dir = ray_direction(ray_idx, trace_count, ddgi.ddgi_data.random_rotation_quat);
 
   rayQuery q;
   rayQueryInitialize(
@@ -65,7 +68,7 @@ void ray_trace_main([[global_invocation_id]] const uint3 global_id,
 
   uint4 instance = srt.instance_buf[inst_id];
   /* Negatively scaled (mirrored) instances flip triangle winding in world space. */
-  if (instance.w != 0u) {
+  if ((instance.w & 1u) != 0u) {
     front_face = !front_face;
   }
   uint4 triangle = srt.tri_normal_buf[instance.x + prim_id];

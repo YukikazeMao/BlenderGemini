@@ -138,7 +138,7 @@ void surf_volume([[resource_table]] KernelGlobals &kg,
 {
   int3 froxel = int3(int2(frag_co.xy), 0);
   float offset = sampling.rng_1D_get(SAMPLING_VOLUME_W);
-  float jitter = volume_froxel_jitter(froxel.xy, offset);
+  float jitter = volume_froxel_jitter(uni, froxel.xy, offset);
 
   draw::ID id{interp.resource_id_raw};
   const uint resource_id = id.resource_id<1>();

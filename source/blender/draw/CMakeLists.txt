@@ -104,6 +104,14 @@ set(SRC
   engines/eevee/eevee_engine.cc
   engines/eevee_hwrt/hwrt_engine.cc
   engines/eevee_hwrt/hwrt_gi.cc
+  engines/eevee_hwrt/hwrt_options.hh
+  engines/eevee_hwrt/hwrt_denoise.cc
+  engines/eevee_hwrt/hwrt_film.cc
+  engines/eevee_hwrt/hwrt_film_offline.cc
+  engines/eevee_hwrt/hwrt_film_sequence.cc
+  engines/eevee_hwrt/hwrt_film_sequence.hh
+  engines/eevee_hwrt/hwrt_film.hh
+  engines/eevee_hwrt/hwrt_proxy.cc
   engines/eevee_hwrt/hwrt_cache.cc
   engines/eevee/eevee_film.cc
   engines/eevee/eevee_oidn.cc
@@ -444,6 +452,11 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_hwrt_cache.bsl.hh
   engines/eevee/shaders/eevee_hwrt_gi.bsl.hh
   engines/eevee/shaders/eevee_hwrt_surface.bsl.hh
+  engines/eevee/shaders/eevee_hwrt_shadow_lib.bsl.hh
+  engines/eevee/shaders/eevee_hwrt_sphere.bsl.hh
+  engines/eevee/shaders/eevee_hwrt_denoise.bsl.hh
+  engines/eevee/shaders/eevee_hwrt_film_grid.bsl.hh
+  engines/eevee/shaders/eevee_hwrt_film.bsl.hh
   engines/eevee/shaders/eevee_ddgi_classify.bsl.hh
   engines/eevee/shaders/eevee_ddgi_blend.bsl.hh
   engines/eevee/shaders/eevee_rt_thickness_eval.bsl.hh

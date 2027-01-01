@@ -253,6 +253,12 @@ void frag_main([[resource_table]] Resources &srt,
   const bool has_dispersion = (srt.dof_buf.bokeh_dispersion_mode != 0) &&
                               (srt.dof_buf.bokeh_dispersion_strength > 0.0f);
 
+  /* A scatter rect packs four independent taps. Black RGB contributes
+   * neither glow nor shape. Keep every nonzero HDR value, including negatives. */
+  bool4 active_tap = bool4(any(notEqual(v_out.color_and_coc1.rgb, float3(0.0f))),
+                          any(notEqual(v_out.color_and_coc2.rgb, float3(0.0f))),
+                          any(notEqual(v_out.color_and_coc3.rgb, float3(0.0f))),
+                          any(notEqual(v_out.color_and_coc4.rgb, float3(0.0f))));
   float3 ch_shapes[4];
   float3 ch_bloom[4];
   float3 ch_bokeh_rgb[4];
@@ -295,6 +301,13 @@ void frag_main([[resource_table]] Resources &srt,
   }
   else {
     for (int i = 0; i < 4; i++) {
+      if (!active_tap[i]) {
+        ch_shapes[i] = float3(0.0f);
+        ch_bloom[i] = float3(0.0f);
+        ch_bokeh_rgb[i] = float3(0.0f);
+        ch_bloom_rgb[i] = float3(0.0f);
+        continue;
+      }
       float2 k_uv = (v_out.pixel_uv + quad_offsets[i] * tap_scale) * safe_rcp(coc4[i]);
       if (srt.use_bokeh_lut) {
         k_uv *= aniso_inv;

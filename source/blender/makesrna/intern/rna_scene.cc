@@ -8451,6 +8451,13 @@ static void rna_def_raytrace_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "hwrt_shared_irradiance", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_HWRT_SHARED_IRRADIANCE);
+  RNA_def_property_ui_text(
+      prop, "Share Reflected Irradiance", "Use validated surface irradiance for rough reflections");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "hwrt_filter", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", RAYTRACE_EEVEE_HWRT_FILTER);
   RNA_def_property_ui_text(prop, "Mirror Edge Filter", "Reject distant samples around sharp reflection edges");
@@ -8508,6 +8515,20 @@ static void rna_def_raytrace_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "hwrt_reflected_filter", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "denoise_stages", RAYTRACE_EEVEE_SKIP_REFLECTED_FILTER);
+  RNA_def_property_ui_text(prop, "Reflected GI Filter", "Filter hardware reflections in linear light before film accumulation");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "hwrt_diffuse_filter", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(
+      prop, nullptr, "denoise_stages", RAYTRACE_EEVEE_SKIP_DIFFUSE_FILTER);
+  RNA_def_property_ui_text(prop, "Diffuse GI Filter", "Use variance-guided reconstruction for hardware diffuse lighting");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "screen_trace_thickness", PROP_FLOAT, PROP_DISTANCE);
   RNA_def_property_ui_text(
       prop,
@@ -8540,12 +8561,12 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
 {
   StructRNA *srna = RNA_def_struct(brna, "SceneHWRT", nullptr);
   RNA_def_struct_path_func(srna, "rna_SceneHWRT_path");
-  RNA_def_struct_ui_text(srna, "EEVEE HWRT", "Hardware lighting and shared raster settings");
+  RNA_def_struct_ui_text(srna, "EEVEE_RT", "Hardware lighting and shared raster settings");
 
   PropertyRNA *prop = RNA_def_property(srna, "raster", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "SceneEEVEE");
   RNA_def_property_flag(prop, PROP_NEVER_NULL);
-  RNA_def_property_ui_text(prop, "Raster", "Independent EEVEE settings for HWRT");
+  RNA_def_property_ui_text(prop, "Raster", "Independent EEVEE settings for EEVEE_RT");
 
   static const EnumPropertyItem hwrt_shadow_modes[] = {
       {0, "OFF", 0, "Shadow Maps", "Use the raster shadow path for all lights"},
@@ -8560,6 +8581,41 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
   prop = RNA_def_property(srna, "shadow_mode", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, hwrt_shadow_modes);
   RNA_def_property_ui_text(prop, "Direct Shadows", "Visibility for the opaque deferred surface");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem shadow_policies[] = {
+      {0, "DEFAULT", 0, "Default", "Keep the original shadow page policy"},
+      {1, "ELIGIBLE", 0, "RTX First", "Skip shadow pages only when all receivers are covered"},
+      {2, "AUDIT", 0, "Audit", "Use the same ray coverage but retain shadow page work for comparison"},
+      {3, "LEGACY", 0, "Legacy", "Restore the original shadow map and world sun routing"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "shadow_policy", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, shadow_policies);
+  RNA_def_property_ui_text(prop, "Shadow Pages", "Choose the shadow page policy for this scene");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  static const EnumPropertyItem rt_view_modes[] = {
+      {0, "COMPATIBLE", 0, "兼容", "Use independent viewport filters"},
+      {1, "RTX", 0, "RTX 实时", "Share receiver motion and geometry across ray-traced signals"},
+      {2, "RTX_VARIANCE", 0, "RTX 方差引导", "Use additional variance-guided passes for low-sample diffuse GI"},
+      {3, "NRD", 0, "NVIDIA NRD · RELAX", "Interactive diffuse GI via NVIDIA NRD. Native fallback when unavailable"},
+      {4, "NRD_FULL", 0, "NVIDIA NRD · RELAX + SIGMA", "Viewport and final render. Diffuse GI, GGX reflections and single-ray soft shadows. Each render starts with empty history"},
+      {5, "DLSS_RR", 0, "DLSS RR · Native", "Ray Reconstruction at native resolution"},
+      {6, "DLSS_RR_QUALITY", 0, "DLSS RR · Quality", "Use the NVIDIA recommended input size for Ray Reconstruction"},
+      {7, "DLSS_RR_BALANCED", 0, "DLSS RR · Balanced", "Use the NVIDIA recommended input size for Ray Reconstruction"},
+      {8, "DLSS_RR_PERFORMANCE", 0, "DLSS RR · Performance", "Use the NVIDIA recommended input size for Ray Reconstruction"},
+      {9, "DLSS_SR_QUALITY", 0, "DLSS SR · Quality", "Use the NVIDIA recommended input size for Super Resolution"},
+      {10, "DLSS_SR_BALANCED", 0, "DLSS SR · Balanced", "Use the NVIDIA recommended input size for Super Resolution"},
+      {12, "OPTIX", 0, "OptiX · Native", "CUDA/Vulkan interop, temporal preview and independent final frames"},
+      {11, "DLSS_SR_PERFORMANCE", 0, "DLSS SR · Performance", "Use the NVIDIA recommended input size for Super Resolution"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+  prop = RNA_def_property(srna, "viewport_reconstruction", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rt_view_modes);
+  RNA_def_property_ui_text(prop, "Viewport Reconstruction", "Native GPU reconstruction for the rendered viewport");
+  RNA_def_property_clear_flag(prop, PROP_ANIMATABLE);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "shadow_limit", PROP_INT, PROP_NONE);
@@ -8606,6 +8662,66 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Rays", "Diffuse rays per traced pixel per EEVEE sample");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "use_film_quality_output", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_features", 64);
+  RNA_def_property_ui_text(
+      prop,
+      "RT Film High Quality Output",
+      "For 8-sample renders with NRD Full, temporal diffuse GI and one base GI sample, "
+      "trace three GI directions per receiver and restart diffuse and specular histories per view. "
+      "Applies to stills and animation, leaving viewport budgets unchanged");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_film_pacing", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_features", 128);
+  RNA_def_property_ui_text(
+      prop,
+      "Pace RT Film Playback",
+      "Keep sequential 1080p 45 fps playback on schedule without dropping frames. "
+      "In a single full-area Vulkan preview, delay early presentation by up to 10 ms. "
+      "Disable for minimum interaction latency");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_film_budget", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_negative_sdna(prop, nullptr, "gi_features", 32);
+  RNA_def_property_ui_text(
+      prop,
+      "Playback Quality Budget",
+      "Spend spare GPU time on diffuse and reflected GI at a 45 fps target during playback");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_adaptive", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_features", 1);
+  RNA_def_property_ui_text(prop, "Adaptive GI", "Compact unsupported pixels and vary reconstruction by history support");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_sky_mis", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_features", 16);
+  RNA_def_property_ui_text(prop, "Environment MIS",
+                           "Use the complete diffuse sky and an importance sampled environment proposal");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_emitters", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_features", 2);
+  RNA_def_property_ui_text(prop, "Emissive Sampling", "Sample emissive triangles with visibility and balance weights");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_reuse", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_features", 4);
+  RNA_def_property_ui_text(prop, "GI Resampling", "Reproject fresh diffuse samples and reconnect compatible surfaces");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_cache_guard", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "gi_features", 8);
+  RNA_def_property_ui_text(prop, "Cache Geometry Guard", "Protect thin surfaces and expire nearby cached lighting after rigid motion");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "gi_light_samples", PROP_INT, PROP_NONE);
+  RNA_def_property_range(prop, 0, 2);
+  RNA_def_property_ui_text(prop, "Secondary Shadow Samples",
+                           "Sample shadow visibility at indirect hits with eight or more lights. Zero evaluates all lights");
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "gi_secondary", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "gi_secondary", 1);
   RNA_def_property_ui_text(prop, "In Reflections", "Trace diffuse light at hardware reflection hits");
@@ -8629,11 +8745,24 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
       {2, "STATS_20", 0, "Observe 1M", "Measure the larger table without using its results"},
       {3, "CACHE_18", 0, "Reuse 256K", "Experimental reflected diffuse reuse with 262144 slots"},
       {4, "CACHE_20", 0, "Reuse 1M", "Experimental reflected diffuse reuse with 1048576 slots"},
+      {5, "SHARC_OBSERVE", 0, "SHaRC Observe", "Gather primary diffuse statistics without reuse"},
+      {6, "SHARC_QUALITY", 0, "SHaRC Quality", "Reconstruct primary GI with all rays retained"},
+      {7, "SHARC_FAST", 0, "SHaRC Fast", "Skip selected diffuse rays with reliable history"},
+      {8, "SHARC_ADAPTIVE", 0, "SHaRC Adaptive", "Allocate rays by surface cache confidence"},
+      {9, "SHARC_PATH", 0, "SHaRC Paths", "Sparse two-segment diffuse transport"},
+      {10, "SHARC_REFERENCE", 0, "Two-segment Reference", "Trace both segments without caching"},
+      {11, "SHARC_DIRECTIONAL", 0, "SHaRC Directional", "First-order angular irradiance correction"},
+      {12, "SHARC_RESPONSIVE", 0, "SHaRC Responsive", "Use short histories for transient lights"},
+      {13, "SHARC_COMPACT", 0, "SHaRC Compact", "Two segments with sparse terminal updates"},
+      {14, "SHARC_THREE", 0, "SHaRC Three", "Trace three diffuse segments with terminal reuse"},
+      {15, "SHARC_REF_THREE", 0, "Three Reference", "Three segments without cache"},
+      {16, "SHARC_FOUR", 0, "SHaRC Four", "Trace four diffuse segments with terminal reuse"},
+      {17, "SHARC_REF_FOUR", 0, "Four Reference", "Four segments without cache"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   prop = RNA_def_property(srna, "cache_mode", PROP_ENUM, PROP_NONE);
   RNA_def_property_enum_items(prop, hwrt_cache_modes);
-  RNA_def_property_ui_text(prop, "Reflection Cache", "Experimental rough reflection GI cache");
+  RNA_def_property_ui_text(prop, "Radiance Cache", "World-space irradiance cache for diffuse lighting and rough reflections");
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
   prop = RNA_def_property(srna, "cache_spacing", PROP_FLOAT, PROP_DISTANCE);
@@ -8648,6 +8777,17 @@ static void rna_def_scene_hwrt(BlenderRNA *brna)
       {2, "DISTANCE", 0, "Hit Distance", "Mean ray segment length divided by the tracing distance"},
       {3, "HISTORY", 0, "History", "Accepted history length for this pixel"},
       {4, "REJECTION", 0, "Coverage", "Missing gather support is red and valid support is green"},
+      {5, "DIFFUSE_DIRECT", 0, "Direct Diffuse", "Show direct diffuse light including shadows"},
+      {6, "DIFFUSE_INDIRECT", 0, "Indirect Diffuse", "Show indirect diffuse light after material tint"},
+      {7, "SPECULAR_DIRECT", 0, "Direct Specular", "Show specular highlights from direct lighting"},
+      {8, "REFLECTION", 0, "Reflected Light", "Isolate indirect GGX reflection without transmission"},
+      {9, "CONTROL", 0, "Zero Contribution", "Clear opaque light to identify forward and background contributions"},
+      {10, "SHARC_SUPPORT", 0, "Cache Support", "Visualize local path-cache sample support"},
+      {11, "SHARC_DEPTH", 0, "Path Depth", "Visualize miss, termination and continued paths"},
+      {12, "GI_EMISSION", 0, "GI Emission", "First-hit emission with emitter sampling"},
+      {13, "GI_ENVIRONMENT", 0, "GI Environment", "First segment sky radiance"},
+      {14, "GI_HIT_LIGHT", 0, "GI Hit Lighting", "Direct lighting at the first hit"},
+      {15, "GI_REPAIR", 0, "GI Repair", "Highlight receivers requiring exact repair"},
       {0, nullptr, 0, nullptr, nullptr},
   };
   prop = RNA_def_property(srna, "debug_mode", PROP_ENUM, PROP_NONE);
@@ -10437,7 +10577,7 @@ void RNA_def_scene(BlenderRNA *brna)
   prop = RNA_def_property(srna, "hwrt", PROP_POINTER, PROP_NONE);
   RNA_def_property_struct_type(prop, "SceneHWRT");
   RNA_def_property_flag(prop, PROP_NEVER_NULL);
-  RNA_def_property_ui_text(prop, "EEVEE HWRT", "Settings for the hardware ray query engine");
+  RNA_def_property_ui_text(prop, "EEVEE_RT", "Settings for the hardware ray query engine");
 
   /* Grease Pencil */
   prop = RNA_def_property(srna, "grease_pencil_settings", PROP_POINTER, PROP_NONE);

@@ -35,6 +35,7 @@
 
 #include "eevee_camera.hh"
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
 #include "eevee_sampling.hh"
 #include "eevee_shader.hh"
 #include "eevee_velocity_shared.hh"
@@ -898,6 +899,7 @@ void DepthOfField::render_internal(View &view,
           half_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
       setup_coc_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16);
 
+      offline_mark(inst_, "DOF.Setup");
       drw.submit(setup_ps_, view);
     }
     {
@@ -915,6 +917,7 @@ void DepthOfField::render_internal(View &view,
 
       stabilize_input_ = dof_buffer.stabilize_history_tx_;
       /* Outputs to reduced_*_tx_ mip 0. */
+      offline_mark(inst_, "DOF.Stabilize");
       drw.submit(stabilize_ps_, view);
 
       /* Swap history and output buffers, and retain the "new" history buffer until
@@ -938,6 +941,7 @@ void DepthOfField::render_internal(View &view,
       tiles_bg_tx_.current().acquire_2d(
           tile_res, gpu::TextureFormat::UFLOAT_11_11_10, usage_readwrite);
 
+      offline_mark(inst_, "DOF.Tiles");
       drw.submit(tiles_flatten_ps_, view);
 
       /* Used by tile_flatten and stabilize_ps pass. */
@@ -980,6 +984,7 @@ void DepthOfField::render_internal(View &view,
     downsample_tx_.acquire_2d(
         quarter_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
 
+    offline_mark(inst_, "DOF.Reduce");
     drw.submit(downsample_ps_, view);
 
     scatter_fg_indirect_buf_.clear_to_zero();
@@ -1008,6 +1013,7 @@ void DepthOfField::render_internal(View &view,
     weight_tx.current().acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16, usage_readwrite);
     occlusion_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16_16);
 
+    offline_mark(inst_, is_background ? "DOF.BackgroundGather" : "DOF.ForegroundGather");
     drw.submit(gather_ps, view);
 
     {
@@ -1019,6 +1025,7 @@ void DepthOfField::render_internal(View &view,
           half_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite_attach);
       weight_tx.current().acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16, usage_readwrite);
 
+      offline_mark(inst_, is_background ? "DOF.BackgroundFilter" : "DOF.ForegroundFilter");
       drw.submit(filter_ps, view);
 
       color_tx.previous().release();
@@ -1048,6 +1055,7 @@ void DepthOfField::render_internal(View &view,
     if (full_res) {
       GPU_framebuffer_clear_color(scatter_fb, double4(0.0));
     }
+    offline_mark(inst_, is_background ? "DOF.BackgroundScatter" : "DOF.ForegroundScatter");
     drw.submit(scatter_ps, view);
 
     /* Used by scatter pass. */
@@ -1065,6 +1073,7 @@ void DepthOfField::render_internal(View &view,
         half_res, gpu::TextureFormat::SFLOAT_16_16_16_16, usage_readwrite);
     hole_fill_weight_tx_.acquire_2d(half_res, gpu::TextureFormat::SFLOAT_16, usage_readwrite);
 
+    offline_mark(inst_, "DOF.Hole");
     drw.submit(hole_fill_ps_, view);
 
     /* NOTE: We do not filter the hole-fill pass as effect is likely to not be noticeable. */
@@ -1079,6 +1088,7 @@ void DepthOfField::render_internal(View &view,
 
     resolve_stable_color_tx_ = dof_buffer.stabilize_history_tx_;
 
+    offline_mark(inst_, "DOF.Resolve");
     drw.submit(resolve_ps_, view);
     scatter_fg_tx_.release();
     scatter_bg_tx_.release();

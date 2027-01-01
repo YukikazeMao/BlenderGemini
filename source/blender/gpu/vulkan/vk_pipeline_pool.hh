@@ -392,6 +392,7 @@ class VKPipelinePool : public NonCopyable {
    * shaders and fragment output. */
   VKPipelineMap<VKGraphicsInfo::VertexIn> vertex_input_libs_;
   VKPipelineMap<VKGraphicsInfo::Shaders> shaders_libs_;
+  bool local_static_libraries_ = false;
   VKPipelineMap<VKGraphicsInfo::FragmentOut> fragment_output_libs_;
 
  public:
@@ -454,7 +455,8 @@ class VKPipelinePool : public NonCopyable {
    * \param shaders_info: Description of the pipeline to compile.
    * \returns The handle of the compiled pipeline.
    */
-  VkPipeline get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info);
+  VkPipeline get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info,
+                                       VkPipelineCache parent_cache);
 
   /**
    * Get an existing or create a new fragment output library pipeline based on the provided info.

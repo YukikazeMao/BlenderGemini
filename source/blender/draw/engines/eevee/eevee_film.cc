@@ -13,6 +13,12 @@
  */
 
 #include "BLI_hash_c.hh"
+#include "BLI_time.hh"
+#include "BLI_path_utils.hh"
+#include "DNA_camera_types.h"
+#include "GPU_state.hh"
+#include "RE_engine.h"
+#include <cstdio>
 #include "BLI_rect.hh"
 #include "BLI_set.hh"
 
@@ -28,8 +34,11 @@
 
 #include "draw_view_data.hh"
 
+#include "MEM_guardedalloc.h"
 #include "eevee_film.hh"
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
+#include "engines/eevee_hwrt/hwrt_film.hh"
 
 namespace blender::eevee {
 
@@ -307,6 +316,438 @@ static eViewLayerEEVEEPassType with_light_pass_color_dependencies(eViewLayerEEVE
   return passes;
 }
 
+/* Animation-only raster history. The view, scene and shaders are borrowed for one
+ * frame. Only texture storage and value snapshots survive in RenderEngineFrameCache. */
+int Film::raster_mode()
+{
+  static const int mode = []() {
+    const char *s = BLI_getenv("BLENDER_EEVEE_FILM");
+    return s && s[0] >= '1' && s[0] <= '6' && !s[1] ? s[0] - '0' : 0;
+  }();
+  return mode;
+}
+
+/* Grouping trades distinct camera positions for additional lighting samples.
+ * Keep the original schedule unless the user explicitly requests it. */
+void Film::raster_schedule()
+{
+  if (!raster_ || raster_mode_ != 1 || inst_.sampling.sample_index() != 0) {
+    return;
+  }
+  const char *value = BLI_getenv("BLENDER_EEVEE_SURFACE_GROUP");
+  const std::string requested = value ? value : "";
+  const char *group = requested.empty() ? nullptr : requested.c_str();
+  if (group && BLI_getenv("BLENDER_EEVEE_FILM_LOG")) {
+    std::fprintf(stderr, "RasterGroup requested=%s eligible=%d bits=%u raycast=%d outline=%d "
+                         "volume=%d ddgi=%d planar=%d debug=%d\n",
+                 group, int(inst_.pipelines.deferred.can_group_surfaces()),
+                 uint(inst_.pipelines.deferred.closure_bits_get()), int(inst_.pipelines.has_raycast),
+                 int(inst_.outline.enabled()), int(inst_.volume.enabled()), int(inst_.ddgi_active()),
+                 int(inst_.light_probes.has_planars() || inst_.portals.enabled()), int(inst_.debug_mode));
+  }
+  if (!group || !ELEM(group[0], '2', '4') || group[1] || raster_budget_ % (group[0] - '0') ||
+      !inst_.pipelines.deferred.can_group_surfaces() || inst_.pipelines.has_raycast ||
+      inst_.outline.enabled() || inst_.volume.enabled() || inst_.ddgi_active() ||
+      inst_.light_probes.has_planars() || inst_.portals.enabled() || inst_.debug_mode != eDebugMode::DEBUG_NONE)
+  {
+    return;
+  }
+  auto &s = *raster_;
+  const int2 extent = render_extent_get();
+  s.surface_color.ensure_2d(RenderBuffers::color_format, extent);
+  s.surface_depth.ensure_2d(RenderBuffers::depth_format, extent,
+                            GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+  s.surface_velocity.ensure_2d(inst_.render_buffers.vector_tx_format(), extent);
+  if (s.surface_depth.is_valid() && s.surface_color.is_valid() && s.surface_velocity.is_valid()) {
+    surface_group_ = group[0] - '0';
+    grouped_rays_ = !BLI_getenv("BLENDER_EEVEE_FULL_RAYS");
+  }
+}
+
+bool Film::raster_repeat() const
+{
+  return surface_group_ > 1 && (inst_.sampling.sample_index() - 1) % surface_group_ != 0;
+}
+
+bool Film::raster_hold() const
+{
+  return surface_group_ > 1 && inst_.sampling.sample_index() % surface_group_ != 0 &&
+         !inst_.sampling.finished();
+}
+
+void Film::raster_surface(bool restore)
+{
+  if (!restore) {
+    surface_builds_++;
+  }
+  if (surface_group_ == 1) {
+    return;
+  }
+  auto &s = *raster_;
+  auto &rb = inst_.render_buffers;
+  GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_UPDATE |
+                     GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  auto transfer = [restore](gpu::Texture *cache, gpu::Texture *current) {
+    GPU_texture_copy(restore ? current : cache, restore ? cache : current);
+  };
+  transfer(s.surface_depth, rb.depth_tx);
+  transfer(s.surface_velocity, rb.vector_tx);
+  transfer(s.surface_color, rb.combined_tx);
+  GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+}
+
+bool Film::raster_probes() const
+{
+  return raster_ && (raster_fast() ||
+                     (raster_mode_ == 1 && BLI_getenv("BLENDER_EEVEE_REUSE_PROBES"))) &&
+         !BLI_getenv("BLENDER_EEVEE_SKIP_PROBE");
+}
+
+void Film::raster_swap()
+{
+  Texture::swap(combined_tx_.current(), raster_->combined[0]);
+  Texture::swap(combined_tx_.next(), raster_->combined[1]);
+  Texture::swap(weight_tx_.current(), raster_->weights[0]);
+  Texture::swap(weight_tx_.next(), raster_->weights[1]);
+  Texture::swap(depth_tx_, raster_->depth);
+  if (raster_probes()) {
+    Texture::swap(inst_.sphere_probes.octahedral_probes_texture(), raster_->sphere_atlas);
+  }
+}
+
+void Film::raster_init()
+{
+  if (inst_.is_hwrt_engine) {
+    return;
+  }
+  const bool viewport = inst_.is_viewport();
+  const int mode = raster_mode();
+  if (!mode || (!raster_ && !viewport)) {
+    return;
+  }
+  const auto &scene = *inst_.scene;
+  const auto &cfg = inst_.settings();
+  const auto *ob = inst_.camera_eval_object;
+  const auto *cam = ob && ob->type == OB_CAMERA ?
+                        reinterpret_cast<const blender::Camera *>(ob->data) : nullptr;
+  const int2 d = data_.extent;
+  const bool unsupported_view = viewport &&
+      (inst_.is_viewport_image_render || inst_.is_viewport_compositor_used ||
+       !cfg.taa_samples || !(cfg.flag & SCE_EEVEE_TAA_REPROJECTION) ||
+       inst_.v3d->shading.render_pass != EEVEE_RENDER_PASS_COMBINED ||
+       (uint(enabled_passes_) & ~uint(EEVEE_RENDER_PASS_DEPTH | EEVEE_RENDER_PASS_COMBINED)));
+  const bool unsupported_output = !viewport &&
+      (!cam || !inst_.camera_orig_object || (scene.r.scemode & R_MULTIVIEW) ||
+       (inst_.render->flag & RE_ENGINE_PREVIEW) || !scene.view_layers.is_single() ||
+       scene.r.subframe != 0.0f || scene.r.frame_step != 1 || cfg.time_limit > 0 ||
+       inst_.sampling.sample_count() < 2 || uint(enabled_passes_) != uint(EEVEE_RENDER_PASS_COMBINED));
+  if (unsupported_view || unsupported_output || (cam && ((cam->dof.flag & CAM_DOF_ENABLED) ||
+      cam->type != CAM_PERSP)) || inst_.camera.has_brown_conrady() || inst_.camera.is_panoramic() ||
+      (scene.r.mode & (R_MBLUR | R_BORDER)) || (cfg.flag & SCE_EEVEE_DLAA_ENABLED) ||
+      (cfg.oidn_flags & (viewport ? SCE_EEVEE_OIDN_VIEWPORT : SCE_EEVEE_OIDN_RENDER)) ||
+      inst_.sampling.use_custom_pixel_jitter_sample() || aovs_info.value_len || aovs_info.color_len ||
+      data_.scaling_factor != 1 || math::reduce_min(d) < 8 ||
+      math::reduce_max(d) > GPU_max_texture_size() || int64_t(d.x) * d.y > 9000000)
+  {
+    if (raster_) {
+      raster_->valid = false;
+      raster_ = nullptr;
+    }
+    return;
+  }
+  raster_mode_ = mode;
+  const int percent = mode == 3 || mode == 6 ? 75 : mode == 4 ? 67 : mode == 5 ? 50 : 100;
+  if (percent != 100) {
+    const int2 inner = (d * percent + 50) / 100;
+    if (viewport && BLI_getenv("BLENDER_EEVEE_FILM_LOG")) {
+      std::fprintf(stderr, "RasterView w=%d h=%d iw=%d ih=%d scale=%d\n",
+                   d.x, d.y, inner.x, inner.y, percent);
+    }
+    data_.render_extent = inner;
+    film_percent_ = percent;
+    const float2 ratio = float2(inner) / float2(d);
+    data_.texture_lod_bias = std::sqrt(ratio.x * ratio.y) / 1.5f;
+  }
+  if (viewport) {
+    return;
+  }
+  raster_budget_ = int(inst_.sampling.sample_count());
+  raster_->valid &= raster_->frame + 1 == scene.r.cfra && raster_->size == d &&
+                    raster_->camera == inst_.camera_orig_object->id.session_uid &&
+                    raster_->scene == scene.id.session_uid && raster_->samples == raster_budget_;
+}
+
+uint64_t Film::raster_phase() const
+{
+  if (!raster_ || !raster_->valid) {
+    return 0;
+  }
+  /* Preserve the well-stratified native prefix for final quality. Rotate
+   * short prefixes only, with a bounded eight-sample cycle. */
+  if (raster_budget_ >= 8 && !raster_fast() && film_percent_ == 100) {
+    return 0;
+  }
+  const uint64_t stride = raster_fast() ? (raster_mode_ >= 4 ? 1 : 2) :
+                                          std::min(raster_budget_, 4);
+  return (uint64_t(inst_.scene->r.cfra - 1) * stride) & 7u;
+}
+
+bool Film::raster_continuous() const
+{
+  const auto &s = *raster_;
+  const auto &camera = inst_.camera.data_get();
+  const auto &scene = *inst_.scene;
+  const uint32_t lighting = uint32_t(inst_.ddgi && inst_.ddgi->is_active()) |
+                            (uint32_t((inst_.settings().flag & SCE_EEVEE_SSR_ENABLED) != 0) << 1u);
+  const float3 z = -float3(camera.viewmat[0][2], camera.viewmat[1][2], camera.viewmat[2][2]);
+  for (const TimeMarker &marker : scene.markers) {
+    if (marker.frame == scene.r.cfra && marker.camera) {
+      return false;
+    }
+  }
+  return s.window == camera.winmat && s.layer == BLI_hash_string(inst_.view_layer->name) &&
+         s.lighting == lighting && s.exposure == scene.view_settings.exposure &&
+         s.border == temporal_border_ && math::distance(s.origin, camera.viewinv.location()) < 2.0f &&
+         math::dot(s.view_z.xyz(), z) > 0.90f;
+}
+
+void Film::raster_clock(const char *stage)
+{
+  static const bool enabled = BLI_getenv("BLENDER_EEVEE_FILM_PROFILE") != nullptr;
+  /* Opt-in stall isolation only. These fences change scheduling, so the native
+   * viewport benchmark explicitly rejects runs with this switch enabled. */
+  static const bool rt_fences = BLI_getenv("BLENDER_HWRT_STAGE_FENCES") != nullptr;
+  if (inst_.is_hwrt_engine ? !rt_fences : (!enabled || inst_.is_viewport())) {
+    return;
+  }
+  static thread_local double previous = 0;
+  GPU_finish();
+  const double now = BLI_time_now_seconds();
+  if (stage) {
+    std::fprintf(stderr, "%s frame=%d sample=%d stage=%s ms=%.5f\n",
+                 inst_.is_hwrt_engine ? "EEVEE_RT_CLOCK" : "RasterStage",
+                 inst_.scene->r.cfra, int(inst_.sampling.sample_index()), stage,
+                 1000.0 * (now - previous));
+  }
+  previous = now;
+}
+
+void Film::raster_seed(View &view, RayTraceBuffer &buffer, int2 extent)
+{
+  if (!(raster_fast() || grouped_rays_) || inst_.sampling.sample_index() != 1 || !raster_->valid ||
+      BLI_getenv("BLENDER_EEVEE_NO_SEED") || !raster_->radiance.is_valid() ||
+      raster_->radiance.size().xy() != extent || !raster_->guide[raster_->bank].is_valid() ||
+      inst_.settings().ray_tracing_method != RAYTRACE_EEVEE_METHOD_SCREEN ||
+      !raster_continuous())
+  {
+    return;
+  }
+  auto *shader = inst_.shaders.static_shader_get(FILM_RASTER_SEED);
+  if (!shader) {
+    return;
+  }
+  auto *out = buffer.feedback_ensure(false, extent);
+  if (!out) {
+    return;
+  }
+  GPU_memory_barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH |
+                     GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  PassSimple pass("Film.Raster.Radiance");
+  pass.init();
+  pass.state_set(DRW_STATE_NO_DRAW);
+  pass.shader_set(shader);
+  pass.bind_texture("rs_z", &inst_.render_buffers.depth_tx);
+  pass.bind_texture("rs_light", &raster_->radiance);
+  pass.bind_texture("rs_guide", &raster_->guide[raster_->bank]);
+  pass.bind_texture("rs_motion", &inst_.render_buffers.vector_tx);
+  pass.push_constant("rs_moving", inst_.velocity.raster_motion);
+  pass.push_constant("rs_current_jitter", data_.subpixel_offset);
+  pass.bind_image("rs_out", out);
+  pass.push_constant("rs_matrix", raster_->light_vp);
+  pass.push_constant("rs_row", raster_->view_z);
+  pass.push_constant("rs_jitter", raster_->light_jitter);
+  pass.push_constant("rs_border", data_.overscan);
+  pass.dispatch(int3(math::divide_ceil(extent, int2(8)), 1));
+  inst_.manager->submit(pass, view);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  buffer.history_persmat = view.persmat();
+  raster_seeded_ = true;
+}
+
+void Film::raster_retain(RayTraceBuffer &buffer)
+{
+  if (!(raster_fast() || grouped_rays_) || !raster_written_ || BLI_getenv("BLENDER_EEVEE_NO_SEED")) {
+    return;
+  }
+  Texture::swap(buffer.radiance_feedback_tx, raster_->radiance);
+  raster_->light_vp = buffer.history_persmat;
+  raster_->light_jitter = data_.subpixel_offset;
+}
+
+void Film::raster_resolve(View &view)
+{
+  auto &s = *raster_;
+  const auto &camera = inst_.camera.data_get();
+  const auto &scene = *inst_.scene;
+  const int2 size = data_.extent;
+  const int border = temporal_border_;
+  const int sample = int(inst_.sampling.sample_index());
+  const int first = raster_mode_ >= 4 ? 1 : 2;
+  const bool probe = raster_fast() && sample == first && raster_budget_ > first;
+  if (!probe && !inst_.sampling.finished()) {
+    return;
+  }
+  auto *shader = inst_.shaders.static_shader_get(FILM_RASTER_RESOLVE);
+  if (!shader || !is_valid_render_extent_) {
+    return;
+  }
+  const bool ddgi = inst_.ddgi && inst_.ddgi->is_active();
+  const bool ssr = (inst_.settings().flag & SCE_EEVEE_SSR_ENABLED) != 0;
+  const uint32_t lighting = uint32_t(ddgi) | (uint32_t(ssr) << 1u);
+  const float4 z = -float4(camera.viewmat[0][2], camera.viewmat[1][2],
+                          camera.viewmat[2][2], camera.viewmat[3][2]);
+  if (!raster_ready_) {
+    using F = gpu::TextureFormat;
+    bool changed = false;
+    for (int k : {0, 1}) {
+      changed |= s.history[k].ensure_2d(F::SFLOAT_16_16_16_16, size);
+      changed |= s.guide[k].ensure_2d(F::SFLOAT_32_32, size);
+      if (!s.history[k].is_valid() || !s.guide[k].is_valid()) {
+        s.valid = false;
+        return;
+      }
+    }
+    s.stats.ensure_2d(F::UINT_32, int2(1), GPU_TEXTURE_USAGE_SHADER_READ |
+                     GPU_TEXTURE_USAGE_SHADER_WRITE | GPU_TEXTURE_USAGE_ATOMIC);
+    if (!s.stats.is_valid()) {
+      s.valid = false;
+      return;
+    }
+    raster_reuse_ = s.valid && !changed && raster_continuous();
+    raster_ready_ = true;
+  }
+  if (probe && !raster_reuse_) {
+    return; /* A cut always gets the full user budget. */
+  }
+  if (probe) {
+    s.stats.clear(uint4(0));
+  }
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS |
+                     GPU_BARRIER_TEXTURE_UPDATE);
+  const int k = 1 - s.bank;
+  PassSimple pass("Film.Raster.Resolve");
+  pass.init();
+  pass.state_set(DRW_STATE_NO_DRAW);
+  pass.shader_set(shader);
+  pass.bind_resources(inst_.uniform_data);
+  pass.bind_texture("rf_color", &combined_tx_.current());
+  pass.bind_texture("rf_depth", &depth_tx_);
+  pass.bind_texture("rf_previous", &s.history[s.bank]);
+  pass.bind_texture("rf_guide", &s.guide[s.bank]);
+  pass.bind_texture("rf_motion", &inst_.render_buffers.vector_tx);
+  pass.push_constant("rf_moving", inst_.velocity.raster_motion);
+  pass.push_constant("rf_jitter", data_.subpixel_offset);
+  const int pixels = size.x * size.y;
+  const bool stage = BLI_getenv("BLENDER_EEVEE_STAGE_READ") &&
+                     size_t(pixels) * sizeof(float4) <= GPU_max_storage_buffer_size();
+  if (stage) {
+    s.output.resize(pixels);
+  }
+  pass.bind_ssbo("rf_packed", s.output);
+  pass.push_constant("rf_stage", stage);
+  pass.bind_image("rf_out", &s.history[k]);
+  pass.bind_image("rf_save", &s.guide[k]);
+  pass.bind_image("rf_stats", &s.stats);
+  pass.push_constant("rf_reuse", raster_reuse_);
+  pass.push_constant("rf_probe", probe);
+  pass.push_constant("rf_border", border);
+  /* A full native exposure already integrates spatially and, with SSR,
+   * temporally. Avoid accumulating an interpolated edge a second time. */
+  const bool native = film_percent_ == 100 && !raster_fast() && raster_budget_ >= 8 &&
+                      surface_group_ == 1;
+  const float cap = native ? (ddgi ? 0.08f : ssr ? 0.12f : 0.16f) :
+                            (ddgi ? 0.42f : ssr && !raster_fast() ? 0.55f : 0.76f);
+  pass.push_constant("rf_cap", cap);
+  pass.push_constant("rf_prev_vp", s.vp);
+  pass.push_constant("rf_prev_z", s.view_z);
+  pass.dispatch(int3(math::divide_ceil(size, int2(8)), 1));
+  inst_.manager->submit(pass, view);
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_TEXTURE_FETCH |
+                     GPU_BARRIER_SHADER_IMAGE_ACCESS);
+  if (probe) {
+    /* One uint, sampled at a fixed 4x4 stride. The decision applies to this frame.
+     * Geometry/shading are full-screen, so a high rejection ratio raises the whole budget. */
+    uint32_t changed = 0;
+    GPU_texture_read(s.stats, GPU_DATA_UINT, 0, &changed);
+    const int2 count = math::divide_ceil(size, int2(4));
+    raster_change_ = float(changed) / float(count.x * count.y);
+    /* Short exposures have a higher noise floor. A widespread change
+     * always gets the full budget regardless of the reconstruction scale. */
+    const float stable = first == 1 ? 0.31f : 0.16f;
+    const int target = raster_change_ < stable ? first :
+                       raster_change_ < stable + 0.18f ? 2 * first : raster_budget_;
+    /* DDGI needs subsequent updates after its initial probe warm-up. */
+    inst_.sampling.finish_raster_prefix(uint64_t(ddgi ? std::max(4, target) : target));
+  }
+  if (!inst_.sampling.finished()) {
+    return;
+  }
+  if (stage) {
+    /* Queue DMA before the engine finishes the sample. Join only when Blender
+     * asks for Combined. The CPU allocation and pass ownership stay unchanged. */
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+    GPU_storagebuf_sync_to_host(s.output);
+    staged_ = true;
+  }
+  s.vp = camera.persmat;
+  s.window = camera.winmat;
+  s.origin = camera.viewinv.location();
+  s.view_z = z;
+  s.frame = scene.r.cfra;
+  s.layer = BLI_hash_string(inst_.view_layer->name);
+  s.camera = inst_.camera_orig_object->id.session_uid;
+  s.scene = scene.id.session_uid;
+  s.exposure = scene.view_settings.exposure;
+  s.lighting = lighting;
+  s.size = size;
+  s.border = border;
+  s.samples = raster_budget_;
+  raster_written_ = true;
+}
+
+void Film::raster_finish(bool complete)
+{
+  if (!raster_) {
+    return;
+  }
+  if (surface_group_ > 1) {
+    inst_.pipelines.deferred.release_raster_rays();
+    inst_.gbuffer.release();
+  }
+  auto &s = *raster_;
+  s.valid = complete && raster_written_;
+  if (s.valid) {
+    s.bank = 1 - s.bank;
+    if (raster_probes() && !probe_cached_) {
+      s.probe_frame = probe_animated_ ? s.frame - 16 : s.frame;
+      s.probe_key = probe_key_;
+    }
+  }
+  if (BLI_getenv("BLENDER_EEVEE_FILM_LOG")) {
+    std::fprintf(stderr, "RasterFilm frame=%d mode=%d commit=%d reuse=%d scale=%d samples=%d "
+                         "budget=%d change=%.6f light=%u seeded=%d cached=%d group=%d surfaces=%d traces=%d motion=%d local=%d dma=%d\n",
+                 inst_.scene->r.cfra, raster_mode_, int(s.valid), int(raster_reuse_),
+                 film_percent_, int(inst_.sampling.sample_index()), raster_budget_,
+                 double(raster_change_), s.lighting, int(raster_seeded_), int(probe_cached_),
+                 surface_group_, surface_builds_, ray_builds_, int(inst_.velocity.raster_motion),
+                 int(raster_fast() && BLI_getenv("BLENDER_EEVEE_LOCAL")),
+                 int(raster_written_ && BLI_getenv("BLENDER_EEVEE_STAGE_READ") &&
+                     s.output.size() == int64_t(s.size.x) * s.size.y));
+  }
+  raster_swap();
+  raster_ = nullptr;
+}
+
 void Film::init(const int2 &extent, const rcti *output_rect)
 {
   using namespace math;
@@ -385,6 +826,11 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     /* Sharpen the LODs (1.5x) to avoid TAA filtering causing over-blur (see #122941). */
     data_.texture_lod_bias = 1.0f / (data_.scaling_factor * 1.5f);
   }
+  int dlss_mode = 0;
+  const int request = inst_.is_hwrt_engine ? inst_.scene->hwrt.viewport_reconstruction : 0;
+  /* OptiX consumes the same linear HDR, material guides and motion as RR, at native resolution. */
+  const bool optix = request == 12;
+  const bool select_dlss = request >= 5 && request <= 12;
   {
     rcti fallback_rect;
     if (BLI_rcti_is_empty(output_rect)) {
@@ -398,6 +844,43 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     data_.offset = int2(output_rect->xmin, output_rect->ymin);
     data_.extent_inv = 1.0f / float2(data_.extent);
     data_.render_extent = divide_ceil(data_.extent, int2(data_.scaling_factor));
+    init_temporal_scale();
+    raster_init();
+    /* A failed evaluation may still present the current Film. Subsequent frames
+     * must go back to native rendering, until the user changes mode or size. */
+    if (request != dlss_failed_mode_ || data_.extent != dlss_failed_extent_) {
+      dlss_failed_mode_ = 0;
+    }
+    if (dlss_failed_mode_) {
+      inst_.info_append("GPU reconstruction unavailable. Using RT Film. Change preset to retry.");
+    }
+    else if (select_dlss && !raster_ && film_percent_ == 100 &&
+        !inst_.is_baking() && inst_.scene->hwrt.debug_mode == 0 &&
+        inst_.camera.is_perspective() && !inst_.camera.has_brown_conrady() &&
+        inst_.camera.overscan() == 0.0f && data_.scaling_factor == 1 &&
+        (enabled_passes_ & EEVEE_RENDER_PASS_COMBINED) && data_.extent == display_extent &&
+        data_.extent.x <= GPU_max_texture_size() && data_.extent.y <= GPU_max_texture_size())
+    {
+      const bool rr = request <= 8;
+      int2 inner = data_.extent;
+      if (optix || GPU_dlss_input_size(rr, request - (rr ? 5 : 8), data_.extent.x, data_.extent.y,
+                              inner.x, inner.y))
+      {
+        dlss_mode = request;
+        data_.render_extent = inner;
+        if (inner != data_.extent) {
+          const float2 ratio = float2(inner) / float2(data_.extent);
+          film_percent_ = std::min(99, int(100.0f * ratio.x + 0.5f));
+          data_.texture_lod_bias = std::sqrt(ratio.x * ratio.y) / 1.5f;
+        }
+      }
+      else {
+        inst_.info_append("NVIDIA NGX unavailable. Using RT Film.");
+      }
+    }
+    else if (select_dlss && !inst_.is_baking()) {
+      inst_.info_append("GPU reconstruction inactive: check projection, border, overscan, pixel size and render pass.");
+    }
     data_.overscan = overscan_pixels_get(inst_.camera.overscan(), data_.render_extent);
     data_.render_extent += data_.overscan * 2;
 
@@ -561,7 +1044,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     const int oidn_flag = inst_.is_viewport() ? SCE_EEVEE_OIDN_VIEWPORT : SCE_EEVEE_OIDN_RENDER;
     /* Skip the split and the extra buffers entirely for converged offline renders. */
     const bool live_view = inst_.is_viewport() && !inst_.is_viewport_image_render;
-    if ((inst_.settings().oidn_flags & oidn_flag) && data_.combined_id >= 0 &&
+    if (!select_dlss && (inst_.settings().oidn_flags & oidn_flag) && data_.combined_id >= 0 &&
         is_valid_render_extent_ && (live_view || inst_.sampling.sample_count() < 64))
     {
       data_.oidn_id = data_.color_len;
@@ -589,7 +1072,7 @@ void Film::init(const int2 &extent, const rcti *output_rect)
   }
   {
     int2 weight_extent = (inst_.camera.is_panoramic() || inst_.camera.has_brown_conrady() ||
-                          (data_.scaling_factor > 1)) ?
+                          (data_.scaling_factor > 1 || film_percent_ != 100)) ?
                              data_.extent :
                              int2(1);
 
@@ -600,12 +1083,12 @@ void Film::init(const int2 &extent, const rcti *output_rect)
     gpu::TextureFormat cryptomatte_format = gpu::TextureFormat::SFLOAT_32_32_32_32;
 
     int reset = 0;
+    if (raster_) {
+      raster_swap();
+      enabled_categories_ |= PASS_CATEGORY_DATA;
+      data_.depth_id = 0;
+    }
     reset += depth_tx_.ensure_2d(depth_format, data_.extent);
-    reset += combined_tx_.current().ensure_2d(color_format, data_.extent);
-    reset += combined_tx_.next().ensure_2d(color_format, data_.extent);
-    /* Two layers, one for nearest sample weight and one for weight accumulation. */
-    reset += weight_tx_.current().ensure_2d_array(weight_format, weight_extent, 2);
-    reset += weight_tx_.next().ensure_2d_array(weight_format, weight_extent, 2);
     reset += color_accum_tx_.ensure_2d_array(color_format,
                                              (data_.color_len > 0) ? data_.extent : int2(1),
                                              (data_.color_len > 0) ? data_.color_len : 1);
@@ -623,12 +1106,23 @@ void Film::init(const int2 &extent, const rcti *output_rect)
         depth_format,
         (enabled_passes_ & EEVEE_RENDER_PASS_DENOISING_DEPTH) ? data_.extent : int2(1));
 
-    const bool want_dlaa = ((inst_.settings().flag & SCE_EEVEE_DLAA_ENABLED) != 0) &&
-                           !inst_.camera.is_panoramic() && is_valid_render_extent_ &&
-                           (data_.combined_id != -1) && GPU_dlaa_is_supported();
+    if (dlaa_handle_ && (dlss_mode_ == 12) != (dlss_mode == 12)) {
+      GPU_dlaa_destroy(dlaa_handle_);
+      dlaa_handle_ = nullptr;
+    }
+    if (assign_if_different(dlss_mode_, dlss_mode)) {
+      dlaa_history_valid_ = false;
+      inst_.sampling.reset();
+      reset++;
+    }
+    const bool request_rr = (dlss_mode > 0 && dlss_mode <= 8) || dlss_mode == 12;
+    const bool want_dlaa = dlss_mode != 0 ||
+                           (!select_dlss && (inst_.settings().flag & SCE_EEVEE_DLAA_ENABLED) &&
+                            !inst_.camera.is_panoramic() && is_valid_render_extent_ &&
+                            data_.combined_id != -1 && GPU_dlaa_is_supported());
     if (want_dlaa) {
       if (dlaa_handle_ == nullptr) {
-        dlaa_handle_ = GPU_dlaa_create();
+        dlaa_handle_ = GPU_dlaa_create(dlss_mode == 12);
       }
     }
     else if (dlaa_handle_ != nullptr) {
@@ -636,6 +1130,44 @@ void Film::init(const int2 &extent, const rcti *output_rect)
       dlaa_handle_ = nullptr;
     }
     const bool enable_dlaa = want_dlaa && (dlaa_handle_ != nullptr);
+    if (assign_if_different(use_rr_, enable_dlaa && request_rr)) {
+      dlaa_history_valid_ = false;
+      reset++;
+    }
+    /* Bypass Film TAA only for the live beauty view. Coverage, render passes and
+     * offline sampling still need their separate full resolution accumulators. */
+    const bool direct = enable_dlaa && dlss_mode && inst_.is_viewport() &&
+                        !inst_.is_viewport_image_render && data_.display_id == -1 &&
+                        data_.background_opacity == 1.0f && !data_.aov_color_len &&
+                        !data_.aov_value_len &&
+                        !(uint(enabled_passes_) & ~uint(EEVEE_RENDER_PASS_COMBINED |
+                                                        EEVEE_RENDER_PASS_DEPTH));
+    if (assign_if_different(dlss_direct_, direct)) {
+      inst_.sampling.reset();
+      reset++;
+    }
+    /* A direct view never samples Film history. Leave valid descriptors for the
+     * shared copy shader but do not allocate or clear a second full-size TAA bank. */
+    const int2 accum_extent = direct ? int2(1) : data_.extent;
+    if (direct) {
+      weight_extent = int2(1);
+    }
+    if (inst_.is_hwrt_engine && is_valid_render_extent_ &&
+        data_.combined_id >= 0 && !oidn_enabled() && !data_.aov_color_len && !data_.aov_value_len &&
+        !(uint(enabled_passes_) & ~uint(EEVEE_RENDER_PASS_COMBINED | EEVEE_RENDER_PASS_DEPTH)))
+    {
+      weight_extent = int2(1);
+    }
+    reset += combined_tx_.current().ensure_2d(color_format, accum_extent);
+    reset += combined_tx_.next().ensure_2d(color_format, accum_extent);
+    reset += weight_tx_.current().ensure_2d_array(weight_format, weight_extent, 2);
+    reset += weight_tx_.next().ensure_2d_array(weight_format, weight_extent, 2);
+    const int2 input_size = dlss_mode ? data_.render_extent : data_.extent;
+    const int2 history_size = use_rr_ && dlss_mode != 12 && inst_.is_viewport() ? data_.extent : int2(1);
+    reset += rr_history_.current().ensure_2d(color_format, history_size);
+    reset += rr_history_.next().ensure_2d(color_format, history_size);
+    rr_hit.ensure_2d(gpu::TextureFormat::SFLOAT_32, use_rr_ ? input_size : int2(1),
+                     GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
     if (assign_if_different(use_dlaa_, enable_dlaa)) {
       inst_.sampling.reset();
       reset++;
@@ -646,16 +1178,22 @@ void Film::init(const int2 &extent, const rcti *output_rect)
       data_.depth_id = 0;
       const eGPUTextureUsage dlaa_usage = GPU_TEXTURE_USAGE_SHADER_READ |
                                          GPU_TEXTURE_USAGE_SHADER_WRITE;
-      reset += dlaa_color_tx_.ensure_2d(color_format, data_.extent, dlaa_usage);
-      reset += dlaa_depth_tx_.ensure_2d(depth_format, data_.extent, dlaa_usage);
-      reset += dlaa_mv_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16, data_.extent, dlaa_usage);
+      reset += dlaa_color_tx_.ensure_2d(color_format, input_size, dlaa_usage);
+      reset += dlaa_depth_tx_.ensure_2d(depth_format, input_size, dlaa_usage);
+      reset += dlaa_mv_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16, input_size, dlaa_usage);
       reset += dlaa_output_tx_.ensure_2d(color_format, data_.extent, dlaa_usage);
+      for (Texture *t : {rr_normal_.ptr(), rr_diffuse_.ptr(), rr_specular_.ptr()}) {
+        reset += t->ensure_2d(color_format, use_rr_ ? input_size : int2(1), dlaa_usage);
+      }
     }
     else {
       dlaa_color_tx_.free();
       dlaa_depth_tx_.free();
       dlaa_mv_tx_.free();
       dlaa_output_tx_.free();
+      rr_normal_.free();
+      rr_diffuse_.free();
+      rr_specular_.free();
     }
 
     if (reset > 0) {
@@ -676,6 +1214,11 @@ void Film::init(const int2 &extent, const rcti *output_rect)
 
 void Film::sync()
 {
+  film_temporal_init();
+  integrator_sync();
+  if (raster_ || film_percent_ != 100) {
+    temporal_border_ = overscan_pixels_get(inst_.camera.overscan(), data_.extent);
+  }
   /* We use a fragment shader for viewport because we need to output the depth.
    *
    * Compute shader is also used to work around Metal/Intel iGPU issues concerning
@@ -689,31 +1232,36 @@ void Film::sync()
    */
   /* The fragment shader path below is only safe to call once per frame, so force the
    * compute path for panoramic to avoid a race between accumulate calls. */
-  use_compute_ = !inst_.is_viewport() || inst_.camera.is_panoramic() || use_dlaa_ || oidn_enabled() ||
+  use_compute_ = inst_.is_hwrt_engine || !inst_.is_viewport() || inst_.camera.is_panoramic() ||
+                 use_dlaa_ || oidn_enabled() ||
                  GPU_type_matches(GPU_DEVICE_INTEL, GPU_OS_MAC, GPU_DRIVER_ANY) ||
                  GPU_type_matches_ex(
                      GPU_DEVICE_QUALCOMM, GPU_OS_WIN, GPU_DRIVER_ANY, GPU_BACKEND_VULKAN);
 
-  eShaderType shader = inst_.camera.is_panoramic() ? FILM_COMP_PANORAMIC :
-                                                     (use_compute_ ? FILM_COMP : FILM_FRAG);
-
-  /* TODO(fclem): Shader variation for scaled resolution. */
-
-  gpu::Shader *sh = inst_.shaders.static_shader_get(shader);
-  accumulate_ps_.init();
-  init_pass(accumulate_ps_, sh);
-  /* Sync with rendering passes. */
-  accumulate_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-  if (use_compute_) {
-    accumulate_ps_.dispatch(int3(math::divide_ceil(data_.extent, int2(FILM_GROUP_SIZE)), 1));
+  if (inst_.is_hwrt_engine) {
+    rt_passes_sync();
   }
   else {
-    accumulate_ps_.push_constant("display_only", &display_only_);
-    accumulate_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    accumulate_ps_.init();
+    eShaderType shader = inst_.camera.is_panoramic() ? FILM_COMP_PANORAMIC :
+                                                       (use_compute_ ? FILM_COMP : FILM_FRAG);
+    /* TODO(fclem): Shader variation for scaled resolution. */
+
+    gpu::Shader *sh = inst_.shaders.static_shader_get(shader);
+    init_pass(accumulate_ps_, sh);
+    /* Sync with rendering passes. */
+    accumulate_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
+    if (use_compute_) {
+      accumulate_ps_.dispatch(int3(math::divide_ceil(data_.extent, int2(FILM_GROUP_SIZE)), 1));
+    }
+    else {
+      accumulate_ps_.push_constant("display_only", &display_only_);
+      accumulate_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    }
   }
 
-  copy_ps_.init();
-  if (use_compute_ && inst_.is_viewport()) {
+  if (!inst_.is_hwrt_engine && use_compute_ && inst_.is_viewport()) {
+    copy_ps_.init();
     init_pass(copy_ps_, inst_.shaders.static_shader_get(FILM_COPY));
     copy_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     copy_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
@@ -737,21 +1285,47 @@ void Film::sync()
     dlaa_prep_ps_.bind_ubo("camera_next", &(*velocity.camera_steps[step_next]));
     dlaa_prep_ps_.bind_texture("depth_tx", &rbuffers.depth_tx);
     dlaa_prep_ps_.bind_texture("combined_tx", &combined_final_tx_);
-    dlaa_prep_ps_.bind_texture("film_color_tx", &pre_dlaa_tx_);
+    dlaa_prep_ps_.bind_texture("film_color_tx", &pre_dlaa_tx_,
+                               GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
     dlaa_prep_ps_.bind_texture("native_tx", &combined_tx_.current());
     dlaa_prep_ps_.push_constant("use_oidn", &oidn_output_valid_);
     dlaa_prep_ps_.bind_texture("film_depth_tx", &depth_tx_);
     dlaa_prep_ps_.bind_texture("vector_tx", &rbuffers.vector_tx);
+    dlaa_prep_ps_.bind_texture("rr_color_tx", &rbuffers.rp_color_tx);
+    dlaa_prep_ps_.bind_texture("rr_value_tx", &rbuffers.rp_value_tx);
+    dlaa_prep_ps_.bind_image("rr_normal_img", &rr_normal_);
+    dlaa_prep_ps_.bind_image("rr_diffuse_img", &rr_diffuse_);
+    dlaa_prep_ps_.bind_image("rr_specular_img", &rr_specular_);
+    dlaa_prep_ps_.push_constant("rr_active", use_rr_);
     dlaa_prep_ps_.bind_image("dlaa_color_img", &dlaa_color_tx_);
     dlaa_prep_ps_.bind_image("dlaa_depth_img", &dlaa_depth_tx_);
     dlaa_prep_ps_.bind_image("dlaa_mv_img", &dlaa_mv_tx_);
     dlaa_prep_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
-    dlaa_prep_ps_.dispatch(int3(math::divide_ceil(data_.extent, int2(FILM_GROUP_SIZE)), 1));
+    const int2 input_size = dlss_mode_ ? data_.render_extent : data_.extent;
+    dlaa_prep_ps_.dispatch(int3(math::divide_ceil(input_size, int2(FILM_GROUP_SIZE)), 1));
 
     gpu::Shader *resolve_sh = inst_.shaders.static_shader_get(FILM_DLAA_RESOLVE);
     dlaa_resolve_ps_.state_set(DRW_STATE_NO_DRAW);
     dlaa_resolve_ps_.shader_set(resolve_sh);
+    dlaa_resolve_ps_.bind_ubo("camera_prev", &(*velocity.camera_steps[STEP_PREVIOUS]));
     dlaa_resolve_ps_.bind_texture("film_color_tx", &pre_dlaa_tx_);
+    dlaa_resolve_ps_.bind_texture("rr_history_tx", &rr_history_.current(),
+                                  GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
+    dlaa_resolve_ps_.bind_texture("rr_motion_tx", &dlaa_mv_tx_);
+    dlaa_resolve_ps_.bind_texture("dlss_input_tx", &dlaa_color_tx_,
+                                  GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR});
+    dlaa_resolve_ps_.bind_image("dlss_view_depth_img", &depth_tx_);
+    dlaa_resolve_ps_.push_constant("direct_view", dlss_direct_);
+    dlaa_resolve_ps_.push_constant("ngx_valid", &dlaa_output_valid_);
+    dlaa_resolve_ps_.bind_texture("rr_hit_tx", &rr_hit);
+    dlaa_resolve_ps_.bind_texture("rr_surface_tx", &rr_normal_);
+    dlaa_resolve_ps_.push_constant("linear_depth", use_rr_);
+    dlaa_resolve_ps_.bind_texture("rr_depth_tx", &dlaa_depth_tx_);
+    dlaa_resolve_ps_.bind_image("rr_next_img", &rr_history_.next());
+    dlaa_resolve_ps_.push_constant("rr_reuse", &rr_reuse_);
+    dlaa_resolve_ps_.push_constant("rr_jitter", &data_.subpixel_offset);
+    dlaa_resolve_ps_.push_constant("rr_store", use_rr_ && dlss_mode_ != 12 && inst_.is_viewport() &&
+                                               !BLI_getenv("BLENDER_HWRT_RR_RAW"));
     dlaa_resolve_ps_.bind_image("out_combined_img", &dlaa_output_tx_);
     dlaa_resolve_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
     dlaa_resolve_ps_.dispatch(int3(math::divide_ceil(data_.extent, int2(FILM_GROUP_SIZE)), 1));
@@ -781,15 +1355,19 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
   RenderBuffers &rbuffers = inst_.render_buffers;
   VelocityModule &velocity = inst_.velocity;
 
+  pass.specialize_constant(sh, "correct_grid", temporal_border_ >= 0);
   pass.specialize_constant(sh, "enabled_categories", uint(enabled_categories_));
   pass.specialize_constant(sh, "samples_len", &data_.samples_len);
   pass.specialize_constant(sh, "use_reprojection", &use_reprojection_);
   pass.specialize_constant(sh, "scaling_factor", data_.scaling_factor);
-  pass.specialize_constant(sh, "combined_id", &data_.combined_id);
+  pass.specialize_constant(sh, "combined_id",
+                           &pass == &rt_passes_ps_ ? &accumulate_combined_ : &data_.combined_id);
   pass.specialize_constant(sh, "display_id", &data_.display_id);
   pass.specialize_constant(sh, "normal_id", &data_.normal_id);
   pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_ALWAYS);
   pass.shader_set(sh);
+  pass.push_constant("film_border", temporal_border_);
+  pass.push_constant("film_handoff", &temporal_mix_);
   /* For viewport, only previous motion is supported.
    * Still bind previous step to avoid undefined behavior. */
   eVelocityStep step_next = inst_.is_viewport() ? STEP_PREVIOUS : STEP_NEXT;
@@ -799,7 +1377,12 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
   pass.bind_ubo("camera_curr", &(*velocity.camera_steps[STEP_CURRENT]));
   pass.bind_ubo("camera_next", &(*velocity.camera_steps[step_next]));
   pass.bind_texture("depth_tx", &rbuffers.depth_tx);
-  pass.bind_texture("combined_tx", &combined_final_tx_, filter);
+  if (&pass == &copy_ps_ && temporal_candidate_) {
+    pass.bind_texture("combined_tx", &handoff_tx_, filter);
+  }
+  else {
+    pass.bind_texture("combined_tx", &combined_final_tx_, filter);
+  }
   pass.bind_texture("vector_tx", &rbuffers.vector_tx);
   pass.bind_texture("rp_color_tx", &rbuffers.rp_color_tx);
   pass.bind_texture("rp_value_tx", &rbuffers.rp_value_tx);
@@ -827,20 +1410,26 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
 
 void Film::end_sync()
 {
-  use_reprojection_ = inst_.sampling.interactive_mode() && !inst_.camera.is_panoramic();
-
-  if (inst_.wants_hwrt_gi()) {
-    /* Keep the shared Film shader unchanged. In progressive HG use its minimum
-     * Karis weight parameter to retain isolated samples of small bright sources. */
-    data_.exposure_scale = (inst_.is_viewport() && use_reprojection_) ?
-                               pow2f(inst_.scene->view_settings.exposure) :
-                               1.0e-4f;
+  use_reprojection_ = dlss_direct_ ||
+                      (inst_.sampling.interactive_mode() && !inst_.camera.is_panoramic());
+  if (temporal_border_ >= 0) {
+    /* A warped view needs the RT sensor mapping for display reprojection. */
+    use_reprojection_ &= !inst_.camera.has_brown_conrady() || temporal_candidate_;
+    if (inst_.camera.camera_changed() || inst_.camera.overscan_changed() ||
+        inst_.velocity.camera_changed_projection())
+    {
+      invalidate_history();
+    }
   }
 
   /* Just bypass the reprojection and reset the accumulation. */
   if (inst_.is_viewport() && !use_reprojection_ && inst_.sampling.is_reset()) {
     use_reprojection_ = false;
     invalidate_history();
+  }
+
+  if (temporal_) {
+    film_temporal_sync();
   }
 
   aovs_info.push_update();
@@ -852,13 +1441,25 @@ void Film::end_sync()
    * We still need to update it once per sample afterward. */
   update_sample_table();
 
-  inst_.manager->warm_shader_specialization(accumulate_ps_);
-  inst_.manager->warm_shader_specialization(copy_ps_);
+  if (inst_.is_hwrt_engine) {
+    if (needs_auxiliary_) {
+      inst_.manager->warm_shader_specialization(rt_passes_ps_);
+    }
+  }
+  else {
+    inst_.manager->warm_shader_specialization(accumulate_ps_);
+    if (inst_.is_viewport() && use_compute_) {
+      inst_.manager->warm_shader_specialization(copy_ps_);
+    }
+  }
   inst_.manager->warm_shader_specialization(cryptomatte_post_ps_);
 }
 
 float2 Film::pixel_jitter_get() const
 {
+  if (inst_.is_hwrt_engine) {
+    return rt_pixel_phase();
+  }
   float2 jitter = inst_.sampling.rng_2d_get(SAMPLING_FILTER_U);
 
   if (!use_box_filter && data_.filter_radius < M_SQRT1_2 && !inst_.camera.is_panoramic() &&
@@ -919,6 +1520,10 @@ int Film::cryptomatte_layer_len_get() const
 
 void Film::update_sample_table()
 {
+  if (inst_.is_hwrt_engine) {
+    rt_sample_table();
+    return;
+  }
   /* Offset in render target pixels. */
   data_.subpixel_offset = pixel_jitter_get();
 
@@ -935,6 +1540,17 @@ void Film::update_sample_table()
   if (inst_.camera.is_panoramic()) {
     /* Samples are jittered and weighted on the GPU (see `panoramic_sample_get`). */
     data_.samples_len = FILM_PANORAMIC_SAMPLE_LEN;
+  }
+  else if (film_percent_ != 100) {
+    /* Center first. Per-pixel fractions, weights and nearest data samples are
+     * evaluated in the shader; no scale-specific pipeline permutations. */
+    for (int k = 0; k < 9; ++k) {
+      const int i = k == 0 ? 4 : (k == 4 ? 0 : k);
+      data_.samples[k].texel = int2(i % 3 - 1, i / 3 - 1);
+      data_.samples[k].weight = -1.0f;
+    }
+    data_.samples_len = 9;
+    data_.samples_weight_total = -1.0f;
   }
   else if (data_.scaling_factor > 1) {
     /* For this case there might be no valid samples for some pixels.
@@ -1059,10 +1675,21 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
   combined_final_tx_ = combined_final_tx;
 
   display_only_ = false;
-  inst_.manager->submit(accumulate_ps_, view);
-
-  combined_tx_.swap();
-  weight_tx_.swap();
+  const bool direct = dlss_direct_;
+  if (inst_.is_hwrt_engine) {
+    rt_submit(view);
+  }
+  else if (!direct) {
+    inst_.manager->submit(accumulate_ps_, view);
+    weight_tx_.swap();
+    combined_tx_.swap();
+  }
+  if (raster_) {
+    raster_resolve(view);
+  }
+  if (sequence_ && inst_.sampling.finished()) {
+    sequence_resolve(view);
+  }
 
   /* Interactive frames are temporal inputs. A static render is one independent
    * image, even when Film takes many samples to produce it. */
@@ -1074,22 +1701,35 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
    * viewport fade early to avoid running two neural filters on every redraw. */
   const uint64_t samples = temporal ? 1 : inst_.sampling.sample_index();
   const bool visible_sample = complete || (inst_.is_viewport() && !inst_.is_viewport_image_render);
-  oidn_output_valid_ = oidn_enabled() && visible_sample &&
+  const bool stable_oidn = temporal_border_ < 0 || (!temporal && complete);
+  oidn_output_valid_ = oidn_enabled() && stable_oidn && visible_sample &&
                        denoise_lighting(view, samples);
   pre_dlaa_tx_ = oidn_output_valid_ ? oidn_combined_tx_ : combined_tx_.current();
   if (use_dlaa_ && (temporal || complete)) {
     inst_.manager->submit(dlaa_prep_ps_, view);
 
     GPUDLAAParams dlaa_params = {};
+    if (active_rt_projection && active_rt_projection->owns(inst_)) {
+      dlaa_params.sample_ticket = active_rt_projection->ticket();
+      rt_mark(inst_, "RT.ExternalSubmit");
+    }
     dlaa_params.color_tx = dlaa_color_tx_;
     dlaa_params.depth_tx = dlaa_depth_tx_;
     dlaa_params.motion_tx = dlaa_mv_tx_;
     dlaa_params.output_tx = dlaa_output_tx_;
-    dlaa_params.width = data_.extent.x;
-    dlaa_params.height = data_.extent.y;
+    dlaa_params.width = dlss_mode_ ? data_.render_extent.x : data_.extent.x;
+    dlaa_params.height = dlss_mode_ ? data_.render_extent.y : data_.extent.y;
+    dlaa_params.output_width = data_.extent.x;
+    dlaa_params.output_height = data_.extent.y;
+    dlaa_params.optix = dlss_mode_ == 12;
+    dlaa_params.interactive = temporal;
+    dlaa_params.quality = dlss_mode_ && !dlaa_params.optix ? dlss_mode_ - (use_rr_ ? 5 : 8) : 0;
     if (temporal) {
-      dlaa_params.jitter_x = -data_.subpixel_offset.x * data_.scaling_factor;
-      dlaa_params.jitter_y = -data_.subpixel_offset.y * data_.scaling_factor;
+      /* window_translate_m4 shifts the projection by +offset in the original
+       * Blender texture coordinates. RR uses the unflipped input textures. */
+      const float jitter_scale = (dlss_mode_ ? 1.0f : -1.0f) * data_.scaling_factor;
+      dlaa_params.jitter_x = data_.subpixel_offset.x * jitter_scale;
+      dlaa_params.jitter_y = data_.subpixel_offset.y * jitter_scale;
     }
     /* Lens distortion remaps positions but the velocity buffer is undistorted.
      * Do not reuse that history until both motion endpoints can be remapped. */
@@ -1097,18 +1737,81 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
                         inst_.camera.camera_changed() || inst_.camera.overscan_changed() ||
                         inst_.velocity.camera_changed_projection() || inst_.camera.has_brown_conrady();
 
-    dlaa_output_valid_ = GPU_dlaa_evaluate(dlaa_handle_, dlaa_params);
-    if (dlaa_output_valid_) {
+    if (dlss_mode_) {
+      const int now = inst_.scene->r.cfra;
+      dlaa_params.reset |= now != rr_frame_ && now != rr_frame_ + 1;
+      rr_frame_ = now;
+    }
+    if (use_rr_) {
+      dlaa_params.diffuse = rr_diffuse_;
+      dlaa_params.specular = rr_specular_;
+      dlaa_params.normal_roughness = rr_normal_;
+      dlaa_params.hit = rr_hit;
+      /* Blender images are bottom-up. Express the Y flip in projection space.
+       * NGX uses row vectors. Use forward clip Z with positive linear depth for RR. */
+      const auto &p = inst_.camera.data_get().winmat;
+      for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+          dlaa_params.world_to_view[c * 4 + r] = view.viewmat()[c][r];
+          dlaa_params.view_to_clip[c * 4 + r] = p[c][r];
+        }
+        dlaa_params.view_to_clip[c * 4 + 1] = -p[c][1];
+        dlaa_params.view_to_clip[c * 4 + 2] = 0.5f * (p[c][3] + p[c][2]);
+      }
+    }
+    rt_mark(inst_, dlaa_params.optix ? "RT.OptixSubmit" : use_rr_ ? "RT.RRSubmit" : "RT.SRSubmit");
+    dlaa_output_valid_ = !dlss_failed_mode_ && GPU_dlaa_evaluate(dlaa_handle_, dlaa_params);
+    rt_mark(inst_, dlaa_output_valid_ ? "RT.ExternalResolve" : "RT.ExternalFallback");
+    rt_mark(inst_, "RT.InferenceReturn");
+    if (dlss_mode_) {
+      if (!dlaa_output_valid_) {
+        dlss_failed_mode_ = dlss_mode_;
+        dlss_failed_extent_ = data_.extent;
+        inst_.info_append(dlaa_params.optix ? "OptiX 不可用，回退到当前帧" : "DLSS 不可用，回退到当前帧");
+      }
+      if (BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+        std::fprintf(stderr, "%s frame=%d temporal=%d reset=%d submitted=%d size=%dx%d input=%dx%d quality=%d direct=%d\n",
+                     dlaa_params.optix ? "OPTIX" : use_rr_ ? "DLSS_RR" : "DLSS_SR",
+                     rr_frame_, int(temporal), int(dlaa_params.reset), int(dlaa_output_valid_),
+                     data_.extent.x, data_.extent.y, dlaa_params.width, dlaa_params.height,
+                     dlaa_params.quality, int(direct));
+      }
+    }
+    if (dlaa_output_valid_ || direct) {
+      /* On a failed inference, present the current input with valid depth. Never
+       * read an uninitialized output or seed history from the fallback image. */
+      rr_reuse_ = dlaa_output_valid_ && use_rr_ && temporal && !dlaa_params.reset;
       inst_.manager->submit(dlaa_resolve_ps_, view);
+      if (dlaa_output_valid_ && use_rr_ && !dlaa_params.optix && inst_.is_viewport()) {
+        rr_history_.swap();
+      }
+      dlaa_output_valid_ = true;
     }
   }
 
-  dlaa_history_valid_ = temporal && dlaa_output_valid_;
+  dlaa_history_valid_ = temporal && dlaa_output_valid_ && !dlss_failed_mode_;
   display_combined_tx_ = dlaa_output_valid_ ? static_cast<gpu::Texture *>(dlaa_output_tx_) :
                                              pre_dlaa_tx_;
 
-  /* copy_ps_ reads in_combined_tx so it must run after the swap. */
-  inst_.manager->submit(copy_ps_, view);
+  if (temporal_candidate_) {
+    film_temporal_present();
+  }
+  if (rt_beauty_ && inst_.is_viewport()) {
+    playback_end();
+  }
+  /* Present reads the newly published image. Never present on an offline submit. */
+  if (inst_.is_viewport()) {
+    if (inst_.is_hwrt_engine) {
+      present_combined(view);
+    }
+    else if (use_compute_) {
+      inst_.manager->submit(copy_ps_, view);
+    }
+  }
+
+  if (temporal_) {
+    film_trace(&view);
+  }
 
   /* Use history after first sample. */
   if (data_.use_history == 0) {
@@ -1118,6 +1821,9 @@ void Film::accumulate(View &view, gpu::Texture *combined_final_tx)
 
 void Film::display()
 {
+  if (temporal_) {
+    film_trace(nullptr);
+  }
   BLI_assert(inst_.is_viewport());
 
   /* Acquire dummy render buffers for correct binding. They will not be used. */
@@ -1134,7 +1840,12 @@ void Film::display()
   display_combined_tx_ = dlaa_output_valid_ ? dlaa_output_tx_ :
                          oidn_output_valid_ ? oidn_combined_tx_ : combined_tx_.current();
   display_only_ = true;
-  DRW_manager_get()->submit(use_compute_ ? copy_ps_ : accumulate_ps_, drw_view);
+  if (inst_.is_hwrt_engine) {
+    present_combined(drw_view);
+  }
+  else {
+    DRW_manager_get()->submit(use_compute_ ? copy_ps_ : accumulate_ps_, drw_view);
+  }
 
   inst_.render_buffers.release();
 
@@ -1148,6 +1859,16 @@ void Film::cryptomatte_sort()
 
 float *Film::read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset)
 {
+  if (staged_ && raster_written_ && raster_ && pass_type == EEVEE_RENDER_PASS_COMBINED &&
+      layer_offset == 0)
+  {
+    auto &s = *raster_;
+    const size_t values = size_t(s.size.x) * s.size.y * 4;
+    auto *rgba = static_cast<float *>(MEM_new_uninitialized(values * sizeof(float), __func__));
+    GPU_storagebuf_read(s.output, rgba);
+    staged_ = false;
+    return rgba;
+  }
   gpu::Texture *pass_tx = this->get_pass_texture(pass_type, layer_offset);
 
   GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
@@ -1167,6 +1888,12 @@ float *Film::read_pass(eViewLayerEEVEEPassType pass_type, int layer_offset)
 
 gpu::Texture *Film::get_pass_texture(eViewLayerEEVEEPassType pass_type, int layer_offset)
 {
+  if (raster_written_ && raster_ && pass_type == EEVEE_RENDER_PASS_COMBINED && layer_offset == 0) {
+    return raster_->history[1 - raster_->bank];
+  }
+  if (sequence_output_ && pass_type == EEVEE_RENDER_PASS_COMBINED && layer_offset == 0) {
+    return sequence_output_;
+  }
   ePassStorageType storage_type = pass_storage_type(pass_type);
   const bool is_value = storage_type == PASS_STORAGE_VALUE;
   const bool is_cryptomatte = storage_type == PASS_STORAGE_CRYPTOMATTE;

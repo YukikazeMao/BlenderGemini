@@ -26,6 +26,8 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include "GPU_pipeline_warmup.hh"
+
 namespace blender {
 
 static CLG_LogRef LOG = {"gpu.vulkan"};
@@ -1359,7 +1361,13 @@ VkPipeline VKShader::ensure_and_get_compute_pipeline(
   return vk_pipeline;
 }
 
-bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_states)
+void vk_warm_graphics_pipeline(const PipelineWarmup &job)
+{
+  static_cast<VKShader *>(job.shader)->ensure_graphics_pipelines({&job.state, 1}, true);
+}
+
+bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_states,
+                                         bool warm_only)
 {
   BLI_assert(!is_compute_shader_);
 
@@ -1417,12 +1425,15 @@ bool VKShader::ensure_graphics_pipelines(Span<shader::PipelineState> pipeline_st
     bool pipeline_created = false;
     VkPipeline vk_pipeline = device.pipelines.get_or_create_graphics_pipeline(
         graphics_info, is_static_shader_, vk_pipeline_base_, name_get(), pipeline_created);
-    has_precompiled_pipelines_ = true;
+    /* Concurrent warm-ups only populate the device's synchronized map. */
+    if (!warm_only) {
+      has_precompiled_pipelines_ = true;
+    }
     UNUSED_VARS_NDEBUG(pipeline_created);
     if (vk_pipeline == VK_NULL_HANDLE) {
       return false;
     }
-    if (vk_pipeline_base_ == VK_NULL_HANDLE) {
+    if (!warm_only && vk_pipeline_base_ == VK_NULL_HANDLE) {
       vk_pipeline_base_ = vk_pipeline;
     }
   }

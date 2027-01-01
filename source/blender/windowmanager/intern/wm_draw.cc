@@ -8,6 +8,8 @@
  * Handle OpenGL buffers for windowing, also paint cursor.
  */
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -27,7 +29,9 @@
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_rect.hh"
+#include "BLI_time.hh"
 #include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
@@ -66,6 +70,7 @@
 #include "wm.hh"
 #include "wm_draw.hh"
 #include "wm_event_system.hh"
+#include "wm_event_types.hh"
 #include "wm_surface.hh"
 #include "wm_window.hh"
 #include "wm_window_private.hh"
@@ -1267,7 +1272,78 @@ static void wm_draw_window_onscreen(bContext *C, wmWindow *win, int view)
   GPU_debug_group_end();
 }
 
-static void wm_draw_window(bContext *C, wmWindow *win)
+/* In a single fullscreen RT preview there is often spare host time even
+ * when the queue is busy. Submit the offscreen View3D before pacing the
+ * final window blit. Never wait for device completion. */
+struct PlaybackPresent {
+  int frame = -1;
+  double ready = 0.0;
+  double deadline = 0.0;
+  double tick = 0.0;
+  double delay = 0.0;
+  int cap = 0;
+  bool trace = false;
+};
+
+static void wm_playback_present(const bContext *C, wmWindow &window, PlaybackPresent &state)
+{
+  bScreen *screen = WM_window_get_active_screen(&window);
+  wmTimer *timer = screen->animtimer;
+  if (!timer || timer->win != &window || !timer->customdata ||
+      (timer->flags & WM_TIMER_TAGGED_FOR_REMOVAL) || screen->state != SCREENFULL ||
+      !CTX_wm_manager(C)->windows.is_single() ||
+      GPU_backend_get_type() != GPU_BACKEND_VULKAN)
+  {
+    return;
+  }
+  const auto &play = *static_cast<const ScreenAnimData *>(timer->customdata);
+  /* Only the explicit per-scene preset produces a deadline. Reject a
+   * stale timer after a scene switch or a clock discontinuity. */
+  if (!play.scene || play.scene != window.scene || play.sequential_deadline == 0.0 ||
+      !std::isfinite(play.sequential_deadline) ||
+      play.sequential_deadline > timer->time_last + 0.023)
+  {
+    return;
+  }
+  static const int cap = []() {
+    const char *value = BLI_getenv("BLENDER_HWRT_FILM_LEAD_US");
+    return value ? int(std::clamp(std::strtol(value, nullptr, 10), 0L, 10000L)) : 10000;
+  }();
+  static const bool trace = BLI_getenv("BLENDER_HWRT_FILM_PRESENTER") != nullptr;
+  state.cap = cap;
+  state.trace = trace;
+  state.frame = play.scene->r.cfra;
+  state.ready = BLI_time_now_seconds();
+  state.deadline = play.sequential_deadline;
+  state.tick = timer->time_last;
+  if (cap == 0) {
+    return;
+  }
+  for (const wmEventHandler &handler : window.runtime->modalhandlers) {
+    if (handler.type == WM_HANDLER_TYPE_OP) {
+      state.cap = -1;
+      return;
+    }
+  }
+  for (const wmEvent &event : window.runtime->event_queue) {
+    if (ISKEYBOARD(event.type) || ISMOUSE_BUTTON(event.type) || ISMOUSE_WHEEL(event.type)) {
+      state.cap = -2;
+      return;
+    }
+  }
+  const double end = state.deadline - 0.00140;
+  if (state.ready >= state.tick && state.ready + 0.00040 < end) {
+    GPU_flush();
+    const double before = BLI_time_now_seconds();
+    const int delay = int(std::clamp((end - before) * 1.0e6, 0.0, double(cap)));
+    if (delay >= 250) {
+      BLI_time_sleep_precise_us(delay);
+      state.delay = BLI_time_now_seconds() - before;
+    }
+  }
+}
+
+static void wm_draw_window(bContext *C, wmWindow *win, PlaybackPresent &present)
 {
   PRF_scope(ProfileCategory::Draw);
   GPU_context_begin_frame(static_cast<GPUContext *>(win->runtime->gpuctx));
@@ -1292,6 +1368,9 @@ static void wm_draw_window(bContext *C, wmWindow *win)
   /* Draw area regions into their own frame-buffer. This way we can redraw
    * the areas that need it, and blit the rest from existing frame-buffers. */
   wm_draw_window_offscreen(C, win, stereo);
+  if (!stereo && screen->animtimer) {
+    wm_playback_present(C, *win, present);
+  }
 
   /* Now we draw into the window frame-buffer, in full window coordinates. */
   if (!stereo) {
@@ -1748,10 +1827,20 @@ void wm_draw_update(bContext *C)
       /* Notifiers for screen redraw. */
       ED_screen_ensure_updated(C, wm, &win);
 
-      wm_draw_window(C, &win);
+      PlaybackPresent present;
+      wm_draw_window(C, &win, present);
       wm_draw_update_clear_window(C, &win);
 
+      const double before = present.trace ? BLI_time_now_seconds() : 0.0;
       wm_window_swap_buffer_release(&win);
+      if (present.trace) {
+        const double now = BLI_time_now_seconds();
+        fprintf(stderr,
+                "FilmPresent frame=%d tick=%.7f ready=%.7f wait=%.7f swap=%.7f "
+                "done=%.7f deadline=%.7f cap=%d\n",
+                present.frame, present.tick, present.ready, present.delay, before, now,
+                present.deadline, present.cap);
+      }
       PRF_frame_mark_end("Window Drawing"_ustr);
     }
   }

@@ -6,6 +6,14 @@
  * \ingroup eevee
  */
 
+#include "BLI_hash_mm2a.hh"
+#include "BLI_path_utils.hh"
+#include "DNA_light_types.h"
+#include "DNA_node_types.h"
+#include "DNA_world_types.h"
+#include "BKE_main.hh"
+#include "DNA_lightprobe_types.h"
+#include "DEG_depsgraph_query.hh"
 #include "eevee_lightprobe_sphere.hh"
 #include "eevee_instance.hh"
 
@@ -26,6 +34,17 @@ void SphereProbeModule::init()
     /* TODO(jbakker): should we check on the subtype as well? Now it also populates even when
      * there are other light probes in the scene. */
     update_probes_next_sample_ = DEG_id_type_any_exists(instance_.depsgraph, ID_LP);
+    if (update_probes_next_sample_ && instance_.film.raster_active()) {
+      if (const Main *main = DEG_get_bmain(instance_.depsgraph)) {
+        update_probes_next_sample_ = false;
+        for (const blender::LightProbe &probe : main->lightprobes) {
+          if (probe.type == LIGHTPROBE_TYPE_SPHERE) {
+            update_probes_next_sample_ = true;
+            break;
+          }
+        }
+      }
+    }
   }
   update_probes_this_sample_ = update_probes_next_sample_;
 
@@ -133,16 +152,87 @@ bool SphereProbeModule::ensure_atlas()
   return false;
 }
 
+static void probe_hash(uint32_t &key, const auto &field)
+{
+  key = BLI_hash_mm2(reinterpret_cast<const unsigned char *>(&field), sizeof(field), key);
+}
+
+void Film::raster_visible_object(ObjectRef &ob)
+{
+  /* Invalidate on visibility changes of directly linked objects, but
+   * amortize transient particles and duplis to the normal refresh period. */
+  if (ob.object->type != OB_LAMP) {
+    if (!ob.is_dupli()) {
+      uint32_t object_key = 0;
+      probe_hash(object_key, DEG_get_original(ob.object)->id.session_uid);
+      probe_key_ ^= object_key;
+    }
+    return;
+  }
+  probe_hash(probe_key_, ObjectKey(ob).hash());
+  const blender::Light &light = *reinterpret_cast<const blender::Light *>(ob.object->data);
+  probe_hash(probe_key_, ob.object_to_world());
+  probe_hash(probe_key_, light.type);
+  probe_hash(probe_key_, float3(light.r, light.g, light.b));
+  probe_hash(probe_key_, light.energy);
+  probe_hash(probe_key_, light.exposure);
+  probe_hash(probe_key_, light.temperature);
+  probe_hash(probe_key_, light.radius);
+  probe_animated_ |= light.adt != nullptr || (light.nodetree && light.nodetree->adt);
+}
+
 void SphereProbeModule::end_sync()
 {
   const bool atlas_resized = ensure_atlas();
+  const bool full = instance_.is_hwrt_engine && instance_.full_gi_environment();
+  if (full != full_environment_) {
+    full_environment_ = full;
+    /* A stale full cube suppresses the extracted world sun in the hit shader.
+     * Keep the generation monotonic so an old CDF can never match a new sky. */
+    if (!full) {
+      hwrt_world_.ensure_cube(gpu::TextureFormat::SFLOAT_32_32_32_32, 1,
+                              GPU_TEXTURE_USAGE_SHADER_READ);
+    }
+    instance_.light_probes.world_sphere_.do_render = true;
+  }
   if (atlas_resized) {
     instance_.light_probes.world_sphere_.do_render = true;
   }
   const bool world_updated = instance_.light_probes.world_sphere_.do_render;
+  /* Offline Film may amortize object captures on request. The world and its
+   * spherical harmonics are always refreshed. Never carry over a changed layout. */
+  Film &film = instance_.film;
+  film.probe_cached_ = false;
+  if (film.raster_probes() && !instance_.light_probes.sphere_map_.is_empty()) {
+    const RasterFilmCache &history = *film.raster_;
+    uint32_t &key = film.probe_key_;
+    const blender::World *world = instance_.scene->world;
+    const bool animated = world && (world->adt || (world->nodetree && world->nodetree->adt));
+    film.probe_animated_ |= animated;
+    probe_hash(key, world ? world->id.session_uid : 0u);
+    probe_hash(key, instance_.light_probes.world_sphere_.atlas_coord);
+    probe_hash(key, probe_render_extent());
+    for (auto item : instance_.light_probes.sphere_map_.items()) {
+      const SphereProbe &probe = item.value;
+      probe_hash(key, item.key.hash());
+      probe_hash(key, probe.atlas_coord);
+      probe_hash(key, probe.location);
+      probe_hash(key, probe.clipping_distances);
+    }
+    const int age = instance_.scene->r.cfra - history.probe_frame;
+    film.probe_cached_ = !atlas_resized && !animated && !film.probe_animated_ &&
+                         history.valid && key == history.probe_key &&
+                         age > 0 && age < (film.raster_mode_ >= 4 ? 16 : 8) &&
+                         film.raster_continuous();
+  }
   /* Detect if we need to render probe objects. */
   update_probes_next_sample_ = false;
   for (SphereProbe &probe : instance_.light_probes.sphere_map_.values()) {
+    if (film.probe_cached_) {
+      probe.do_render = false;
+      probe.use_for_render = true;
+      continue;
+    }
     if (atlas_resized || world_updated) {
       /* Last minute tagging. */
       probe.do_render = true;

@@ -17,6 +17,8 @@
 #include "GPU_debug.hh"
 #include "GPU_matrix.hh"
 #include "GPU_platform.hh"
+#include "GPU_pipeline_warmup.hh"
+#include "BLI_task.hh"
 
 #include "shader_tool/processor.hh"
 
@@ -39,6 +41,25 @@ extern "C" char datatoc_gpu_shader_colorspace_lib_glsl[];
 static CLG_LogRef LOG = {"gpu.shader"};
 
 namespace gpu {
+
+#ifdef WITH_VULKAN_BACKEND
+void vk_warm_graphics_pipeline(const PipelineWarmup &job);
+#endif
+
+void warm_graphics_pipelines(Span<PipelineWarmup> batch)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    threading::parallel_for(batch.index_range(), 1, [&](IndexRange range) {
+      for (const PipelineWarmup &job : batch.slice(range)) {
+        vk_warm_graphics_pipeline(job);
+      }
+    });
+  }
+#else
+  UNUSED_VARS(batch);
+#endif
+}
 
 void Shader::dump_source_to_disk(StringRef shader_name,
                                  StringRef shader_name_with_stage_name,

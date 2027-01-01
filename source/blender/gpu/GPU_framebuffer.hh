@@ -415,6 +415,13 @@ void GPU_framebuffer_multi_viewports_set(gpu::FrameBuffer *gpu_fb,
                                          const int viewport_rects[GPU_MAX_VIEWPORTS][4]);
 
 /**
+ * Limit rasterization to origin-aligned extents, one per viewport, until the next bind.
+ * Optional optimization for Vulkan. Other backends retain their normal render areas.
+ */
+void GPU_framebuffer_multi_scissors_set(gpu::FrameBuffer *fb,
+                                        const int extents[GPU_MAX_VIEWPORTS][2]);
+
+/**
  * Return the viewport offset and size in a int quadruple: (x, y, width, height).
  * \note Viewport and scissor size is stored per frame-buffer.
  */

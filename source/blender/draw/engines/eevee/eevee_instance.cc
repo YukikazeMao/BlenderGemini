@@ -15,11 +15,14 @@
 #include "BKE_camera.h"
 #include "BKE_global.hh"
 #include "BKE_object.hh"
+#include "BKE_report.hh"
 #include "BKE_scene.hh"
 
 #include "BLI_path_utils.hh"
 #include "BLI_rect.hh"
 #include "BLI_time.hh"
+#include "engines/eevee_hwrt/hwrt_film.hh"
+#include "GPU_capabilities.hh"
 #include "BLI_timecode.hh"
 
 #include "BLT_translation.hh"
@@ -34,12 +37,21 @@
 #include "ED_view3d.hh"
 #include "GPU_context.hh"
 #include "GPU_pass.hh"
+#include "GPU_state.hh"
+#include "GPU_storage_buffer.hh"
+#include "GPU_compute.hh"
+#include "GPU_texture.hh"
+#include "gpu_shader_create_info.hh"
+#include "MEM_guardedalloc.h"
 #include "GPU_work_in_flight.hh"
 #include "IMB_imbuf_types.hh"
 
 #include "RE_pipeline.h"
 
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
+#include <atomic>
+#include "engines/eevee_hwrt/hwrt_options.hh"
 
 #include "DNA_particle_types.h"
 
@@ -78,11 +90,32 @@ bool Instance::wants_hwrt_shadows() const
          !is_baking() && !camera.is_panoramic();
 }
 
+bool Instance::use_rt_reconstruction() const
+{
+  const bool final_nrd = !is_viewport() && !is_baking() &&
+                         scene->hwrt.viewport_reconstruction == 4;
+  const int oidn = final_nrd ? SCE_EEVEE_OIDN_RENDER : SCE_EEVEE_OIDN_VIEWPORT;
+  return is_hwrt_engine && (final_nrd || (is_viewport() && !is_viewport_image_render)) &&
+         scene->hwrt.viewport_reconstruction > 0 && scene->hwrt.viewport_reconstruction <= 4 &&
+         scene->hwrt.debug_mode == 0 &&
+         !camera.is_panoramic() && !(settings().oidn_flags & oidn) &&
+         !(settings().flag & SCE_EEVEE_DLAA_ENABLED);
+}
+
+bool Instance::full_gi_environment() const
+{
+  return wants_hwrt_gi() &&
+         ((scene->hwrt.gi_features & 16) != 0 || BLI_getenv("BLENDER_HWRT_FULL_ENV"));
+}
+
 bool Instance::wants_hwrt_gi() const
 {
   return is_hwrt_engine && scene->hwrt.gi_mode == 1 && !is_baking() &&
-         !use_studio_light() && !camera.is_panoramic();
+         !use_studio_light() && !camera.is_panoramic() &&
+         GPU_max_compute_shader_storage_blocks() >= 18;
 }
+
+static void trace_view_phase(const char *phase);
 
 void Instance::init()
 {
@@ -173,6 +206,7 @@ void Instance::init(const int2 &output_res,
 {
   this->draw_ctx = DRW_context_get();
 
+  trace_view_phase("init");
   render = render_;
   depsgraph = depsgraph_;
   camera_orig_object = camera_object_;
@@ -265,7 +299,9 @@ void Instance::init(const int2 &output_res,
   if (ddgi) {
     ddgi->init();
   }
-  rt_thickness.init();
+  if (rt_thickness) {
+    rt_thickness->init();
+  }
   vbao.init();
   depth_of_field.init();
   shadows.init();
@@ -281,7 +317,8 @@ void Instance::init(const int2 &output_res,
   lookdev.init(&lookdev_rect);
 
   /* Request static shaders */
-  ShaderGroups shader_request = DEFERRED_LIGHTING_SHADERS | SHADOW_SHADERS | FILM_SHADERS |
+  const ShaderGroups output_shaders = is_hwrt_engine ? HWRT_FILM_SHADERS : FILM_SHADERS;
+  ShaderGroups shader_request = DEFERRED_LIGHTING_SHADERS | SHADOW_SHADERS | output_shaders |
                                 HIZ_SHADERS | SPHERE_PROBE_SHADERS | VOLUME_PROBE_SHADERS |
                                 LIGHT_CULLING_SHADERS;
   SET_FLAG_FROM_TEST(shader_request, depth_of_field.enabled(), DEPTH_OF_FIELD_SHADERS);
@@ -290,6 +327,20 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, motion_blur.postfx_enabled(), MOTION_BLUR_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_fast_gi(), FAST_GI_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, raytracing.use_raytracing(), RAYTRACING_SHADERS);
+
+  if (is_hwrt_engine && is_viewport() && !is_viewport_image_render && GPU_ray_query_support() &&
+      !BLI_getenv("BLENDER_HWRT_SERIAL_START"))
+  {
+    /* Opportunistic only. Do not add an extra readiness barrier for unused paths. */
+    ShaderGroups warm = ShaderGroups::NONE;
+    if (is_hwrt_engine && scene->hwrt.gi_mode == 1 && GPU_max_compute_shader_storage_blocks() < 18) {
+      info_append_i18n("Hardware GI requires 18 storage buffers. Using the compatible lighting path");
+    }
+    SET_FLAG_FROM_TEST(warm, wants_hwrt_gi(), HWRT_VIEW_GI);
+    SET_FLAG_FROM_TEST(warm, wants_hwrt_shadows(), HWRT_VIEW_SHADOW);
+    SET_FLAG_FROM_TEST(warm, raytracing.wants_hwrt(), HWRT_VIEW_REFLECTION);
+    shaders.static_shaders_load_async(warm);
+  }
 
   loaded_shaders = ShaderGroups::NONE;
   loaded_shaders |= shaders.static_shaders_load_async(shader_request);
@@ -322,8 +373,38 @@ void Instance::init(const int2 &output_res,
   skip_render_ = !is_loaded(needed_shaders) || !film.is_valid_render_extent();
 
   if (!samples_in_flight) {
-    /** Allow up to 3 samples in flight on the GPU. */
-    samples_in_flight = gpu::WorkInFlight::create(3);
+    /* Let the next shutter sync overlap the last submitted sample. */
+    bool deep = is_image_render && !is_viewport() && !is_hwrt_engine && !ddgi_active() &&
+                      !is_baking() && motion_blur.postfx_enabled() && G.background &&
+                      GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+                      !BLI_getenv("EEVEE_THREE_SLOTS") && GPU_mem_stats_supported() &&
+                      render && !(render->flag & RE_ENGINE_PREVIEW) && !camera.is_panoramic() &&
+                      !(scene->r.scemode & R_MULTIVIEW);
+    if (deep) {
+      int total = 0, available = 0;
+      GPU_mem_stats_get(&total, &available);
+      /* Leave room for attachments and staging at large output sizes. */
+      const int64_t pixels = int64_t(render->resolution_x) * render->resolution_y;
+      deep = total > 0 && available > std::max<int64_t>(
+          std::max(total / 4, 1024 * 1024), pixels * 128 / 1024);
+    }
+    if (is_hwrt_engine && is_image_render && !is_viewport() && !is_baking() &&
+        GPU_backend_get_type() == GPU_BACKEND_VULKAN && render &&
+        !(render->flag & RE_ENGINE_PREVIEW) && !(scene->r.scemode & R_MULTIVIEW) &&
+        !camera.is_panoramic() && hwrt::Options::flag("BLENDER_HWRT_OUTPUT_QUEUE", true))
+    {
+      /* Vulkan keeps resources live until the recorded timeline value is
+       * retired. Never reuse a slot early and never grow an unbounded queue. */
+      rt_in_flight = hwrt::Options::integer("BLENDER_HWRT_OUTPUT_DEPTH", 2, 1, 3);
+      if (GPU_mem_stats_supported()) {
+        int total = 0, available = 0;
+        GPU_mem_stats_get(&total, &available);
+        if (total > 0 && available < std::max(total / 8, 512 * 1024)) {
+          rt_in_flight = 1;
+        }
+      }
+    }
+    samples_in_flight = gpu::WorkInFlight::create(rt_in_flight ? rt_in_flight : deep ? 5 : 3);
   }
 }
 
@@ -355,7 +436,9 @@ void Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
   if (ddgi) {
     ddgi->init();
   }
-  rt_thickness.init();
+  if (rt_thickness) {
+    rt_thickness->init();
+  }
   vbao.init();
   depth_of_field.init();
   shadows.init();
@@ -400,8 +483,18 @@ void Instance::update_eval_members()
  * well as querying temp texture pool. All DRWPasses should be ready by the end end_sync().
  * \{ */
 
+/* Opt-in viewport host spans. Wall time includes waits for earlier GPU submissions. */
+static void trace_view_phase(const char *phase)
+{
+  static const bool enabled = BLI_getenv("EEVEE_VIEW_TRACE") != nullptr;
+  if (enabled) {
+    std::fprintf(stderr, "ViewPhase %s %.9f\n", phase, BLI_time_now_seconds());
+  }
+}
+
 void Instance::begin_sync()
 {
+  trace_view_phase("begin");
   /* Needs to be first for sun light parameters.
    * Also not skipped to be able to request world shader.
    * If engine shaders are not ready, will skip the pipeline sync. */
@@ -411,6 +504,9 @@ void Instance::begin_sync()
     return;
   }
 
+  if (is_hwrt_engine && !is_viewport()) {
+    film.offline_begin();
+  }
   materials.begin_sync();
   velocity.begin_sync(); /* NOTE: Also syncs camera. */
   lights.begin_sync();
@@ -421,6 +517,7 @@ void Instance::begin_sync()
   cryptomatte.begin_sync();
   sphere_probes.begin_sync();
   light_probes.begin_sync();
+  film.raster_sync_begin();
 
   depth_of_field.sync();
   raytracing.sync();
@@ -441,7 +538,9 @@ void Instance::begin_sync()
   consumers.shadows = wants_hwrt_shadows();
   consumers.diffuse = wants_hwrt_gi();
   rt_scene.begin_sync(consumers);
-  rt_thickness.begin_sync();
+  if (rt_thickness) {
+    rt_thickness->begin_sync();
+  }
   outline.begin_sync();
   volume_probes.sync();
   lookdev.sync();
@@ -486,9 +585,17 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
     return;
   }
 
+  if (is_hwrt_engine && film.offline_inspecting()) {
+    film.offline_object(*ob, ob_ref.is_dupli() || ob_ref.instances_count() != 1);
+  }
+
   if (partsys_is_visible && ob != draw_ctx->object_edit) {
     auto sync_hair = [&](const HairParticleInfo &info) { sync.sync_curves(ob_ref, &info); };
     foreach_hair_particle(*this, ob_ref, sync_hair);
+  }
+
+  if (film.raster_active()) {
+    film.raster_visible_object(ob_ref);
   }
 
   if (object_is_visible) {
@@ -526,6 +633,7 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
 
 void Instance::end_sync()
 {
+  trace_view_phase("objects");
   if (skip_render_) {
     /* We might run in the case where the next check sets skip_render_ to false after the
      * begin_sync was skipped, which would call `end_sync` function with invalid data. */
@@ -557,8 +665,20 @@ void Instance::end_sync()
   if (ddgi) {
     ddgi->select_closest_volume();
   }
+  const bool trace_rt = is_hwrt_engine && !is_viewport() && hwrt::film_options().trace;
+  const double rt_start = trace_rt ? BLI_time_now_seconds() : 0.0;
+  trace_view_phase("rt");
   const RTSceneModule::Changes changes = rt_scene.end_sync(
       ddgi ? ddgi->active_volume_transform() : nullptr);
+  const double rt_end = trace_rt ? BLI_time_now_seconds() : 0.0;
+  trace_view_phase("finish");
+  volume.finish_lighting();
+  rt_scene.finish_fragments();
+  if (trace_rt) {
+    std::fprintf(stderr, "FilmRTScene frame=%d build=%.4f fragments=%.4f\n",
+                 scene->r.cfra, 1e3 * (rt_end - rt_start),
+                 1e3 * (BLI_time_now_seconds() - rt_end));
+  }
   if (is_hwrt_engine && !is_baking() && !use_studio_light()) {
     const bool secondary = raytracing.wants_hwrt() || wants_hwrt_gi();
     const bool requested = secondary || wants_hwrt_shadows();
@@ -571,7 +691,12 @@ void Instance::end_sync()
     if (secondary && hwrt_raster_geometry) {
       info_append_i18n("Curves, hair and point clouds are visible to rasterization only");
     }
-    if (requested && !rt_scene.is_valid()) {
+    /* Background sampling resynchronizes queued fallback materials before it
+     * renders. An empty first sync is not the final ray scene. Persisting its
+     * warning would also invalidate a completed animation frame. */
+    const bool retrying = !is_viewport() &&
+                          (materials.queued_shaders_count > 0 || materials.queued_textures_count > 0);
+    if (requested && !rt_scene.is_valid() && !retrying) {
       info_append_i18n("No traceable mesh geometry. Using raster lighting");
     }
     if (BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
@@ -585,16 +710,20 @@ void Instance::end_sync()
   if (ddgi) {
     ddgi->end_sync(changes); /* Can reset accumulation when probe settings change. */
   }
-  rt_thickness.end_sync();
+  if (rt_thickness) {
+    rt_thickness->end_sync();
+  }
   sampling.end_sync();
   subsurface.end_sync();
   film.end_sync();
   cryptomatte.end_sync();
+  trace_view_phase("pipeline");
   pipelines.end_sync();
   outline.sync();
   light_probes.end_sync();
   sphere_probes.end_sync();
   planar_probes.end_sync();
+  trace_view_phase("synced");
   portals.end_sync();
 
   depsgraph_last_update_ = DEG_get_update_count(depsgraph);
@@ -602,20 +731,44 @@ void Instance::end_sync()
 
 void Instance::render_sync()
 {
+  const double sync_start = BLI_time_now_seconds();
   manager->begin_sync();
 
   begin_sync();
+  film.raster_clock("sync_begin");
+  const bool measure = is_hwrt_engine && hwrt::film_options().trace;
+  const double start_objects = measure ? BLI_time_now_seconds() : 0.0;
 
   DRW_render_object_iter(
       render, depsgraph, [this](draw::ObjectRef &ob_ref, RenderEngine *, Depsgraph *) {
         this->object_sync(ob_ref, *this->manager);
       });
 
+  film.raster_clock("sync_objects");
+  const double start_velocity = measure ? BLI_time_now_seconds() : 0.0;
   velocity.geometry_steps_fill();
+  const double start_end = measure ? BLI_time_now_seconds() : 0.0;
 
   end_sync();
 
+  const double start_upload = measure ? BLI_time_now_seconds() : 0.0;
   manager->end_sync();
+  if (measure) {
+    std::fprintf(stderr,
+                 "FilmCPU frame=%d begin=%.4f objects=%.4f velocity=%.4f finalize=%.4f upload=%.4f\n",
+                 scene->r.cfra, 1e3 * (start_objects - sync_start),
+                 1e3 * (start_velocity - start_objects), 1e3 * (start_end - start_velocity),
+                 1e3 * (start_upload - start_end), 1e3 * (BLI_time_now_seconds() - start_upload));
+    std::fprintf(stderr, "FilmSync frame=%d sample=%llu ms=%.4f materials=%d textures=%d\n",
+                 scene->r.cfra, static_cast<unsigned long long>(sampling.sample_index()),
+                 (BLI_time_now_seconds() - sync_start) * 1000.0,
+                 int(materials.queued_shaders_count), int(materials.queued_textures_count));
+  }
+  if (auto *m = offline_schedule(*this); m && m->trace) {
+    std::fprintf(stderr, "HostSync ticket=%llu sample=%d ms=%.4f\n",
+                 (unsigned long long)m->ticket, m->sample,
+                 (BLI_time_now_seconds() - sync_start) * 1e3);
+  }
 }
 
 bool Instance::needs_lightprobe_sphere_passes() const
@@ -646,6 +799,76 @@ bool Instance::do_planar_probe_sync() const
 /** \name Rendering
  * \{ */
 
+static bool use_shutter_pipeline(const Instance &inst)
+{
+  return inst.is_image_render && !inst.is_hwrt_engine && !inst.is_viewport() && !inst.is_baking() &&
+         GPU_backend_get_type() == GPU_BACKEND_VULKAN && !inst.ddgi_active() &&
+         !BLI_getenv("EEVEE_SERIAL_STEPS");
+}
+
+thread_local RTProjectionTrace *active_rt_projection = nullptr;
+
+RTProjectionTrace::RTProjectionTrace(Instance &inst)
+{
+  /* Opt-in viewport telemetry shares the retired Vulkan timestamp pools.
+   * Do not activate offline scheduling or RT features in the raster viewport. */
+  const bool view_trace = !inst.is_hwrt_engine && inst.is_viewport() &&
+                          BLI_getenv("EEVEE_VIEW_TRACE") &&
+                          GPU_backend_get_type() == GPU_BACKEND_VULKAN;
+  if (!inst.is_hwrt_engine && !view_trace) {
+    return;
+  }
+  static const bool enabled = hwrt::Options::flag("BLENDER_HWRT_PASS_TRACE", false);
+  if ((!enabled && !view_trace) || offline_schedule(inst)) {
+    return;
+  }
+  static std::atomic<uint64_t> tickets{1};
+  ticket_ = tickets.fetch_add(1, std::memory_order_relaxed);
+  if (view_trace) {
+    ticket_ |= uint64_t(1) << 62;
+  }
+  else {
+    inst.rt_ticket = ticket_;
+  }
+  owner_ = &inst;
+  previous_ = active_rt_projection;
+  active_rt_projection = this;
+  frame_ = inst.scene->r.cfra;
+  /* Sampling::step advances the index before ray jobs and SDK submission. */
+  sample_ = int(inst.sampling.sample_index()) + 1;
+  last_ = BLI_time_now_seconds();
+  label_ = "RT.Sync";
+  std::fprintf(stderr, "RTProjection ticket=%llu frame=%d sample=%d viewport=%d playback=%d "
+                       "instance=%p view=%s depth=%d\n",
+               (unsigned long long)ticket_, frame_, sample_, int(inst.is_viewport()),
+               int(inst.is_playback), static_cast<void *>(&inst),
+               inst.rt_render_view && inst.rt_render_view[0] ? inst.rt_render_view : "main",
+               inst.rt_in_flight);
+}
+
+void RTProjectionTrace::finish_host_span()
+{
+  const double now = BLI_time_now_seconds();
+  std::fprintf(stderr, "RTRecord ticket=%llu pass=%s us=%.3f\n",
+               (unsigned long long)ticket_, label_, (now - last_) * 1.0e6);
+  last_ = BLI_time_now_seconds();
+}
+
+void RTProjectionTrace::record(const char *label)
+{
+  finish_host_span();
+  label_ = label;
+  GPU_offline_mark(label, ticket_, frame_, sample_, true);
+}
+
+RTProjectionTrace::~RTProjectionTrace()
+{
+  if (owner_) {
+    finish_host_span();
+    active_rt_projection = previous_;
+  }
+}
+
 void Instance::render_sample()
 {
   if (sampling.finished_viewport()) {
@@ -657,6 +880,8 @@ void Instance::render_sample()
     return;
   }
 
+  RTProjectionTrace trace_projection(*this);
+  film.raster_clock(nullptr);
   /* Motion blur may need to do re-sync after a certain number of sample. */
   if (!is_viewport() && sampling.do_render_sync()) {
     render_sync();
@@ -671,25 +896,53 @@ void Instance::render_sample()
     }
   }
 
+  if (is_hwrt_engine && film.offline_inspecting() && sampling.sample_index() == 0) {
+    film.offline_prepare();
+  }
+
+  film.raster_schedule();
+  film.raster_clock("sync");
   DebugScope debug_scope(debug_scope_render_sample, "EEVEE.render_sample");
 
   {
     /* Critical section. Potential gpu::Shader concurrent usage. */
     DRW_submission_start();
 
+    if (is_hwrt_engine && is_viewport()) {
+      film.playback_begin();
+    }
     sampling.step();
     film.update_sample_table();
     uniform_data.push_update();
 
+    offline_mark(*this, "Probes");
     capture_view.render_world();
+    film.raster_clock("world");
     lookdev.rotate_world();
     capture_view.render_probes();
 
+    film.raster_clock("capture");
+    offline_mark(*this, "ViewSetup");
     main_view.render();
 
     lookdev_view.render();
 
     DRW_submission_end();
+    if (is_hwrt_engine) {
+      sampling.film_commit();
+    }
+  }
+  if (rt_in_flight || use_shutter_pipeline(*this)) {
+    /* render_frame submits the current sample before advancing the shutter. */
+    return;
+  }
+  /* Let Vulkan consume this sample while the depsgraph evaluates the next
+   * shutter time. Flush submits work without a device idle wait. */
+  if (is_image_render && !is_hwrt_engine && !is_viewport() && !is_baking() &&
+      motion_blur.postfx_enabled() && (sampling.finished() || sampling.do_render_sync()) &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && !BLI_getenv("EEVEE_NO_OVERLAP"))
+  {
+    GPU_flush();
   }
   motion_blur.step();
 }
@@ -769,6 +1022,112 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
 /** \name Interface
  * \{ */
 
+class FilmReadback;
+std::shared_ptr<FilmReadback> &film_readback_cache(RenderEngine &engine);
+
+/* Only the allocation survives a frame. Every pixel is written unconditionally.
+ * Keep the full float RenderPass representation and the existing readback fence. */
+class FilmReadback {
+  gpu::Shader *shader_ = nullptr;
+  gpu::StorageBuf *rgba_ = nullptr;
+  size_t bytes_ = 0;
+  int width_ = 0, height_ = 0;
+  bool staged_ = false;
+
+ public:
+  ~FilmReadback()
+  {
+    if (shader_) {
+      GPU_shader_free(shader_);
+    }
+    if (rgba_) {
+      GPU_storagebuf_free(rgba_);
+    }
+  }
+
+  void reset()
+  {
+    staged_ = false;
+  }
+
+  void stage(gpu::Texture *tx)
+  {
+    if (!tx) {
+      return;
+    }
+    const int w = GPU_texture_width(tx), h = GPU_texture_height(tx);
+    const size_t bytes = size_t(w) * size_t(h) * sizeof(float4);
+    if (w < 1 || h < 1 || bytes > size_t(GPU_max_storage_buffer_size()) ||
+        bytes > (size_t(160) << 20))
+    {
+      return;
+    }
+    if (rgba_ && bytes != bytes_) {
+      GPU_storagebuf_free(rgba_);
+      rgba_ = nullptr;
+    }
+    if (!rgba_ && GPU_mem_stats_supported()) {
+      int total = 0, available = 0;
+      GPU_mem_stats_get(&total, &available);
+      if (total <= 0 || int64_t(available) < total / 8 + int64_t(bytes / 512)) {
+        return;
+      }
+    }
+    if (!shader_) {
+      using namespace gpu::shader;
+      ShaderCreateInfo info("pyGPU_Shader");
+      info.local_group_size(16, 16, 1);
+      info.sampler(0, ImageType::Float2D, "film_input");
+      info.storage_buf(0, Qualifier::write, "float4", "film_pixels[]");
+      info.compute_source_generated = R"GLSL(
+void main()
+{
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 extent = textureSize(film_input, 0);
+  if (all(lessThan(p, extent))) {
+    film_pixels[p.y * extent.x + p.x] = texelFetch(film_input, p, 0);
+  }
+}
+)GLSL";
+      shader_ = GPU_shader_create_from_info_python(reinterpret_cast<GPUShaderCreateInfo *>(&info));
+    }
+    if (shader_ && !rgba_) {
+      rgba_ = GPU_storagebuf_create_ex(bytes, nullptr, GPU_USAGE_DEVICE_ONLY, "Film.Stage");
+      bytes_ = bytes;
+    }
+    if (!shader_ || !rgba_) {
+      return;
+    }
+    GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_STORAGE);
+    GPU_shader_bind(shader_);
+    GPU_texture_bind(tx, 0);
+    GPU_storagebuf_bind(rgba_, 0);
+    GPU_compute_dispatch(shader_, (w + 15) / 16, (h + 15) / 16, 1);
+    GPU_shader_unbind();
+    GPU_texture_unbind(tx);
+    GPU_storagebuf_unbind(rgba_);
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+    GPU_storagebuf_sync_to_host(rgba_);
+    width_ = w;
+    height_ = h;
+    staged_ = true;
+  }
+
+  bool publish(RenderEngine *engine, RenderPass *rp)
+  {
+    if (!staged_ || !rp || rp->channels != 4 || rp->rectx != width_ || rp->recty != height_) {
+      return false;
+    }
+    auto *data = static_cast<float *>(MEM_new_uninitialized(bytes_, __func__));
+    GPU_storagebuf_read(rgba_, data);
+    BLI_mutex_lock(&engine->update_render_passes_mutex);
+    RE_pass_set_buffer_data(rp, data);
+    BLI_mutex_unlock(&engine->update_render_passes_mutex);
+    staged_ = false;
+    return true;
+  }
+};
+
 void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, const char *view_name)
 {
   skip_render_ = skip_render_ || !is_loaded(needed_shaders);
@@ -782,7 +1141,45 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   }
 
   DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_frame");
+  if (track_invalid_light) {
+    invalid_light_buf.clear_to_zero();
+  }
 
+  const bool raster_trace = is_hwrt_engine ? hwrt::film_options().trace :
+                                             BLI_getenv("BLENDER_EEVEE_FILM_LOG") != nullptr;
+  rt_render_view = view_name;
+  rt_output = {};
+  rt_output.enabled = is_hwrt_engine && !(engine->flag & RE_ENGINE_PREVIEW) &&
+                      hwrt::Options::flag("BLENDER_HWRT_FILM_RECEIPT", true);
+  const bool staged_steps = rt_in_flight || use_shutter_pipeline(*this);
+  const bool rt_stage = is_hwrt_engine && rt_in_flight && film.quality_output() &&
+                        hwrt::Options::flag("BLENDER_HWRT_OUTPUT_STAGE", true);
+  const bool monitor = (!is_hwrt_engine || rt_stage) && staged_steps &&
+                       (engine->flag & RE_ENGINE_ANIMATION) &&
+                       !camera.is_panoramic() && !film.raster_active() && !film.oidn_enabled() &&
+                       !film.dlss_enabled() && !(settings().flag & SCE_EEVEE_DLAA_ENABLED) &&
+                       film.enabled_passes_get() == EEVEE_RENDER_PASS_COMBINED &&
+                       view_layer->aovs.is_empty() &&
+                       !RE_pass_find_by_name(render_layer, RE_PASSNAME_VECTOR, view_name) &&
+                       !(scene->r.scemode & R_MULTIVIEW) &&
+                       !BLI_getenv("EEVEE_SERIAL_READ");
+  const bool rt_trace = is_hwrt_engine && hwrt::Options::flag("BLENDER_HWRT_PASS_TRACE", false);
+  const bool trace_steps = rt_trace || (is_hwrt_engine && raster_trace) ||
+                           BLI_getenv("EEVEE_QUEUE_TRACE") != nullptr;
+  OfflineSchedule *schedule = offline_schedule(*this);
+  const bool use_cache = monitor && engine->frame_cache && engine->depsgraph &&
+                         GPU_mem_stats_supported();
+  std::shared_ptr<FilmReadback> local_monitor;
+  auto &observer = use_cache ? film_readback_cache(*engine) : local_monitor;
+  if (monitor) {
+    if (!observer) {
+      observer = std::make_shared<FilmReadback>();
+    }
+    observer->reset();
+  }
+  const bool receipt = !is_hwrt_engine && BLI_getenv("EEVEE_P8_AUDIT");
+  int projections = 0;
+  double first_done = 0.0;
   double start_time = BLI_time_now_seconds();
   while (!sampling.finished()) {
     /* The stop button sets the job-local flag. Esc also sets the global flag.
@@ -795,8 +1192,46 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       }
       return;
     }
+    const double before = trace_steps ? BLI_time_now_seconds() : 0;
     samples_in_flight->begin_work();
+    const double ready = trace_steps ? BLI_time_now_seconds() : 0;
+    if (schedule) {
+      schedule->sample = int(sampling.sample_index()) + 1;
+      schedule->mark("Sync");
+    }
+    if (rt_output.enabled) {
+      rt_output.bit = rt_output.projections < 32 ? 1u << rt_output.projections : 0u;
+      rt_output.projections++;
+    }
     this->render_sample();
+
+    if (receipt) {
+      projections++;
+    }
+    if (monitor && sampling.finished()) {
+      DRW_submission_start();
+      offline_mark(*this, "Film.Stage");
+      observer->stage(film.get_pass_texture(EEVEE_RENDER_PASS_COMBINED, 0));
+      DRW_submission_end();
+    }
+    if (staged_steps) {
+      /* end_work queues the commands and registers their lifetime in the existing
+       * GPU ring. No empty submission after the scene time change. */
+      samples_in_flight->end_work();
+      const double enqueued = trace_steps ? BLI_time_now_seconds() : 0;
+      motion_blur.step();
+      if (rt_trace) {
+        std::fprintf(stderr, "RTQueue ticket=%llu depth=%d wait_us=%.2f record_us=%.2f "
+                             "shutter_us=%.2f\n", (unsigned long long)rt_ticket, rt_in_flight,
+                     1.0e6 * (ready - before), 1.0e6 * (enqueued - ready),
+                     1.0e6 * (BLI_time_now_seconds() - enqueued));
+      }
+      if (trace_steps) {
+        std::fprintf(stderr, "QueueStep sample=%d wait=%.3f submit=%.3f motion=%.3f\n",
+                     int(sampling.sample_index()), (ready - before) * 1e3,
+                     (enqueued - ready) * 1e3, (BLI_time_now_seconds() - enqueued) * 1e3);
+      }
+    }
 
     if ((sampling.sample_index() == 1) || ((sampling.sample_index() % 25) == 0) ||
         sampling.finished())
@@ -810,9 +1245,19 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
                                     float(sampling.sample_count()));
     }
 
-    samples_in_flight->end_work();
+    if (!staged_steps) {
+      samples_in_flight->end_work();
+    }
+    if (is_hwrt_engine && trace_steps) {
+      std::fprintf(stderr, "FilmStep frame=%d sample=%llu wait=%.4f submit=%.4f\n",
+                   scene->r.cfra, static_cast<unsigned long long>(sampling.sample_index()),
+                   (ready - before) * 1000.0, (BLI_time_now_seconds() - ready) * 1000.0);
+    }
     GPU_render_step();
     sampling.update_time();
+    if (raster_trace && sampling.sample_index() == 1) {
+      first_done = BLI_time_now_seconds();
+    }
 
 #if 0
     /* TODO(fclem): Does not currently work. But would be better to just display to 2D view like
@@ -829,9 +1274,98 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 #endif
   }
 
+  const double submitted = (raster_trace || rt_trace) ? BLI_time_now_seconds() : 0.0;
   this->film.cryptomatte_sort();
+  const double sorted = rt_trace ? BLI_time_now_seconds() : 0.0;
 
-  this->render_read_result(render_layer, view_name);
+  if (track_invalid_light) {
+    GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+    GPU_storagebuf_sync_to_host(invalid_light_buf);
+  }
+  if (schedule && !schedule->finish(*this)) {
+    /* Re-enter the existing full render retry with the stock VSM loop, before
+     * any render pass or JPEG can consume a partial set of shadow views. */
+    retry_invalid_light = true;
+    return;
+  }
+  bool valid_light = true;
+  if (track_invalid_light) {
+    uint4 counts(0u);
+    GPU_storagebuf_read(invalid_light_buf, &counts);
+    /* Ignore isolated invalid samples. At 1/64 sampling this threshold represents
+     * roughly 0.1% of the output in one sample. Only retry once per view. */
+    const uint threshold = uint(std::max<int64_t>(
+        2, (int64_t(engine->resolution_x) * engine->resolution_y) / 64000));
+    if (counts.x + counts.y + counts.z >= threshold) {
+      std::fprintf(stderr,
+                   "EEVEE: non-finite lighting frame=%d view=%s closure=%u direct=%u "
+                   "indirect=%u action=%s\n",
+                   scene->r.cfra, view_name ? view_name : "", counts.x, counts.y, counts.z,
+                   light_retry ? "finite-fallback" : "retry");
+      retry_invalid_light = !light_retry;
+      if (light_retry) {
+        RE_engine_report(engine,
+                         RPT_WARNING,
+                         "EEVEE detected invalid lighting after retry. Invalid contributions "
+                         "were discarded");
+      }
+      valid_light = false;
+      if (retry_invalid_light) {
+        return;
+      }
+    }
+  }
+  if (!is_hwrt_engine && RE_engine_test_break(engine)) {
+    return;
+  }
+  const bool staged = monitor && observer->publish(
+      engine, RE_pass_find_by_name(render_layer, RE_PASSNAME_COMBINED, view_name));
+  if (!staged)
+  {
+    this->render_read_result(render_layer, view_name);
+  }
+  if (rt_trace) {
+    std::fprintf(stderr, "RTOutputStage frame=%d eligible=%d staged=%d\n",
+                 scene->r.cfra, int(rt_stage && monitor), int(staged));
+    std::fprintf(stderr, "RTFrameRead frame=%d ticket=%llu samples=%llu sort_us=%.2f "
+                         "wait_and_read_us=%.2f\n", scene->r.cfra, (unsigned long long)rt_ticket,
+                 (unsigned long long)sampling.sample_index(), 1.0e6 * (sorted - submitted),
+                 1.0e6 * (BLI_time_now_seconds() - sorted));
+  }
+  if (schedule) {
+    schedule->committed = valid_light && sampling.finished() && info_.empty() &&
+                          !RE_engine_test_break(engine);
+  }
+  if (receipt) {
+    std::fprintf(stderr,
+                 "P8Output frame=%d projections=%d accepted=%d target=%d stage=%d "
+                 "retry=%d valid=%d done=%d\n",
+                 scene->r.cfra, projections, int(sampling.sample_index()),
+                 int(sampling.sample_count()), int(staged), int(light_retry), int(valid_light),
+                 int(sampling.finished() && info_.empty()));
+  }
+  if (rt_output.enabled) {
+    const auto &r = rt_output;
+    std::fprintf(stderr, "RTOutput frame=%d view=%s projections=%d gi=%d directions=%d "
+                         "quality=%u diffuse=%u specular=%u diffuse_reset=%u specular_reset=%u "
+                         "relax_d=%d relax_s=%d sigma=%d failed=%d done=%d\n",
+                 scene->r.cfra, view_name && view_name[0] ? view_name : "main", r.projections,
+                 r.gi, r.directions, r.quality, r.diffuse, r.specular, r.diffuse_reset,
+                 r.specular_reset, r.sdk[0], r.sdk[1], r.sdk[2], r.failed,
+                 int(sampling.finished() && info_.empty() && !RE_engine_test_break(engine)));
+  }
+  if (raster_trace) {
+    std::fprintf(stderr, is_hwrt_engine ? "FilmDrawTime first=%.4f rest=%.4f read=%.4f\n" :
+                                           "RasterDraw first=%.4f rest=%.4f read=%.4f\n",
+                 1e3 * (first_done - start_time), 1e3 * (submitted - first_done),
+                 1e3 * (BLI_time_now_seconds() - submitted));
+  }
+  if (!is_hwrt_engine) {
+    film.raster_finish(info_.empty() && !RE_engine_test_break(engine));
+  }
+  if (film.sequence_requested()) {
+    film.sequence_finish(info_.empty() && !RE_engine_test_break(engine));
+  }
 
   if (!is_viewport()) {
     shadows.report_page_usage();
@@ -851,6 +1385,7 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 
 void Instance::draw_viewport()
 {
+  trace_view_phase("draw");
   if (skip_render_ || !is_loaded(needed_shaders)) {
     DefaultFramebufferList *dfbl = draw_ctx->viewport_framebuffer_list_get();
     GPU_framebuffer_clear_color_depth(dfbl->default_fb, double4(0.0), 1.0f);
@@ -868,7 +1403,15 @@ void Instance::draw_viewport()
     return;
   }
 
+  if (!is_hwrt_engine && BLI_getenv("EEVEE_VIEW_TRACE")) {
+    std::fprintf(stderr, "ViewReady frame=%d shaders=%d textures=%d composite=%d playback=%d\n",
+                 scene->r.cfra, int(materials.queued_shaders_count),
+                 int(materials.queued_textures_count), int(is_viewport_compositor_used),
+                 int(is_playback));
+  }
+  trace_view_phase("render");
   render_sample();
+  trace_view_phase("end");
   velocity.step_swap();
 
   if (is_viewport_compositor_used) {
@@ -1077,7 +1620,8 @@ void Instance::light_bake_irradiance(
 
       DebugScope debug_scope(debug_scope_irradiance_setup, "EEVEE.irradiance_setup");
 
-      capture_view.render_world();
+      offline_mark(*this, "Probes");
+    capture_view.render_world();
 
       volume_probes.bake.surfels_create(probe);
 

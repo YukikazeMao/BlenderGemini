@@ -18,6 +18,7 @@
 #include "eevee_ddgi_lib.bsl.hh"
 #include "eevee_light_blocker_lib.bsl.hh"
 #include "eevee_light_shared.hh"
+#include "eevee_hwrt_sphere.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "gpu_shader_common_hash.bsl.hh"
 #include "gpu_shader_math_constants.bsl.hh"
@@ -26,7 +27,8 @@ namespace eevee::ddgi {
 
 struct RayTrace {
   [[acceleration_structure(0)]] const accelerationStructure scene_as;
-  /* Per instance: triangle offset, material offset, material slot count. */
+  /* Per instance: triangle offset, material offset, material slot count,
+   * (receiver index << 1) | negative scale. */
   [[storage(0, read)]] const uint4 (&instance_buf)[];
   /* Three octahedral shading normals, then octahedral geometric normal and material slot. */
   [[storage(1, read)]] const uint4 (&tri_normal_buf)[];
@@ -35,6 +37,81 @@ struct RayTrace {
   [[resource_table]] eevee::light::LightBlockerResources light_blocker_data;
   [[sampler(LIGHT_COOKIE_TEX_SLOT)]] sampler2DArray cookie_tx;
   [[sampler(0)]] sampler2DArray proc_cookie_tx;
+  /* 0: compatibility, 1: all candidates, 2: links only, 3: mixed instances.
+   * Slot 16 is reserved for the optional reflection grid counters. */
+  [[push_constant]] const int rt_alpha_mode;
+  [[storage(11, read)]] const uint4 (&hit_uv)[];
+  [[storage(17, read)]] const float4 (&ray_coverage)[];
+  [[resource_table]] hwrt::OpacityAtlas opacity_atlas;
+
+  uint query_flags(uint link) const
+  {
+    if (rt_alpha_mode == 0) {
+      return gpu_RayFlagsOpaque;
+    }
+    if (link != 0u || rt_alpha_mode == 1) {
+      return gpu_RayFlagsNoOpaque;
+    }
+    return rt_alpha_mode == 3 ? 0u : gpu_RayFlagsOpaque;
+  }
+
+  bool linked(uint object, uint code) const
+  {
+    if (code == 0u || rt_alpha_mode == 0) {
+      return true;
+    }
+    uint start = floatBitsToUint(ray_coverage[1].w);
+    uint2 mask = floatBitsToUint(ray_coverage[start + code - 1u].xy);
+    uint set_id = floatBitsToUint(ray_coverage[object * 2u + 1u].y);
+    return set_id < 64u && (mask[min(1u, set_id >> 5u)] & (1u << (set_id & 31u))) != 0u;
+  }
+
+  bool accept(uint object, uint primitive, float2 bary, bool front, bool shadow) const
+  {
+    if (rt_alpha_mode == 0 || rt_alpha_mode == 2) {
+      return true;
+    }
+    uint4 inst = floatBitsToUint(ray_coverage[object * 2u]);
+    uint tri = inst.x + primitive;
+    uint slot = min(tri_normal_buf[tri].w & 65535u, inst.z - 1u);
+    uint offset = inst.y + slot * 3u;
+    float4 info = ray_coverage[offset];
+    int flags = int(info.w);
+    if (shadow) {
+      /* A ray to the light sees the inverse of a shadow caster's front. */
+      if ((info.z < 0.0f && front) || (info.z > 0.0f && !front)) {
+        return false;
+      }
+      if ((flags & 2) != 0) {
+        return true;
+      }
+    }
+    else if ((flags & 4) != 0 && !front) {
+      return false;
+    }
+    /* Keep legacy opaque coverage for unsupported networks and invalid UVs.
+     * Never leak light through an unclassified triangle. */
+    if ((flags & 1) != 0) {
+      return true;
+    }
+    float coverage = saturate(info.x);
+    if (shadow && (flags & 8) != 0) {
+      /* Secondary visibility is binary. Reuse the stable primitive hash. */
+      coverage *= 1.0f - ray_coverage[offset + 2u].w;
+    }
+    if (info.y >= 0.0f) {
+      coverage = opacity_atlas.evaluate(
+          info, ray_coverage[offset + 1u], ray_coverage[offset + 2u], hit_uv[tri], bary);
+    }
+    if (coverage <= 0.0f || coverage >= 1.0f) {
+      return coverage != 0.0f;
+    }
+    /* Stable opacity hashing at the surface. The same primitive and position
+     * must give the same answer for the reverse visibility test. */
+    float xi = hash_uint3_to_float(inst.w ^ primitive, uint(bary.x * 4096.0f),
+                                   uint(bary.y * 4096.0f));
+    return coverage > xi;
+  }
 };
 
 float3 ddgi_style_apply_mapping(float3 v, float3 loc, float3 rot, float3 scl)
@@ -182,31 +259,55 @@ float3 eval_light_gobo(
   return max(float3(0.0f), mix(float3(1.0f), pattern, blend_strength));
 }
 
-bool trace_shadow_segment(const accelerationStructure scene_as,
+bool trace_shadow_segment(const RayTrace &scene,
                       float3 origin,
                       float3 dir,
-                      float max_dist, float tmin, float end_margin)
+                      float max_dist, float tmin, float end_margin, uint link)
 {
   rayQuery q;
   rayQueryInitialize(q,
-                     scene_as,
-                     gpu_RayFlagsTerminateOnFirstHit | gpu_RayFlagsOpaque,
+                     scene.scene_as,
+                     gpu_RayFlagsTerminateOnFirstHit | scene.query_flags(link),
                      0x02u,
                      origin,
                      tmin,
                      dir,
                      max(max_dist - end_margin, tmin));
   while (rayQueryProceed(q)) {
+    if (rayQueryGetIntersectionType(q, false) == gpu_RayQueryCandidateIntersectionAABB) {
+      uint object = rayQueryGetIntersectionInstanceId(q, false);
+      if (!scene.linked(object, link)) {
+        continue;
+      }
+      uint primitive = rayQueryGetIntersectionPrimitiveIndex(q, false);
+      float4 data = uintBitsToFloat(scene.tri_normal_buf[scene.instance_buf[object].x + primitive]);
+      float t = hwrt::sphere_hit(data, rayQueryGetIntersectionObjectRayOrigin(q, false),
+                                 rayQueryGetIntersectionObjectRayDirection(q, false),
+                                 tmin, max_dist - end_margin);
+      if (t >= tmin) {
+        rayQueryGenerateIntersection(q, t);
+      }
+    }
+    else {
+      uint object = rayQueryGetIntersectionInstanceId(q, false);
+      if (scene.linked(object, link) &&
+          scene.accept(object, rayQueryGetIntersectionPrimitiveIndex(q, false),
+                       rayQueryGetIntersectionBarycentrics(q, false),
+                       rayQueryGetIntersectionFrontFace(q, false), true))
+      {
+        rayQueryConfirmIntersection(q);
+      }
+    }
   }
   return rayQueryGetIntersectionType(q, true) != gpu_RayQueryCommittedIntersectionNone;
 }
 
-bool trace_shadow_ray(const accelerationStructure scene_as,
+bool trace_shadow_ray(const RayTrace &scene,
                       float3 origin,
                       float3 dir,
                       float max_dist)
 {
-  return trace_shadow_segment(scene_as, origin, dir, max_dist, 0.01f, 0.02f);
+  return trace_shadow_segment(scene, origin, dir, max_dist, 0.01f, 0.02f, 0u);
 }
 
 float3 reflection_fresnel(float4 specular, float cos_angle)
@@ -214,6 +315,13 @@ float3 reflection_fresnel(float4 specular, float cos_angle)
   float x = 1.0f - saturate(cos_angle);
   float x2 = x * x;
   return mix(specular.rgb, float3(specular.w), x2 * x2 * x);
+}
+
+/* Project float error onto the geometric normal. travel accounts for reconstruction
+ * error along the incident segment. The floor is shared with existing GI visibility. */
+float surface_bias(float3 point, float3 normal, float travel)
+{
+  return max(0.00012f, dot(abs(point), abs(normal)) * 7.1525574e-7f + travel * 4.7683716e-7f);
 }
 
 float3 eval_direct_lights_impl(const RayTrace &srt,
@@ -235,14 +343,18 @@ float3 eval_direct_lights_impl(const RayTrace &srt,
   float3 direct = float3(0.0f);
   /* Diffuse transport can originate on the far side of a millimeter-thick surface.
    * Keep the original probe and reflection tolerances on their established paths. */
-  float offset = fine_visibility ? max(0.00012f, reduce_max(abs(P_hit)) * 1.5e-6f) : 0.015f;
+  float offset = fine_visibility ? surface_bias(P_hit, Ng_hit, 0.0f) : 0.015f;
   float3 shadow_origin = P_hit + Ng_hit * offset;
 
   /* Sample full unoccluded RGB contributions with replacement. Only shadowed lights
    * enter the reservoirs. Keep DDGI and the zero-sample reference path exhaustive. */
-  int samples = light_count > 4 ? shadow_samples : 0;
+  int samples = light_count > 4 ? clamp(shadow_samples, 0, 2) : 0;
+  int selected[2];
+  selected[0] = -1;
+  selected[1] = -2;
   float total = 0.0f;
   float4 candidates[2];
+  uint candidate_links[2];
   float3 normalized_rgb[2];
   for (int i = 0; i < light_count; i++) {
     DDGILight l = srt.light_buf[i];
@@ -310,9 +422,9 @@ float3 eval_direct_lights_impl(const RayTrace &srt,
       if (fine_visibility && light_type != DDGI_LIGHT_TYPE_SUN) {
         dir = normalize_and_get_length(l.position_and_type.xyz - shadow_origin, ray_length);
       }
-      if (trace_shadow_segment(srt.scene_as, shadow_origin, dir, ray_length,
+      if (trace_shadow_segment(srt, shadow_origin, dir, ray_length,
                                fine_visibility ? offset * 0.25f : 0.01f,
-                               fine_visibility ? offset * 0.5f : 0.02f)) {
+                               fine_visibility ? offset * 0.5f : 0.02f, uint(l.gobo_tex_rot.w))) {
         continue;
       }
     }
@@ -344,15 +456,28 @@ float3 eval_direct_lights_impl(const RayTrace &srt,
       float u = hash_uint3_to_float(sample_seed.x, sample_seed.y,
                                     sample_seed.z ^ (uint(i * 2 + j) + 0x8723a4b1u));
       if (total == weight || u * total < weight) {
+        selected[j] = i;
         candidates[j] = float4(L, dist);
+        candidate_links[j] = uint(l.gobo_tex_rot.w);
         normalized_rgb[j] = rgb / weight;
       }
     }
   }
   if (total > 0.0f) {
-    for (int j = 0; j < samples; j++) {
-      if (!trace_shadow_ray(srt.scene_as, shadow_origin, candidates[j].xyz, candidates[j].w)) {
-        direct += normalized_rgb[j] * (total / float(samples));
+    /* One direction per light is drawn above. Two draws of the same index
+     * have identical RGB, shadow linkage, origin, direction and extent.
+     * Trace it once, with the sum of both Monte Carlo weights. */
+    int tests = (samples == 2 && selected[0] == selected[1]) ? 1 : samples;
+    for (int j = 0; j < tests; j++) {
+      float3 dir = candidates[j].xyz;
+      float len = candidates[j].w;
+      if (fine_visibility && len < 1.0e29f) {
+        dir = normalize_and_get_length(dir * len - Ng_hit * offset, len);
+      }
+      if (!trace_shadow_segment(srt, shadow_origin, dir, len,
+                                fine_visibility ? offset * 0.25f : 0.01f,
+                                fine_visibility ? offset * 0.5f : 0.02f, candidate_links[j])) {
+        direct += normalized_rgb[j] * (total / float(tests));
       }
     }
   }

@@ -15,7 +15,8 @@ using namespace blender;
 #ifdef WITH_VULKAN_BACKEND
 namespace blender::gpu {
 bool vk_dlaa_is_supported();
-void *vk_dlaa_create();
+bool vk_dlss_input_size(bool, int, int, int, int &, int &);
+void *vk_dlaa_create(bool optix);
 void vk_dlaa_destroy(void *handle);
 bool vk_dlaa_evaluate(void *handle, const GPUDLAAParams &params);
 }  // namespace blender::gpu
@@ -31,11 +32,11 @@ bool GPU_dlaa_is_supported()
   return false;
 }
 
-void *GPU_dlaa_create()
+void *GPU_dlaa_create(bool optix)
 {
 #ifdef WITH_VULKAN_BACKEND
   if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
-    return blender::gpu::vk_dlaa_create();
+    return blender::gpu::vk_dlaa_create(optix);
   }
 #endif
   return nullptr;
@@ -63,6 +64,18 @@ bool GPU_dlaa_evaluate(void *handle, const GPUDLAAParams &params)
   if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
     return blender::gpu::vk_dlaa_evaluate(handle, params);
   }
+#endif
+  return false;
+}
+
+bool GPU_dlss_input_size(bool rr, int quality, int w, int h, int &x, int &y)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    return blender::gpu::vk_dlss_input_size(rr, quality, w, h, x, y);
+  }
+#else
+  (void)rr; (void)quality; (void)w; (void)h; (void)x; (void)y;
 #endif
   return false;
 }

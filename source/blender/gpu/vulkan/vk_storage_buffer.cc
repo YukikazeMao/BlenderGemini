@@ -21,6 +21,57 @@ static CLG_LogRef LOG = {"gpu.vulkan"};
 
 namespace gpu {
 
+/* Upload disjoint dirty triangle runs with one host buffer and no
+ * intermediate vertex buffer. The render graph owns the transfer lifetime. */
+bool vk_upload_triangle_runs(
+    StorageBuf *dst, const uint4 *data, const int2 *runs, int length, int total)
+{
+  VKStorageBuffer &target = *unwrap(dst);
+  target.ensure_allocated();
+  if (target.offset_get() != 0 || target.size_in_bytes() <= 0 || total <= 0)
+    return false;
+  int64_t packed = 0;
+  for (int i = 0; i < length; ++i) {
+    if (runs[i].x < 0 || runs[i].y <= 0 ||
+        int64_t(runs[i].x) + runs[i].y > target.size_in_bytes() / int64_t(sizeof(uint4)))
+      return false;
+    packed += runs[i].y;
+  }
+  if (packed != total)
+    return false;
+  VKBuffer host;
+  host.create(size_t(total) * sizeof(uint4),
+              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+              VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+              VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                  VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+              0.4f,
+              false,
+              "TriangleUpload");
+  if (!host.is_allocated() || !host.is_mapped())
+    return false;
+  size_t offset = 0;
+  for (int i = 0; i < length; ++i) {
+    size_t bytes = size_t(runs[i].y) * sizeof(uint4);
+    host.update_sub_immediately(offset, bytes, data + runs[i].x);
+    offset += bytes;
+  }
+  host.flush();
+  auto &graph = VKContext::get()->render_graph();
+  offset = 0;
+  for (int i = 0; i < length; ++i) {
+    render_graph::VKCopyBufferNode::CreateInfo copy = {};
+    copy.src_buffer = host.resource();
+    copy.dst_buffer = target.resource();
+    copy.region.srcOffset = offset;
+    copy.region.dstOffset = size_t(runs[i].x) * sizeof(uint4);
+    copy.region.size = size_t(runs[i].y) * sizeof(uint4);
+    offset += copy.region.size;
+    graph.add_node(copy);
+  }
+  return true;
+}
+
 VKStorageBuffer::VKStorageBuffer(size_t size, GPUUsageType usage, const char *name)
     : StorageBuf(size, name), usage_(usage)
 {

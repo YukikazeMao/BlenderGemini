@@ -20,8 +20,8 @@ namespace eevee::raytrace {
 
 bool hardware_candidate(ClosureUndetermined cl, float roughness, const RayTraceData &rt)
 {
-  return rt.hwrt_mode != 0 && cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID &&
-         roughness <= rt.hwrt_max_roughness;
+  return rt.hwrt_mode != 0 && rt_lobe_eligible(cl, roughness, rt.hwrt_max_roughness,
+                                               rt.hwrt_options);
 }
 
 namespace screen {
@@ -401,21 +401,21 @@ void trace([[resource_table]] Resources &srt,
     return;
   }
 
-  ClosureUndetermined cl = reader.read_bin(texel_fullres, srt.closure_index);
-  float roughness = closure_apparent_roughness_get(cl);
-
-  float depth = reverse_z::read(texelFetch(srt.depth_tx, texel_fullres, 0).r);
-  float2 uv = (float2(texel_fullres) + 0.5f) * uni.raytrace_buf.full_resolution_inv;
-
   float4 ray_data_im = imageLoadFast(srt.ray_data_img, texel);
   float ray_pdf_inv = ray_data_im.w;
 
-  if (ray_pdf_inv == 0.0f) {
+  if (ray_pdf_inv == 0.0f || any(greaterThanEqual(texel_fullres, uni.raytrace_buf.full_resolution))) {
     /* Invalid ray or pixels without ray. Do not trace. */
     imageStoreFast(srt.ray_time_img, texel, float4(0.0f));
     imageStoreFast(srt.ray_radiance_img, texel, float4(0.0f));
     return;
   }
+
+  ClosureUndetermined cl = reader.read_bin(texel_fullres, srt.closure_index);
+  float roughness = closure_apparent_roughness_get(cl);
+
+  float depth = reverse_z::read(texelFetch(srt.depth_tx, texel_fullres, 0).r);
+  float2 uv = (float2(texel_fullres) + 0.5f) * uni.raytrace_buf.full_resolution_inv;
 
   const ViewMatrices view = views.get(0);
 

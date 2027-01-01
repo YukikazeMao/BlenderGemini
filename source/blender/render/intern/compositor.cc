@@ -782,6 +782,11 @@ class Compositor {
 
   ~Compositor()
   {
+    release_frame(false);
+  }
+
+  void release_frame(bool keep_programs)
+  {
     /* Use last_evaluation_used_gpu_ instead of the currently used device because we are freeing
      * resources from the last evaluation. See last_evaluation_used_gpu_ for more information. */
     if (last_evaluation_used_gpu_) {
@@ -795,7 +800,16 @@ class Compositor {
       }
     }
 
-    cache_manager_.free();
+    /* No RenderResult, image, OCIO, node, history or texture is kept alive.
+     * Regular reset() still retires shaders unused by the next evaluation. */
+    if (keep_programs && last_evaluation_used_gpu_) {
+      auto programs = std::move(cache_manager_.cached_shaders);
+      cache_manager_.free();
+      cache_manager_.cached_shaders = std::move(programs);
+    }
+    else {
+      cache_manager_.free();
+    }
 
     /* See comment above on context enabling. */
     if (last_evaluation_used_gpu_) {
@@ -914,6 +928,14 @@ void Render::compositor_free()
 void RE_compositor_execute(const render::CompositorInputData input_data)
 {
   input_data.render.compositor_execute(input_data);
+}
+
+void RE_compositor_release_frame(Render &render)
+{
+  std::unique_lock lock(render.compositor_mutex);
+  if (render.compositor) {
+    render.compositor->release_frame(true);
+  }
 }
 
 void RE_compositor_free(Render &render)

@@ -8,19 +8,30 @@
  * The shadow module manages shadow update tagging & shadow rendering.
  */
 
+#include "DEG_depsgraph_query.hh"
 #include "BLI_math_matrix.hh"
 #include "GPU_batch_utils.hh"
 #include "GPU_capabilities.hh"
 #include "GPU_compute.hh"
 
 #include "GPU_context.hh"
+#include "BLI_time.hh"
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
+#include "engines/eevee_hwrt/hwrt_options.hh"
 #include "BLI_path_utils.hh"
 #include <cstdio>
 
+#include "BKE_mesh.hh"
+#include "BKE_subdiv_modifier.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_task.hh"
+#include "DNA_mesh_types.h"
 #include "GPU_debug.hh"
 #include "draw_cache.hh"
 #include "draw_debug.hh"
+#include <mutex>
+#include <unordered_map>
 
 namespace blender::eevee {
 
@@ -152,14 +163,7 @@ ShadowTileMapPool::ShadowTileMapPool()
     free_indices.append(i * SHADOW_TILEDATA_PER_TILEMAP);
   }
 
-  int2 extent;
-  extent.x = min_ii(SHADOW_MAX_TILEMAP, maps_per_row) * ShadowTileMap::tile_map_resolution;
-  extent.y = (SHADOW_MAX_TILEMAP / maps_per_row) * ShadowTileMap::tile_map_resolution;
 
-  eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE |
-                           GPU_TEXTURE_USAGE_ATTACHMENT;
-  tilemap_tx.ensure_2d(gpu::TextureFormat::UINT_32, extent, usage);
-  tilemap_tx.clear(uint4(0));
 }
 
 ShadowTileMap *ShadowTileMapPool::acquire()
@@ -184,8 +188,15 @@ void ShadowTileMapPool::release(Span<ShadowTileMap *> free_list)
 
 void ShadowTileMapPool::end_sync(ShadowModule &module)
 {
-  tilemaps_data.push_update();
-
+  auto &gpu = *module.pages_;
+  auto &tiles_data = gpu.tiles_data;
+  auto &tilemaps_clip = gpu.tilemaps_clip;
+  auto &tilemaps_unused = gpu.tilemaps_unused;
+  gpu.tilemaps_data.clear();
+  for (const ShadowTileMapData &map : tilemaps_data) {
+    gpu.tilemaps_data.append(map);
+  }
+  gpu.tilemaps_data.push_update();
   uint needed_tilemap_capacity = (free_indices.size() + tilemap_pool.size());
   if (needed_tilemap_capacity != (tiles_data.size() / SHADOW_TILEDATA_PER_TILEMAP)) {
     tiles_data.resize(needed_tilemap_capacity * SHADOW_TILEDATA_PER_TILEMAP);
@@ -572,7 +583,10 @@ void ShadowDirectional::end_sync(Light &light, const Camera &camera)
  *
  * \{ */
 
-ShadowModule::ShadowModule(Instance &inst, ShadowSceneData &data) : inst_(inst), data_(data)
+ShadowModule::ShadowModule(Instance &inst, ShadowSceneData &data) : inst_(inst), data_(data) {}
+
+ShadowModule::PageResources::PageResources(Instance &inst)
+    : shadow_multi_view_("ShadowMultiView", inst, render_view_buf_)
 {
   for (int i = 0; i < statistics_buf_.size(); i++) {
     UNUSED_VARS(i);
@@ -622,6 +636,72 @@ void ShadowModule::init()
   shadow_page_len_ = int(divide_ceil_ul(pool_byte_size, page_byte_size));
   shadow_page_len_ = min_ii(shadow_page_len_, SHADOW_MAX_PAGE);
 
+  const auto &opt = hwrt::options();
+  on_demand_ = inst_.is_hwrt_engine && enabled_ &&
+               opt.extended_shadows(inst_.scene->hwrt.shadow_policy) &&
+               opt.map_policy(inst_.scene->hwrt.shadow_policy) == hwrt::Options::Eligible &&
+               inst_.wants_hwrt_shadows() &&
+               opt.direct != hwrt::Options::VSM && !inst_.is_baking() &&
+               inst_.debug_mode == eDebugMode::DEBUG_NONE &&
+               !BLI_getenv("BLENDER_HWRT_REFERENCE_VSM") &&
+               hwrt::Options::flag("BLENDER_HWRT_LAZY_VSM", true);
+  if (!on_demand_) {
+    ensure_atlas();
+  }
+  else if (!atlas_tx_.is_valid() || !tilemap_pool.tilemap_tx.is_valid()) {
+    release_pages();
+  }
+
+  /* Read end of the swap-chain to avoid stall. */
+  if (pages_ && inst_.is_viewport()) {
+    if (inst_.sampling.finished_viewport()) {
+      /* Swap enough to read the last one. */
+      for (int i = 0; i < pages_->statistics_buf_.size(); i++) {
+        pages_->statistics_buf_.swap();
+      }
+    }
+    else {
+      pages_->statistics_buf_.swap();
+    }
+    const double start = BLI_getenv("EEVEE_QUEUE_TRACE") ? BLI_time_now_seconds() : 0;
+    pages_->statistics_buf_.current().read();
+    if (start) {
+      std::fprintf(stderr, "QueueVSM us=%.2f\n", (BLI_time_now_seconds() - start) * 1e6);
+    }
+    ShadowStatistics stats = pages_->statistics_buf_.current();
+
+    if (stats.page_used_count > shadow_page_len_ && enabled_) {
+      inst_.info_append_i18n(
+          "Error: Shadow buffer full, may result in missing shadows and lower "
+          "performance. ({} / {})",
+          stats.page_used_count,
+          shadow_page_len_);
+    }
+    if (stats.view_needed_count > SHADOW_VIEW_MAX && enabled_) {
+      inst_.info_append_i18n("Error: Too many shadow updates, some shadows might be incorrect.");
+    }
+  }
+
+  /* Create different viewport to support different update region size. The most fitting viewport
+   * is then selected during the tilemap finalize stage in `viewport_select`. */
+  for (int i = 0; i < multi_viewports_.size(); i++) {
+    /* IMPORTANT: Reflect changes in TBDR tile vertex shader which assumes viewport index 15
+     * covers the whole framebuffer. */
+    /* Slots 6..14 preserve the original square transform. Only their scissor differs.
+     * Keep this mapping in sync with shadow_viewport_level(). */
+    const int level = (i >= 6 && i < 10) ? SHADOW_TILEMAP_LOD :
+                      (i == 10 || i == 11) ? 3 :
+                      (i >= 12 && i <= 14) ? SHADOW_TILEMAP_LOD : i;
+    int size_in_tile = min_ii(1 << level, SHADOW_TILEMAP_RES);
+    multi_viewports_[i][0] = 0;
+    multi_viewports_[i][1] = 0;
+    multi_viewports_[i][2] = size_in_tile * shadow_page_size_;
+    multi_viewports_[i][3] = size_in_tile * shadow_page_size_;
+  }
+}
+
+void ShadowModule::ensure_atlas()
+{
   const int2 atlas_extent = shadow_page_size_ * int2(SHADOW_PAGE_PER_ROW, SHADOW_PAGE_PER_COL);
   const int atlas_layers = divide_ceil_u(shadow_page_len_, SHADOW_PAGE_PER_LAYER);
 
@@ -639,54 +719,315 @@ void ShadowModule::init()
         "Error: Could not allocate shadow atlas. Most likely out of GPU memory.");
   }
 
-  /* Read end of the swap-chain to avoid stall. */
-  if (inst_.is_viewport()) {
-    if (inst_.sampling.finished_viewport()) {
-      /* Swap enough to read the last one. */
-      for (int i = 0; i < statistics_buf_.size(); i++) {
-        statistics_buf_.swap();
-      }
-    }
-    else {
-      statistics_buf_.swap();
-    }
-    statistics_buf_.current().read();
-    ShadowStatistics stats = statistics_buf_.current();
+  atlas_tx_.filter_mode(false);
+  atlas_bytes_ = uint64_t(atlas_extent.x) * atlas_extent.y * atlas_layers * sizeof(uint);
+  constexpr int64_t maps_per_row = ShadowTileMapPool::maps_per_row;
+  int2 extent;
+  extent.x = min_ii(SHADOW_MAX_TILEMAP, maps_per_row) * ShadowTileMap::tile_map_resolution;
+  extent.y = (SHADOW_MAX_TILEMAP / maps_per_row) * ShadowTileMap::tile_map_resolution;
 
-    if (stats.page_used_count > shadow_page_len_ && enabled_) {
-      inst_.info_append_i18n(
-          "Error: Shadow buffer full, may result in missing shadows and lower "
-          "performance. ({} / {})",
-          stats.page_used_count,
-          shadow_page_len_);
+  eGPUTextureUsage usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE |
+                           GPU_TEXTURE_USAGE_ATTACHMENT;
+  if (tilemap_pool.tilemap_tx.ensure_2d(gpu::TextureFormat::UINT_32, extent, usage)) {
+    tilemap_pool.tilemap_tx.clear(uint4(0));
+    do_full_update_ = true;
+  }
+  map_bytes_ = uint64_t(extent.x) * extent.y * sizeof(uint);
+}
+
+void ShadowModule::release_pages()
+{
+  pages_.reset();
+  map_binding_ = tile_binding_ = clip_binding_ = nullptr;
+  render_view_binding_ = render_map_binding_ = nullptr;
+  page_info_binding_ = nullptr;
+  atlas_bytes_ = map_bytes_ = 0;
+  do_full_update_ = true;
+  tilemap_pool.last_free_len = tilemap_pool.free_indices.size();
+  /* The two integer samplers are required by common material layouts. They
+   * address no shadow pages and never alias a real atlas or page table. */
+  constexpr auto usage = GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE;
+  if (atlas_tx_.ensure_2d_array(atlas_type, int2(1), 1, usage)) {
+    atlas_tx_.filter_mode(false);
+    atlas_tx_.clear(uint4(0));
+  }
+  if (tilemap_pool.tilemap_tx.ensure_2d(gpu::TextureFormat::UINT_32, int2(1), usage)) {
+    tilemap_pool.tilemap_tx.clear(uint4(0));
+  }
+}
+
+void ShadowModule::skip_hwrt_view()
+{
+  update_casters_ = true;
+  hwrt_caster_view_ = nullptr;
+  /* Once a probe or another layer has used pages this sync, keep them alive. */
+  if (pending_pages_ && (pages_ || atlas_bytes_ != 0)) {
+    release_pages();
+  }
+  if (hwrt::options().stats) {
+    std::fprintf(stderr,
+                 "HWRTPagePool need=0 resident=%d atlas=%llu table=%llu dummy=%d pending=%d\n",
+                 int(bool(pages_)), (unsigned long long)atlas_bytes_, (unsigned long long)map_bytes_,
+                 pages_ ? 0 : 8, int(pending_pages_));
+  }
+}
+
+void ShadowModule::raster_exchange()
+{
+  auto &cache = *raster_cache_;
+  auto &pages = *pages_;
+  ShadowTileDataBuf::swap(pages.tiles_data, cache.tiles);
+  ShadowTileMapClipBuf::swap(pages.tilemaps_clip, cache.clips);
+  ShadowPageHeapBuf::swap(pages.pages_free_data_, cache.free_pages);
+  ShadowPageCacheBuf::swap(pages.pages_cached_data_, cache.cached_pages);
+  ShadowPagesInfoDataBuf::swap(pages.pages_infos_data_, cache.info);
+}
+
+void ShadowModule::raster_begin(RasterShadowCache &cache, bool continuous)
+{
+  raster_cache_ = &cache;
+  raster_imported_ = continuous && cache.valid && enabled_ &&
+                     cache.capacity == shadow_page_len_ && atlas_tx_.is_valid() &&
+                     cache.maps.is_valid() && cache.maps.size() == tilemap_pool.tilemap_tx.size();
+  cache.valid = false;
+  if (raster_imported_) {
+    Texture::swap(cache.maps, tilemap_pool.tilemap_tx);
+    objects_ = std::move(cache.casters);
+  }
+}
+
+void ShadowModule::raster_end(bool completed)
+{
+  if (!raster_cache_ || !pages_ || !raster_synced_) {
+    return;
+  }
+  auto &cache = *raster_cache_;
+  cache.valid = completed && enabled_ && atlas_tx_.is_valid() && !do_full_update_;
+  if (cache.valid) {
+    raster_exchange();
+    Texture::swap(cache.maps, tilemap_pool.tilemap_tx);
+    ObjectBoundsBuf::swap(cache.bounds, inst_.manager->bounds_buf.current());
+    cache.casters = std::move(objects_);
+    cache.layout = tilemap_pool.tilemaps_data;
+    cache.update = DEG_get_update_count(inst_.depsgraph);
+    cache.capacity = shadow_page_len_;
+  }
+  if (BLI_getenv("BLENDER_EEVEE_FILM_LOG")) {
+    std::fprintf(stderr, "RasterVSM frame=%d reuse=%d commit=%d current=%lld past=%lld total=%lld\n",
+                 inst_.scene->r.cfra, int(raster_reuse_), int(cache.valid),
+                 (long long)curr_casters_updated_.size(), (long long)past_casters_updated_.size(),
+                 (long long)curr_casters_.size());
+  }
+}
+
+/* Invalidate only pages touched by the old or new triangle envelopes.
+ * This feeds the same conservative GPU page tagging and LOD propagation as
+ * ordinary boxes. No visibility decisions are made from a depth history. */
+struct PageClusters {
+  using List = Vector<ObjectBounds>;
+  struct Work {
+    const Mesh *mesh;
+    float4x4 mat;
+    uint id;
+  };
+  bool pending = true;
+  Vector<Work> jobs;
+  std::unordered_map<uint, List> before;
+  StorageVectorBuffer<ObjectBounds, 32> bounds = {"Shadow.PageBounds"};
+  StorageVectorBuffer<uint, 32> ids = {"Shadow.PageIDs"};
+  static List build(const Work &w)
+  {
+    const Mesh &m = *w.mesh;
+    const auto pos = m.vert_positions();
+    const auto verts = m.corner_verts();
+
+    auto valid = [](float3 p) {
+      return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+    };
+    const auto range = m.bounds_min_max();
+    if (!range || !valid(range->min) || !valid(range->max)) {
+      return {};
     }
-    if (stats.view_needed_count > SHADOW_VIEW_MAX && enabled_) {
-      inst_.info_append_i18n("Error: Too many shadow updates, some shadows might be incorrect.");
+    const float3 ext = range->max - range->min;
+    /* Reject extreme coordinate cancellation and singular transforms.
+     * Keep rounding well inside the world-space padding below. */
+    const float3 magnitude = math::max(math::abs(range->min), math::abs(range->max));
+    const float3 bound = math::abs(w.mat[0].xyz()) * magnitude.x +
+                         math::abs(w.mat[1].xyz()) * magnitude.y +
+                         math::abs(w.mat[2].xyz()) * magnitude.z + math::abs(w.mat[3].xyz());
+    if (!valid(bound) || math::reduce_max(bound) > 4096.0f ||
+        !(std::abs(math::determinant(float3x3(w.mat))) > 1.0e-12f))
+      return {};
+    const float extent = math::length(math::transform_direction(w.mat, ext));
+    if (!(extent >= 3.0f && extent < 10000.0f))
+      return {};
+    const auto tris = m.corner_tris();
+    if (tris.is_empty() || tris.size() > 65536)
+      return {};
+    /* The centroid chooses a bin, never a clip boundary. Enclose *all*
+     * vertices of every triangle even when it crosses several bins. */
+    constexpr int dim = 20;
+    const float3 scale = float3(float(dim) / 3.0f) / math::max(ext, float3(0.001f));
+    struct Region {
+      float3 lo = float3(FLT_MAX);
+      float3 hi = float3(-FLT_MAX);
+    };
+    Array<Region> regions(dim * dim * dim);
+    for (const int3 tri : tris) {
+      const float3 &a = pos[verts[tri.x]], &b = pos[verts[tri.y]], &c = pos[verts[tri.z]];
+      const float3 coord = ((a + b + c) - 3.0f * range->min) * scale;
+      if (!valid(coord)) {
+        return {};
+      }
+      const int3 cell(math::clamp(coord, float3(0), float3(dim - 1)));
+      Region &r = regions[(cell.z * dim + cell.y) * dim + cell.x];
+      r.lo = math::min(r.lo, math::min(a, math::min(b, c)));
+      r.hi = math::max(r.hi, math::max(a, math::max(b, c)));
+    }
+    List out;
+    for (const Region &r : regions) {
+      if (r.lo.x > r.hi.x)
+        continue;
+      const float3 center = math::transform_point(w.mat, (r.lo + r.hi) * 0.5f);
+      const float3 half = (r.hi - r.lo) * 0.5f;
+      const float3 rad = math::abs(w.mat[0].xyz()) * half.x + math::abs(w.mat[1].xyz()) * half.y +
+                         math::abs(w.mat[2].xyz()) * half.z + float3(0.001f) + bound * 2.0e-6f;
+      if (!valid(center) || !valid(rad) || math::reduce_max(math::abs(center) + rad) > 4096.0f) {
+        return {};
+      }
+      ObjectBounds box{};
+      box.bounding_corners[0] = float4(center - rad, 0);
+      box.bounding_corners[1] = float4(2 * rad.x, 0, 0, 0);
+      box.bounding_corners[2] = float4(0, 2 * rad.y, 0, 0);
+      /* Tag-only bounds. Negative inner radius identifies a mesh cluster
+       * in the directional page tagger. Native object radii are non-negative. */
+      box.bounding_corners[3] = float4(0, 0, 2 * rad.z, -1.0f);
+      box.bounding_sphere = float4(center, math::length(rad));
+      out.append(box);
+    }
+    return out;
+  }
+  void prepare(Vector<uint> &past, Vector<uint> &now)
+  {
+    bounds.clear();
+    ids.clear();
+    auto collect = [&](Vector<uint> &v) {
+      Vector<uint> keep;
+      for (uint raw : v) {
+        auto it = before.find(raw & 0x7fffffffu);
+        if (it == before.end() || it->second.is_empty()) {
+          keep.append(raw);
+          continue;
+        }
+        for (const auto &b : it->second) {
+          ids.append(uint(bounds.size()));
+          bounds.append(b);
+        }
+      }
+      v = std::move(keep);
+    };
+    collect(past);
+    before.clear();
+    /* Only split actual updates. Unchanged pages stay in the native VSM
+     * cache. Missing history uses the full previous bounds, including after
+     * a pause, a view change, or object deletion. */
+    jobs.remove_if([&](const Work &job) {
+      for (uint raw : now) {
+        if ((raw & 0x7fffffffu) == job.id)
+          return false;
+      }
+      return true;
+    });
+    Array<List> result(jobs.size());
+    threading::parallel_for(jobs.index_range(), 1, [&](IndexRange range) {
+      for (int i : range) {
+        result[i] = build(jobs[i]);
+      }
+    });
+    int64_t remaining = 3072;
+    for (int i : jobs.index_range()) {
+      if (result[i].size() < 2 || result[i].size() > remaining)
+        continue;
+      remaining -= result[i].size();
+      before.emplace(jobs[i].id, std::move(result[i]));
+    }
+    collect(now);
+    if (!ids.is_empty()) {
+      bounds.push_update();
+      ids.push_update();
     }
   }
+};
+/* Instances can sync on different threads. Never share GPU buffers, previous
+ * resource indices or evaluated meshes between views. Only lookup and destruction
+ * require the registry lock. Each view owns its resources until LightModule teardown. */
+static std::mutex cluster_mutex;
+static std::unordered_map<ShadowModule *, std::unique_ptr<PageClusters>> cluster_views;
 
-  atlas_tx_.filter_mode(false);
+static PageClusters *page_clusters(ShadowModule &owner, bool create = false)
+{
+  std::lock_guard lock(cluster_mutex);
+  auto it = cluster_views.find(&owner);
+  if (it != cluster_views.end()) {
+    return it->second.get();
+  }
+  if (!create) {
+    return nullptr;
+  }
+  auto &state = cluster_views[&owner];
+  state = std::make_unique<PageClusters>();
+  return state.get();
+}
 
-  /* Create different viewport to support different update region size. The most fitting viewport
-   * is then selected during the tilemap finalize stage in `viewport_select`. */
-  for (int i = 0; i < multi_viewports_.size(); i++) {
-    /* IMPORTANT: Reflect changes in TBDR tile vertex shader which assumes viewport index 15
-     * covers the whole framebuffer. */
-    int size_in_tile = min_ii(1 << i, SHADOW_TILEMAP_RES);
-    multi_viewports_[i][0] = 0;
-    multi_viewports_[i][1] = 0;
-    multi_viewports_[i][2] = size_in_tile * shadow_page_size_;
-    multi_viewports_[i][3] = size_in_tile * shadow_page_size_;
+void shadow_clusters_free(ShadowModule &owner)
+{
+  std::unique_ptr<PageClusters> expired;
+  {
+    std::lock_guard lock(cluster_mutex);
+    auto it = cluster_views.find(&owner);
+    if (it == cluster_views.end())
+      return;
+    expired = std::move(it->second);
+    cluster_views.erase(it);
+  }
+}
+
+void shadow_clusters_add(ShadowModule &owner, const ObjectHandle &ob)
+{
+  if (ob.object->type != OB_MESH || ob.object->mode != OB_MODE_OBJECT || ob.is_dupli() ||
+      ob.instances_count() != 1 || !ob.recalc)
+    return;
+  const Mesh *mesh = &DRW_object_get_data_for_drawing<Mesh>(*ob.object);
+  if (!mesh || mesh->verts_num < 256 || mesh->verts_num > 65536 || mesh->runtime->edit_mesh ||
+      BKE_subsurf_modifier_has_gpu_subdiv(mesh))
+    return;
+  auto *state = page_clusters(owner, true);
+  if (state->jobs.size() < 64) {
+    state->jobs.append({mesh, ob.object_to_world(0), ob.res_handle.sub_handle(0).index()});
   }
 }
 
 void ShadowModule::begin_sync()
 {
+  if (auto *state = inst_.is_viewport() ? page_clusters(*this) : nullptr) {
+    if (state->pending)
+      state->before.clear();
+    state->pending = true;
+    state->jobs.clear();
+  }
+  if (raster_cache_ && raster_synced_) {
+    /* A shader re-sync has no matching previous-frame handle table. */
+    objects_.clear();
+    do_full_update_ = true;
+    raster_imported_ = false;
+    raster_reuse_ = false;
+  }
   past_casters_updated_.clear();
   curr_casters_updated_.clear();
   curr_casters_.clear();
   jittered_transparent_casters_.clear();
   has_box_requests_ = false;
+  has_offset_requests_ = false;
   update_casters_ = true;
   hwrt_caster_view_ = nullptr;
 
@@ -711,8 +1052,8 @@ void ShadowModule::begin_sync()
 
       PassMain::Sub &sub = pass.sub("Surfels");
       sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_SURFELS));
-      sub.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
-      sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
+      sub.bind_ssbo("tilemaps_buf", &map_binding_);
+      sub.bind_ssbo("tiles_buf", &tile_binding_);
       sub.bind_ssbo("surfel_buf", &surfels_buf);
       sub.bind_ssbo("capture_info_buf", &capture_info_buf);
       sub.push_constant("directional_level", directional_level);
@@ -733,8 +1074,8 @@ void ShadowModule::begin_sync()
       if (hwrt) {
         sub.bind_texture("receiver_header_tx", &receiver_header_tx_);
       }
-      sub.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
-      sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
+      sub.bind_ssbo("tilemaps_buf", &map_binding_);
+      sub.bind_ssbo("tiles_buf", &tile_binding_);
       sub.bind_texture("depth_tx", &src_depth_tx_);
       sub.push_constant("input_depth_extent", &input_depth_extent_);
       sub.push_constant("skip_hwrt_opaque", &skip_hwrt_opaque_);
@@ -752,8 +1093,8 @@ void ShadowModule::begin_sync()
       sub.state_stencil(0, 0, 0);
       sub.framebuffer_set(&usage_tag_fb);
       sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_TRANSPARENT));
-      sub.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
-      sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
+      sub.bind_ssbo("tilemaps_buf", &map_binding_);
+      sub.bind_ssbo("tiles_buf", &tile_binding_);
       sub.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
       sub.push_constant("fb_resolution", &usage_tag_fb_resolution_);
       sub.push_constant("fb_lod", &usage_tag_fb_lod_);
@@ -775,6 +1116,7 @@ void ShadowModule::sync_object(const ObjectHandle &ob_handle,
   if ((is_alpha_blend && !inst_.is_baking()) || has_offset_shadows) {
     tilemap_usage_transparent_ps_->draw(box_batch_, ob_handle.res_handle);
     has_box_requests_ = true;
+    has_offset_requests_ |= has_offset_shadows;
   }
 
   bool is_shadow_caster = !(ob_handle.object->visibility_flag & OB_HIDE_SHADOW);
@@ -782,7 +1124,10 @@ void ShadowModule::sync_object(const ObjectHandle &ob_handle,
     return;
   }
 
-  const bool shape_changed = has_time_dependent_shadows && inst_.materials.material_time_changed;
+  const bool shape_changed = has_time_dependent_shadows &&
+                             (inst_.materials.material_time_changed || raster_imported_);
+  const uint recalc = raster_imported_ ? ob_handle.recalc_flags(raster_cache_->update) :
+                                         ob_handle.recalc;
 
   for (int i : IndexRange(ob_handle.instances_count())) {
     ShadowObject &shadow_ob = objects_.lookup_or_add_default(ObjectKey(ob_handle, i));
@@ -791,9 +1136,9 @@ void ShadowModule::sync_object(const ObjectHandle &ob_handle,
     const bool has_jittered_transparency = has_transparent_shadows && data_.use_jitter;
     ResourceHandle instance_handle = ob_handle.res_handle.sub_handle(i);
     if (is_shadow_caster &&
-        (ob_handle.recalc || !is_initialized || has_jittered_transparency || shape_changed))
+        (recalc || !is_initialized || has_jittered_transparency || shape_changed))
     {
-      if (ob_handle.recalc && is_initialized) {
+      if ((recalc || (raster_imported_ && shape_changed)) && is_initialized) {
         past_casters_updated_.append(shadow_ob.resource_handle.raw());
       }
 
@@ -845,7 +1190,6 @@ void ShadowModule::end_sync()
       light.tilemap_index = LIGHT_NO_SHADOW;
     }
   }
-  tilemap_pool.end_sync(*this);
 
   /* Search for deleted or updated shadow casters */
   auto it_end = objects_.items().end();
@@ -862,11 +1206,98 @@ void ShadowModule::end_sync()
       shadow_ob.used = false;
     }
   }
-  past_casters_updated_.push_update();
-  curr_casters_updated_.push_update();
-  jittered_transparent_casters_.push_update();
+  if (auto *m = offline_schedule(inst_); m && m->trace) {
+    std::fprintf(stderr, "ShadowSync ticket=%llu sample=%d all=%lld updated=%lld past=%lld jitter=%lld full=%d maps=%lld\n",
+                 (unsigned long long)m->ticket, m->sample, (long long)curr_casters_.size(),
+                 (long long)curr_casters_updated_.size(), (long long)past_casters_updated_.size(),
+                 (long long)jittered_transparent_casters_.size(), int(do_full_update_),
+                 (long long)tilemap_pool.tilemaps_data.size());
+  }
+  pending_pages_ = on_demand_;
+  if (!pending_pages_) {
+    finish_pages();
+  }
+}
 
-  curr_casters_.push_update();
+void ShadowModule::finish_pages()
+{
+  if (pending_pages_) {
+    ensure_atlas();
+  }
+  if (!pages_) {
+    pages_ = std::make_unique<PageResources>(inst_);
+    do_full_update_ = true;
+    tilemap_pool.last_free_len = tilemap_pool.free_indices.size();
+  }
+  if (raster_cache_) {
+    if (!raster_synced_ && raster_imported_) {
+      auto &maps = tilemap_pool.tilemaps_data;
+      const auto &previous = raster_cache_->layout;
+      raster_reuse_ = maps.size() == previous.size();
+      for (int i = 0; raster_reuse_ && i < maps.size(); i++) {
+        const auto &a = maps[i];
+        const auto &b = previous[i];
+        raster_reuse_ = a.projection_type == b.projection_type && a.light_type == b.light_type &&
+                        a.tiles_index == b.tiles_index && a.clip_data_index == b.clip_data_index &&
+                        a.shadow_set_membership == b.shadow_set_membership &&
+                        a.half_size == b.half_size && a.viewmat == b.viewmat &&
+                        (a.projection_type != SHADOW_PROJECTION_CUBEFACE ||
+                         (a.clip_far == b.clip_far && a.clip_near == b.clip_near));
+      }
+      if (raster_reuse_) {
+        raster_exchange();
+        do_full_update_ = false;
+        for (int i : maps.index_range()) {
+          maps[i].is_dirty = false;
+          maps[i].grid_shift = maps[i].grid_offset - previous[i].grid_offset;
+        }
+      }
+      else {
+        past_casters_updated_.clear();
+        curr_casters_updated_ = curr_casters_;
+      }
+    }
+    raster_synced_ = true;
+  }
+  tilemap_pool.end_sync(*this);
+  map_binding_ = pages_->tilemaps_data;
+  tile_binding_ = pages_->tiles_data;
+  clip_binding_ = pages_->tilemaps_clip;
+  render_view_binding_ = pages_->render_view_buf_;
+  render_map_binding_ = pages_->render_map_buf_;
+  page_info_binding_ = pages_->pages_infos_data_;
+  auto upload = [](auto &dst, const Vector<uint> &source) {
+    dst.clear();
+    for (const uint value : source) {
+      dst.append(value);
+    }
+    dst.push_update();
+  };
+  PageClusters *clusters = inst_.is_viewport() ? page_clusters(*this) : nullptr;
+  if (clusters) {
+    if (do_full_update_ || !inst_.is_viewport() || inst_.is_image_render || inst_.is_hwrt_engine ||
+        inst_.is_baking() || data_.use_debug_cost || data_.use_jitter || !enabled_ ||
+        tilemap_pool.tilemaps_data.size() > 96)
+    {
+      clusters->before.clear();
+      clusters->jobs.clear();
+    }
+    clusters->prepare(past_casters_updated_, curr_casters_updated_);
+    clusters->pending = false;
+    clusters->jobs.clear();
+  }
+  upload(pages_->past_casters_updated_, past_casters_updated_);
+  upload(pages_->curr_casters_updated_, curr_casters_updated_);
+  upload(pages_->jittered_transparent_casters_, jittered_transparent_casters_);
+  upload(pages_->curr_casters_, curr_casters_);
+  pending_pages_ = false;
+  if (inst_.is_hwrt_engine && hwrt::options().stats) {
+    std::fprintf(stderr,
+                 "HWRTPagePool need=1 resident=1 atlas=%llu table=%llu dummy=0 tiles=%llu lazy=%d\n",
+                 (unsigned long long)atlas_bytes_, (unsigned long long)map_bytes_,
+                 (unsigned long long)(pages_->tiles_data.size() * sizeof(ShadowTileDataPacked)),
+                 int(on_demand_));
+  }
 
   if (do_full_update_) {
     do_full_update_ = false;
@@ -875,30 +1306,39 @@ void ShadowModule::end_sync()
       uint3 page = {i % SHADOW_PAGE_PER_ROW,
                     (i / SHADOW_PAGE_PER_ROW) % SHADOW_PAGE_PER_COL,
                     i / SHADOW_PAGE_PER_LAYER};
-      pages_free_data_[i] = shadow_page_pack(page);
+      pages_->pages_free_data_[i] = shadow_page_pack(page);
     }
     for (uint i : IndexRange(shadow_page_len_, SHADOW_MAX_PAGE - shadow_page_len_)) {
-      pages_free_data_[i] = 0xFFFFFFFFu;
+      pages_->pages_free_data_[i] = 0xFFFFFFFFu;
     }
-    pages_free_data_.push_update();
+    pages_->pages_free_data_.push_update();
 
     /* Clear tiles to not reference any page. */
-    tilemap_pool.tiles_data.clear_to_zero();
-    tilemap_pool.tilemaps_clip.clear_to_zero();
+    pages_->tiles_data.clear_to_zero();
+    pages_->tilemaps_clip.clear_to_zero();
 
     /* Clear cached page buffer. */
-    GPU_storagebuf_clear(pages_cached_data_, -1);
+    GPU_storagebuf_clear(pages_->pages_cached_data_, -1);
 
     /* Reset info to match new state. */
-    pages_infos_data_.page_free_count = shadow_page_len_;
-    pages_infos_data_.page_alloc_count = 0;
-    pages_infos_data_.page_cached_next = 0u;
-    pages_infos_data_.page_cached_start = 0u;
-    pages_infos_data_.page_cached_end = 0u;
-    pages_infos_data_.push_update();
+    pages_->pages_infos_data_.page_free_count = shadow_page_len_;
+    pages_->pages_infos_data_.page_alloc_count = 0;
+    pages_->pages_infos_data_.page_cached_next = 0u;
+    pages_->pages_infos_data_.page_cached_start = 0u;
+    pages_->pages_infos_data_.page_cached_end = 0u;
+    pages_->pages_infos_data_.push_update();
   }
 
   {
+    OfflineSchedule *schedule = offline_schedule(inst_);
+    auto dispatch = [&](PassSimple::Sub &sub, int kind, int3 size) {
+      if (schedule && schedule->shadows) {
+        schedule->dispatch(sub, kind, size);
+      }
+      else {
+        sub.dispatch(size);
+      }
+    };
     Manager &manager = *inst_.manager;
 
     {
@@ -909,10 +1349,10 @@ void ShadowModule::end_sync()
         /* Clear tile-map clip buffer. */
         PassSimple::Sub &sub = pass.sub("ClearClipmap");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_CLIPMAP_CLEAR));
-        sub.bind_ssbo("tilemaps_clip_buf", tilemap_pool.tilemaps_clip);
-        sub.push_constant("tilemaps_clip_buf_len", int(tilemap_pool.tilemaps_clip.size()));
-        sub.dispatch(int3(
-            divide_ceil_u(tilemap_pool.tilemaps_clip.size(), SHADOW_CLIPMAP_GROUP_SIZE), 1, 1));
+        sub.bind_ssbo("tilemaps_clip_buf", pages_->tilemaps_clip);
+        sub.push_constant("tilemaps_clip_buf_len", int(pages_->tilemaps_clip.size()));
+        dispatch(sub, 4, int3(
+            divide_ceil_u(pages_->tilemaps_clip.size(), SHADOW_CLIPMAP_GROUP_SIZE), 1, 1));
         sub.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
 
@@ -920,15 +1360,15 @@ void ShadowModule::end_sync()
         /* Compute near/far clip distances for directional shadows based on casters bounds. */
         PassSimple::Sub &sub = pass.sub("DirectionalBounds");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_BOUNDS));
-        sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-        sub.bind_ssbo("tilemaps_clip_buf", tilemap_pool.tilemaps_clip);
-        sub.bind_ssbo("casters_id_buf", curr_casters_);
+        sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+        sub.bind_ssbo("tilemaps_clip_buf", pages_->tilemaps_clip);
+        sub.bind_ssbo("casters_id_buf", pages_->curr_casters_);
         sub.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
         /* Bind again using a writable binding. */
         sub.bind_ssbo("light_buf_write", &inst_.lights.culling_light_buf_);
         sub.push_constant("resource_len", int(curr_casters_.size()));
         sub.bind_resources(inst_.lights);
-        sub.dispatch(int3(
+        dispatch(sub, 5, int3(
             divide_ceil_u(std::max(curr_casters_.size(), int64_t(1)), SHADOW_BOUNDS_GROUP_SIZE),
             1,
             1));
@@ -939,15 +1379,15 @@ void ShadowModule::end_sync()
         PassSimple::Sub &sub = pass.sub("Init");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_INIT));
         sub.push_constant("reset_used_flag", &run_tagging_);
-        sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-        sub.bind_ssbo("tilemaps_clip_buf", tilemap_pool.tilemaps_clip);
-        sub.bind_ssbo("tiles_buf", tilemap_pool.tiles_data);
-        sub.bind_ssbo("pages_cached_buf", pages_cached_data_);
-        sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_data.size()));
+        sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+        sub.bind_ssbo("tilemaps_clip_buf", pages_->tilemaps_clip);
+        sub.bind_ssbo("tiles_buf", pages_->tiles_data);
+        sub.bind_ssbo("pages_cached_buf", pages_->pages_cached_data_);
+        dispatch(sub, 0, int3(1, 1, tilemap_pool.tilemaps_data.size()));
         /* Free unused tiles from tile-maps not used by any shadow. */
-        if (tilemap_pool.tilemaps_unused.size() > 0) {
-          sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_unused);
-          sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_unused.size()));
+        if (pages_->tilemaps_unused.size() > 0) {
+          sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_unused);
+          dispatch(sub, 1, int3(1, 1, pages_->tilemaps_unused.size()));
         }
         sub.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
@@ -960,19 +1400,25 @@ void ShadowModule::end_sync()
       pass.framebuffer_set(&update_tag_fb_);
       pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CULL_FRONT);
       pass.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_UPDATE));
-      pass.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-      pass.bind_ssbo("tiles_buf", tilemap_pool.tiles_data);
+      pass.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+      pass.bind_ssbo("tiles_buf", pages_->tiles_data);
       pass.push_constant("tilemap_count", int(tilemap_pool.tilemaps_data.size()));
+      if (clusters && !clusters->ids.is_empty()) {
+        pass.bind_ssbo("bounds_buf", clusters->bounds);
+        pass.bind_ssbo("resource_ids_buf", clusters->ids);
+        pass.draw(box_batch_, clusters->ids.size() * tilemap_pool.tilemaps_data.size());
+      }
       /* Past caster transforms. */
       if (past_casters_updated_.size() > 0) {
-        pass.bind_ssbo("bounds_buf", &manager.bounds_buf.previous());
-        pass.bind_ssbo("resource_ids_buf", past_casters_updated_);
+        pass.bind_ssbo("bounds_buf", raster_reuse_ ? &raster_cache_->bounds :
+                                                       &manager.bounds_buf.previous());
+        pass.bind_ssbo("resource_ids_buf", pages_->past_casters_updated_);
         pass.draw(box_batch_, past_casters_updated_.size() * tilemap_pool.tilemaps_data.size());
       }
       /* Current caster transforms. */
       if (curr_casters_updated_.size() > 0) {
         pass.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
-        pass.bind_ssbo("resource_ids_buf", curr_casters_updated_);
+        pass.bind_ssbo("resource_ids_buf", pages_->curr_casters_updated_);
         pass.draw(box_batch_, curr_casters_updated_.size() * tilemap_pool.tilemaps_data.size());
       }
       pass.barrier(GPU_BARRIER_SHADER_STORAGE);
@@ -987,10 +1433,10 @@ void ShadowModule::end_sync()
         pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_CULL_FRONT);
         pass.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_UPDATE));
         pass.push_constant("tilemap_count", int(tilemap_pool.tilemaps_data.size()));
-        pass.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-        pass.bind_ssbo("tiles_buf", tilemap_pool.tiles_data);
+        pass.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+        pass.bind_ssbo("tiles_buf", pages_->tiles_data);
         pass.bind_ssbo("bounds_buf", &manager.bounds_buf.current());
-        pass.bind_ssbo("resource_ids_buf", jittered_transparent_casters_);
+        pass.bind_ssbo("resource_ids_buf", pages_->jittered_transparent_casters_);
         pass.draw(box_batch_,
                   jittered_transparent_casters_.size() * tilemap_pool.tilemaps_data.size());
         pass.barrier(GPU_BARRIER_SHADER_STORAGE);
@@ -1001,12 +1447,12 @@ void ShadowModule::end_sync()
       /* Propagate the update tag to the lower LODs. */
       PassSimple &pass = update_propagate_ps_;
       pass.init();
-      if (past_casters_updated_.size() > 0 || curr_casters_updated_.size() > 0 ||
-          jittered_transparent_casters_.size() > 0)
+      if ((clusters && !clusters->ids.is_empty()) || past_casters_updated_.size() > 0 ||
+          curr_casters_updated_.size() > 0 || jittered_transparent_casters_.size() > 0)
       {
         pass.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_UPDATE_PROPAGATE));
-        pass.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-        pass.bind_ssbo("tiles_buf", tilemap_pool.tiles_data);
+        pass.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+        pass.bind_ssbo("tiles_buf", pages_->tiles_data);
         pass.dispatch(int3(1, 1, tilemap_pool.tilemaps_data.size()));
         pass.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
@@ -1018,8 +1464,9 @@ void ShadowModule::end_sync()
     if (inst_.volume.needs_shadow_tagging() && !inst_.is_baking()) {
       PassMain::Sub &sub = tilemap_usage_ps_.sub("World Volume");
       sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_VOLUME));
-      sub.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
-      sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
+      sub.push_constant("volume_shadow_mode", &inst_.volume.shadow_tag_mode());
+      sub.bind_ssbo("tilemaps_buf", &map_binding_);
+      sub.bind_ssbo("tiles_buf", &tile_binding_);
       sub.bind_resources(inst_.uniform_data);
       sub.bind_resources(inst_.hiz_buffer.front);
       sub.bind_resources(inst_.sampling);
@@ -1038,25 +1485,25 @@ void ShadowModule::end_sync()
         PassSimple::Sub &sub = pass.sub("MaskLod");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_PAGE_MASK));
         sub.push_constant("max_view_per_tilemap", &max_view_per_tilemap_);
-        sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-        sub.bind_ssbo("tiles_buf", tilemap_pool.tiles_data);
-        sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_data.size()));
+        sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+        sub.bind_ssbo("tiles_buf", pages_->tiles_data);
+        dispatch(sub, 0, int3(1, 1, tilemap_pool.tilemaps_data.size()));
         sub.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
       {
         /* Free unused pages & Reclaim cached pages. */
         PassSimple::Sub &sub = pass.sub("Free");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_PAGE_FREE));
-        sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-        sub.bind_ssbo("tiles_buf", tilemap_pool.tiles_data);
-        sub.bind_ssbo("pages_infos_buf", pages_infos_data_);
-        sub.bind_ssbo("pages_free_buf", pages_free_data_);
-        sub.bind_ssbo("pages_cached_buf", pages_cached_data_);
-        sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_data.size()));
+        sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+        sub.bind_ssbo("tiles_buf", pages_->tiles_data);
+        sub.bind_ssbo("pages_infos_buf", pages_->pages_infos_data_);
+        sub.bind_ssbo("pages_free_buf", pages_->pages_free_data_);
+        sub.bind_ssbo("pages_cached_buf", pages_->pages_cached_data_);
+        dispatch(sub, 0, int3(1, 1, tilemap_pool.tilemaps_data.size()));
         /* Free unused tiles from tile-maps not used by any shadow. */
-        if (tilemap_pool.tilemaps_unused.size() > 0) {
-          sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_unused);
-          sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_unused.size()));
+        if (pages_->tilemaps_unused.size() > 0) {
+          sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_unused);
+          dispatch(sub, 1, int3(1, 1, pages_->tilemaps_unused.size()));
         }
         sub.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
@@ -1064,42 +1511,42 @@ void ShadowModule::end_sync()
         /* De-fragment the free page heap after cache reuse phase which can leave hole. */
         PassSimple::Sub &sub = pass.sub("Defrag");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_PAGE_DEFRAG));
-        sub.bind_ssbo("pages_infos_buf", pages_infos_data_);
-        sub.bind_ssbo("pages_free_buf", pages_free_data_);
-        sub.bind_ssbo("pages_cached_buf", pages_cached_data_);
-        sub.bind_ssbo("statistics_buf", &statistics_buf_.current());
-        sub.bind_ssbo("clear_dispatch_buf", clear_dispatch_buf_);
-        sub.bind_ssbo("tile_draw_buf", tile_draw_buf_);
-        sub.dispatch(int3(1, 1, 1));
+        sub.bind_ssbo("pages_infos_buf", pages_->pages_infos_data_);
+        sub.bind_ssbo("pages_free_buf", pages_->pages_free_data_);
+        sub.bind_ssbo("pages_cached_buf", pages_->pages_cached_data_);
+        sub.bind_ssbo("statistics_buf", &pages_->statistics_buf_.current());
+        sub.bind_ssbo("clear_dispatch_buf", pages_->clear_dispatch_buf_);
+        sub.bind_ssbo("tile_draw_buf", pages_->tile_draw_buf_);
+        dispatch(sub, 2, int3(1, 1, 1));
         sub.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
       {
         /* Assign pages to tiles that have been marked as used but possess no page. */
         PassSimple::Sub &sub = pass.sub("AllocatePages");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_PAGE_ALLOCATE));
-        sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
-        sub.bind_ssbo("tiles_buf", tilemap_pool.tiles_data);
-        sub.bind_ssbo("statistics_buf", &statistics_buf_.current());
-        sub.bind_ssbo("pages_infos_buf", pages_infos_data_);
-        sub.bind_ssbo("pages_free_buf", pages_free_data_);
-        sub.bind_ssbo("pages_cached_buf", pages_cached_data_);
-        sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_data.size()));
+        sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
+        sub.bind_ssbo("tiles_buf", pages_->tiles_data);
+        sub.bind_ssbo("statistics_buf", &pages_->statistics_buf_.current());
+        sub.bind_ssbo("pages_infos_buf", pages_->pages_infos_data_);
+        sub.bind_ssbo("pages_free_buf", pages_->pages_free_data_);
+        sub.bind_ssbo("pages_cached_buf", pages_->pages_cached_data_);
+        dispatch(sub, 0, int3(1, 1, tilemap_pool.tilemaps_data.size()));
         sub.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
       {
         /* Convert the unordered tiles into a texture used during shading. Creates views. */
         PassSimple::Sub &sub = pass.sub("Finalize");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_FINALIZE));
-        sub.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
-        sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
-        sub.bind_ssbo("pages_infos_buf", &pages_infos_data_);
-        sub.bind_ssbo("statistics_buf", &statistics_buf_.current());
-        sub.bind_ssbo("view_infos_buf", &shadow_multi_view_.matrices_ubo_get());
-        sub.bind_ssbo("render_view_buf", &render_view_buf_);
-        sub.bind_ssbo("tilemaps_clip_buf", &tilemap_pool.tilemaps_clip);
+        sub.bind_ssbo("tilemaps_buf", &map_binding_);
+        sub.bind_ssbo("tiles_buf", &tile_binding_);
+        sub.bind_ssbo("pages_infos_buf", &pages_->pages_infos_data_);
+        sub.bind_ssbo("statistics_buf", &pages_->statistics_buf_.current());
+        sub.bind_ssbo("view_infos_buf", &pages_->shadow_multi_view_.matrices_ubo_get());
+        sub.bind_ssbo("render_view_buf", &pages_->render_view_buf_);
+        sub.bind_ssbo("tilemaps_clip_buf", &pages_->tilemaps_clip);
         sub.bind_image("tilemaps_img", &tilemap_pool.tilemap_tx);
         sub.push_constant("use_multi_viewport", GPU_multi_viewport_support());
-        sub.dispatch(int3(1, 1, tilemap_pool.tilemaps_data.size()));
+        dispatch(sub, 0, int3(1, 1, tilemap_pool.tilemaps_data.size()));
         sub.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_UNIFORM | GPU_BARRIER_TEXTURE_FETCH |
                     GPU_BARRIER_SHADER_IMAGE_ACCESS);
       }
@@ -1107,15 +1554,15 @@ void ShadowModule::end_sync()
         /* Convert the unordered tiles into a texture used during shading. Creates views. */
         PassSimple::Sub &sub = pass.sub("RenderMap");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_RENDERMAP));
-        sub.bind_ssbo("statistics_buf", &statistics_buf_.current());
-        sub.bind_ssbo("render_view_buf", &render_view_buf_);
-        sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
-        sub.bind_ssbo("clear_dispatch_buf", &clear_dispatch_buf_);
-        sub.bind_ssbo("tile_draw_buf", &tile_draw_buf_);
-        sub.bind_ssbo("dst_coord_buf", &dst_coord_buf_);
-        sub.bind_ssbo("src_coord_buf", &src_coord_buf_);
-        sub.bind_ssbo("render_map_buf", &render_map_buf_);
-        sub.dispatch(int3(1, 1, SHADOW_VIEW_MAX));
+        sub.bind_ssbo("statistics_buf", &pages_->statistics_buf_.current());
+        sub.bind_ssbo("render_view_buf", &pages_->render_view_buf_);
+        sub.bind_ssbo("tiles_buf", &tile_binding_);
+        sub.bind_ssbo("clear_dispatch_buf", &pages_->clear_dispatch_buf_);
+        sub.bind_ssbo("tile_draw_buf", &pages_->tile_draw_buf_);
+        sub.bind_ssbo("dst_coord_buf", &pages_->dst_coord_buf_);
+        sub.bind_ssbo("src_coord_buf", &pages_->src_coord_buf_);
+        sub.bind_ssbo("render_map_buf", &pages_->render_map_buf_);
+        dispatch(sub, 3, int3(1, 1, SHADOW_VIEW_MAX));
         sub.barrier(GPU_BARRIER_SHADER_STORAGE);
       }
       {
@@ -1123,11 +1570,11 @@ void ShadowModule::end_sync()
         PassSimple::Sub &sub = pass.sub("Amend");
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_AMEND));
         sub.bind_image("tilemaps_img", tilemap_pool.tilemap_tx);
-        sub.bind_ssbo("tilemaps_buf", tilemap_pool.tilemaps_data);
+        sub.bind_ssbo("tilemaps_buf", pages_->tilemaps_data);
         sub.bind_resources(inst_.lights);
         /* Bind again using a writable binding. */
         sub.bind_ssbo("light_buf_write", &inst_.lights.culling_light_buf_);
-        sub.dispatch(int3(1));
+        dispatch(sub, 2, int3(1));
         sub.barrier(GPU_BARRIER_TEXTURE_FETCH);
       }
 
@@ -1137,10 +1584,10 @@ void ShadowModule::end_sync()
         sub.framebuffer_set(&render_fb_);
         sub.state_set(DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_ALWAYS);
         sub.shader_set(inst_.shaders.static_shader_get(SHADOW_PAGE_CLEAR));
-        sub.bind_ssbo("pages_infos_buf", pages_infos_data_);
-        sub.bind_ssbo("dst_coord_buf", dst_coord_buf_);
+        sub.bind_ssbo("pages_infos_buf", pages_->pages_infos_data_);
+        sub.bind_ssbo("dst_coord_buf", pages_->dst_coord_buf_);
         sub.bind_image("shadow_atlas_img", atlas_tx_);
-        sub.dispatch(clear_dispatch_buf_);
+        sub.dispatch(pages_->clear_dispatch_buf_);
         sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
       }
     }
@@ -1187,8 +1634,8 @@ void ShadowModule::debug_end_sync()
   debug_draw_ps_.shader_set(inst_.shaders.static_shader_get(SHADOW_DEBUG));
   debug_draw_ps_.push_constant("debug_mode", int(inst_.debug_mode));
   debug_draw_ps_.push_constant("debug_tilemap_index", tilemap_index);
-  debug_draw_ps_.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
-  debug_draw_ps_.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
+  debug_draw_ps_.bind_ssbo("tilemaps_buf", &map_binding_);
+  debug_draw_ps_.bind_ssbo("tiles_buf", &tile_binding_);
   debug_draw_ps_.bind_resources(inst_.uniform_data);
   debug_draw_ps_.bind_resources(inst_.hiz_buffer.front);
   debug_draw_ps_.bind_resources(inst_.lights);
@@ -1211,15 +1658,18 @@ static int shadow_view_upper_bound(const ShadowTileMapPool &pool)
 
 void ShadowModule::report_page_usage()
 {
+  if (auto *schedule = offline_schedule(inst_); schedule && schedule->shadows) {
+    return;
+  }
   /* The fast path does not need a view-count readback. Check for page exhaustion
    * after the final film read instead of draining the queue for each shading pass. */
-  if (!enabled_ || tilemap_pool.tilemaps_data.size() * SHADOW_TILEMAP_LOD <= 2 * SHADOW_VIEW_MAX ||
+  if (!pages_ || pending_pages_ || !enabled_ || tilemap_pool.tilemaps_data.size() * SHADOW_TILEMAP_LOD <= 2 * SHADOW_VIEW_MAX ||
       shadow_view_upper_bound(tilemap_pool) > 2 * SHADOW_VIEW_MAX)
   {
     return;
   }
-  statistics_buf_.current().read();
-  const ShadowStatistics &stats = statistics_buf_.current();
+  pages_->statistics_buf_.current().read();
+  const ShadowStatistics &stats = pages_->statistics_buf_.current();
   const int peak = math::max(stats.peak_page_used_count, stats.page_used_count);
   if (peak > shadow_page_len_) {
     inst_.info_append_i18n(
@@ -1259,9 +1709,13 @@ bool ShadowModule::shadow_update_finished(int loop_count, int max_updated_view_c
     /* Read back and check if there is still tile-map to update. */
     /* Vulkan retains the first staging copy until read(). Other backends may
      * require the extra synchronization here. */
-    statistics_buf_.current().async_flush_to_host();
-    statistics_buf_.current().read();
-    ShadowStatistics stats = statistics_buf_.current();
+    pages_->statistics_buf_.current().async_flush_to_host();
+    const double start = BLI_getenv("EEVEE_QUEUE_TRACE") ? BLI_time_now_seconds() : 0;
+    pages_->statistics_buf_.current().read();
+    if (start) {
+      std::fprintf(stderr, "QueueVSM us=%.2f\n", (BLI_time_now_seconds() - start) * 1e6);
+    }
+    ShadowStatistics stats = pages_->statistics_buf_.current();
 
     if (stats.page_used_count > shadow_page_len_) {
       inst_.info_append_i18n(
@@ -1272,6 +1726,18 @@ bool ShadowModule::shadow_update_finished(int loop_count, int max_updated_view_c
     }
 
     needed_views_ = stats.view_needed_count;
+    /* Vulkan's staging copy is made in the first batch and retained until read.
+     * Two batches have run when this snapshot is consumed. Account for the first
+     * one here; the common tail below debits the second and later batches.
+     * No new receivers are tagged after batch one. Keep the conservative path
+     * on allocation pressure or if the result exceeded the view bound. */
+    if (!inst_.is_hwrt_engine && inst_.is_image_render && !inst_.is_viewport() &&
+        !inst_.is_baking() && !inst_.ddgi_active() && GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+        stats.page_used_count < shadow_page_len_ && needed_views_ <= max_updated_view_count &&
+        !BLI_getenv("EEVEE_KEEP_EXTRA_BATCH"))
+    {
+      needed_views_ -= SHADOW_VIEW_MAX;
+    }
   }
 
   /* Subtract the amount rendered during this iteration. */
@@ -1326,8 +1792,11 @@ void ShadowModule::ShadowView::compute_visibility(ObjectBoundsBuf &bounds,
   /* TODO(fclem): Resize to nearest pow2 to reduce fragmentation. */
   visibility_buf_.resize(words_len);
 
-  const uint32_t data = 0xFFFFFFFFu;
-  GPU_storagebuf_clear(visibility_buf_, data);
+  static_assert(SHADOW_VIEW_MAX == 64);
+  /* Shadow visibility writes every referenced word, including disabled views. */
+  if (!do_visibility_ || resource_len == 0) {
+    GPU_storagebuf_clear(visibility_buf_, 0xFFFFFFFFu);
+  }
 
   if (do_visibility_) {
     gpu::Shader *shader = inst_.shaders.static_shader_get(SHADOW_VIEW_VISIBILITY);
@@ -1339,7 +1808,35 @@ void ShadowModule::ShadowView::compute_visibility(ObjectBoundsBuf &bounds,
     GPU_storagebuf_bind(infos, DRW_OBJ_INFOS_SLOT);
     GPU_uniformbuf_bind(data_, DRW_VIEW_UBO_SLOT);
     GPU_uniformbuf_bind(culling_, DRW_VIEW_CULLING_UBO_SLOT);
+    if (auto *meter = offline_schedule(inst_)) {
+      meter->mark(meter->packet ? "V2.Visibility" : "V1.Visibility");
+    }
     GPU_compute_dispatch(shader, divide_ceil_u(resource_len, DRW_VISIBILITY_GROUP_SIZE), 1, 1);
+    if (auto *meter = offline_schedule(inst_)) {
+      if (meter->prune && meter->page_map &&
+          (meter->packet || !BLI_getenv("EEVEE_NO_FIRST_CULL"))) {
+        meter->mark(meter->packet ? "V2.Sparse" : "V1.Sparse");
+        GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
+        auto *cs = meter->cull;
+        GPU_shader_bind(cs);
+        GPU_shader_uniform_1i(cs, "object_count", int(resource_len));
+        GPU_shader_uniform_1i(cs, "audit_cull", int(meter->audit));
+        GPU_storagebuf_bind(bounds, 0);
+        GPU_storagebuf_bind(visibility_buf_, 1);
+        GPU_storagebuf_bind(render_view_buf_, 2);
+        GPU_storagebuf_bind(meter->page_map, 3);
+        GPU_uniformbuf_bind_as_ssbo(data_, 4);
+        GPU_storagebuf_bind(meter->ledger, 5);
+        GPU_compute_dispatch(cs, SHADOW_VIEW_MAX, 1, 1);
+        GPU_shader_unbind();
+        GPU_storagebuf_unbind(meter->ledger);
+        GPU_storagebuf_unbind(meter->page_map);
+        GPU_storagebuf_unbind(render_view_buf_);
+        GPU_storagebuf_unbind(visibility_buf_);
+        GPU_storagebuf_unbind(bounds);
+      }
+      meter->mark(meter->packet ? "V2.Commands" : "V1.Commands");
+    }
     GPU_memory_barrier(GPU_BARRIER_SHADER_STORAGE);
   }
 
@@ -1362,11 +1859,28 @@ void ShadowModule::render(View &view,
     return;
   }
 
+  /* A world-only view can have a valid AS and receivers with no shadow
+   * source at all. There is no tile-map index to read in any material. */
+  if (on_demand_ && inst_.lights.no_light_sources()) {
+    skip_hwrt_view();
+    return;
+  }
+
+  if (pending_pages_) {
+    finish_pages();
+    inst_.manager->submit(inst_.lights.update_ps_, view);
+  }
+
   /* Shadow transparent alpha depends on the EEVEE sample (and the light),
    * not on the lighting layer receiving it. Mark all potentially affected
    * pages once per view sample. Keep the per-layer receiver pass because
    * newly visible transmission and forward receivers can need more pages. */
-  const bool tracked = inst_.wants_hwrt_shadows() && (receiver_header || skip_hwrt_opaque) &&
+  /* Transparent caster alpha is stable within one view and shading sample.
+   * Tag new receivers even when caster invalidation has already been applied. */
+  const bool raster = !inst_.is_hwrt_engine && inst_.is_image_render && !inst_.is_viewport() &&
+                      !inst_.is_baking() && !inst_.ddgi_active() &&
+                      GPU_backend_get_type() == GPU_BACKEND_VULKAN && !BLI_getenv("EEVEE_NO_REUSE");
+  const bool tracked = (raster || (inst_.wants_hwrt_shadows() && (receiver_header || skip_hwrt_opaque))) &&
                        !BLI_getenv("BLENDER_HWRT_REPEAT_CASTERS");
   const uint64_t sample = inst_.sampling.sample_index();
   const bool reuse_casters = tracked && !update_casters_ && hwrt_caster_view_ == &view &&
@@ -1409,19 +1923,57 @@ void ShadowModule::render(View &view,
   const int max_views = (inst_.is_image_render || inst_.is_light_bake) ?
                             shadow_view_upper_bound(tilemap_pool) :
                             0;
-  const bool read_stats = inst_.is_viewport() || max_views > 2 * SHADOW_VIEW_MAX;
+  OfflineSchedule *schedule = offline_schedule(inst_);
+  const bool indirect = schedule && schedule->shadows;
+  const int packets = indirect ?
+                          std::min(schedule->slots, std::max(1, int(divide_ceil_u(max_views, SHADOW_VIEW_MAX)))) :
+                          0;
+  const bool read_stats = !indirect && (inst_.is_viewport() || max_views > 2 * SHADOW_VIEW_MAX);
+  auto generate = [&](int batch) {
+    schedule->generate(pages_->statistics_buf_.current(), pages_->clear_dispatch_buf_,
+                       batch, packets, shadow_page_len_);
+  };
   needed_views_ = 0;
   int loop_count = 0;
   do {
     GPU_debug_group_begin("Shadow");
     {
-      GPU_uniformbuf_clear_to_zero(shadow_multi_view_.matrices_ubo_get());
-      GPU_storagebuf_clear(render_map_buf_, 0xFFFFFFFFu);
+      if (auto *meter = offline_schedule(inst_)) {
+        meter->packet = loop_count;
+        /* A second pass over the visibility list is only worthwhile when
+         * many faces compete for pages. Use live tilemaps, not scene lamps. */
+        meter->page_map = nullptr;
+        if (indirect && meter->prune &&
+            (tilemap_pool.tilemaps_data.size() >= 32 || BLI_getenv("EEVEE_EXPERIMENTAL_PAGE_CULL")))
+        {
+          meter->page_map = pages_->render_map_buf_;
+        }
+        meter->mark(meter->packet ? "V2.Reset" : "V1.Reset");
+      }
+      if (inst_.is_viewport()) {
+        rt_mark(inst_, loop_count ? "V2.Reset" : "V1.Reset");
+      }
+      GPU_uniformbuf_clear_to_zero(pages_->shadow_multi_view_.matrices_ubo_get());
+      GPU_storagebuf_clear(pages_->render_map_buf_, 0xFFFFFFFFu);
 
       run_tagging_ = (loop_count == 0);
+      if (indirect) {
+        generate(loop_count);
+      }
 
-      inst_.manager->submit(tilemap_setup_ps_, view);
+      if (auto *meter = offline_schedule(inst_)) {
+        meter->mark(meter->packet ? "V2.Setup" : "V1.Setup");
+      }
+      if (indirect && loop_count > 0 && schedule->compact_shadow) {
+        schedule->resume_batch(pages_->render_view_buf_, pages_->tiles_data);
+      }
+      else {
+        inst_.manager->submit(tilemap_setup_ps_, view);
+      }
       if (loop_count == 0) {
+        if (auto *meter = offline_schedule(inst_)) {
+          meter->mark(meter->packet ? "V2.CasterTag" : "V1.CasterTag");
+        }
         if (assign_if_different(update_casters_, false)) {
           /* Run caster update only once. */
           /* TODO(fclem): There is an  optimization opportunity here where we can
@@ -1429,25 +1981,49 @@ void ShadowModule::render(View &view,
           inst_.manager->submit(caster_update_ps_, view);
         }
         if (!reuse_casters) {
+          offline_mark(inst_, "V1.TransparentTag");
           inst_.manager->submit(jittered_transparent_caster_update_ps_, view);
+          offline_mark(inst_, "V1.Propagate");
           inst_.manager->submit(update_propagate_ps_, view);
+        }
+        if (auto *meter = offline_schedule(inst_)) {
+          meter->mark(meter->packet ? "V2.Usage" : "V1.Usage");
+        }
+        if (inst_.is_viewport()) {
+          rt_mark(inst_, loop_count ? "V2.Usage" : "V1.Usage");
         }
         inst_.manager->submit(tilemap_usage_ps_, view);
       }
+      if (auto *meter = offline_schedule(inst_)) {
+        meter->mark(meter->packet ? "V2.Pages" : "V1.Pages");
+      }
+      if (inst_.is_viewport()) {
+        rt_mark(inst_, loop_count ? "V2.Pages" : "V1.Pages");
+      }
       inst_.manager->submit(tilemap_update_ps_, view);
 
-      shadow_multi_view_.compute_procedural_bounds();
+      if (auto *meter = offline_schedule(inst_)) {
+        meter->mark(meter->packet ? "V2.Bounds" : "V1.Bounds");
+      }
+      pages_->shadow_multi_view_.compute_procedural_bounds();
 
       if (read_stats && (inst_.is_viewport() || loop_count == 0 ||
                          GPU_backend_get_type() != GPU_BACKEND_VULKAN))
       {
-        statistics_buf_.current().async_flush_to_host();
+        pages_->statistics_buf_.current().async_flush_to_host();
       }
 
       /* The bounded Vulkan path needs only one submission for the second batch.
        * Keep the extra flush for larger updates and for other backends. */
-      const bool use_flush = loop_count != 0;
-      const bool flush_before_draw = use_flush &&
+      /* The first asynchronous statistics copy has already submitted the
+       * page update. Start the first caster batch while assembling the next.
+       * Queue batch two before the CPU waits on the first copy. */
+      const bool batch = read_stats && !inst_.is_hwrt_engine && inst_.is_image_render &&
+                         !inst_.is_viewport() && !inst_.is_baking() && !inst_.ddgi_active() &&
+                         GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+                         !BLI_getenv("EEVEE_SERIAL_VSM");
+      const bool use_flush = !indirect && (batch || loop_count != 0);
+      const bool flush_before_draw = !batch && use_flush &&
                                      (read_stats || GPU_backend_get_type() != GPU_BACKEND_VULKAN);
 
       if (flush_before_draw) {
@@ -1459,6 +2035,46 @@ void ShadowModule::render(View &view,
       if (GPU_multi_viewport_support()) {
         GPU_framebuffer_multi_viewports_set(render_fb_,
                                             reinterpret_cast<int (*)[4]>(multi_viewports_.data()));
+        /* The page rectangle is local to this update. In particular, the viewport
+         * needs neither an offline scheduler nor any reuse across redraws. */
+        const bool preview = inst_.is_viewport() && !inst_.is_hwrt_engine &&
+                             !inst_.is_baking() && !inst_.is_image_render &&
+                             (!inst_.ddgi_active() || !BLI_getenv("EEVEE_DDGI_FULL_RECT")) &&
+                             GPU_backend_get_type() == GPU_BACKEND_VULKAN;
+        if ((indirect || preview) && !BLI_getenv("EEVEE_NO_SHADOW_SCISSORS") &&
+            (loop_count == 0 || !BLI_getenv("EEVEE_FIRST_SHADOW_SCISSORS")))
+        {
+          /* A tile is a whole number of derivative quads. Never clip a live page. */
+          int limits[GPU_MAX_VIEWPORTS][2];
+          for (int i = 0; i < GPU_MAX_VIEWPORTS; i++) {
+            limits[i][0] = multi_viewports_[i][2];
+            limits[i][1] = multi_viewports_[i][3];
+            if (i == 10 || i == 11) {
+              limits[i][i & 1] = 4 * shadow_page_size_;
+              limits[i][1 - (i & 1)] = 6 * shadow_page_size_;
+            }
+          }
+          /* Large views generate most fragments. Match the exclusive page
+           * bounds selected in viewport_select, keeping all projections intact. */
+          if (!BLI_getenv("EEVEE_NO_LARGE_RECTS")) {
+            limits[6][0] = limits[8][0] = 12 * shadow_page_size_;
+            limits[7][0] = 28 * shadow_page_size_;
+            limits[7][1] = 16 * shadow_page_size_;
+            limits[8][1] = 22 * shadow_page_size_;
+            limits[9][1] = 26 * shadow_page_size_;
+            limits[12][0] = 8 * shadow_page_size_;
+            limits[12][1] = 24 * shadow_page_size_;
+            limits[13][0] = 28 * shadow_page_size_;
+            limits[13][1] = 22 * shadow_page_size_;
+          }
+          /* Slot 14 keeps the full 32-page projection and map stride. The finalize
+           * shader only selects it for a complete region within the first 5/8.
+           * Never change slot 15, used by the tile-based fallback. */
+          if (!BLI_getenv("EEVEE_NO_LARGE_SHADOW_SCISSOR")) {
+            limits[14][0] = limits[14][1] = (SHADOW_TILEMAP_RES * 5 / 8) * shadow_page_size_;
+          }
+          GPU_framebuffer_multi_scissors_set(render_fb_, limits);
+        }
       }
       else {
         /* Fallback for GPU's that do not support multiViewport. Always render to the largest
@@ -1471,7 +2087,13 @@ void ShadowModule::render(View &view,
                                      largest_viewport.w);
       }
 
-      inst_.pipelines.shadow.render(shadow_multi_view_);
+      if (auto *meter = offline_schedule(inst_)) {
+        meter->mark(meter->packet ? "V2.Draw" : "V1.Draw");
+      }
+      if (inst_.is_viewport()) {
+        rt_mark(inst_, loop_count ? "V2.Surface" : "V1.Surface");
+      }
+      inst_.pipelines.shadow.render(pages_->shadow_multi_view_);
 
       if (use_flush) {
         GPU_flush();
@@ -1483,7 +2105,15 @@ void ShadowModule::render(View &view,
 
     loop_count++;
 
-  } while (!shadow_update_finished(loop_count, max_views));
+  } while (indirect ? loop_count < packets : !shadow_update_finished(loop_count, max_views));
+  if (indirect) {
+    /* Validate the last dispatch on the GPU. Only the frame fence reads the result. */
+    schedule->mark("VSM.Check");
+    generate(packets);
+  }
+  if (BLI_getenv("EEVEE_AUDIT")) {
+    std::fprintf(stderr, "RasterVSM sample=%d loops=%d remain=%d\n", int(sample), loop_count, needed_views_);
+  }
 
   if (prev_fb) {
     GPU_framebuffer_bind(prev_fb);

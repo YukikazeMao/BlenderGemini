@@ -28,6 +28,11 @@ class VKFrameBuffer : public FrameBuffer {
   bool srgb_;
   bool enabled_srgb_;
   bool is_rendering_ = false;
+  bool has_viewport_limits_ = false;
+  int2 viewport_limits_[GPU_MAX_VIEWPORTS];
+
+  friend void vk_framebuffer_multi_scissors_set(FrameBuffer *fb,
+                                                 const int extents[GPU_MAX_VIEWPORTS][2]);
 
   VkFormat depth_attachment_format_ = VK_FORMAT_UNDEFINED;
   VkFormat stencil_attachment_format_ = VK_FORMAT_UNDEFINED;

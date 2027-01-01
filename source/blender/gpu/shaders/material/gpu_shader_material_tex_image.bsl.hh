@@ -65,8 +65,8 @@ void node_tex_image_linear(
     float3 co, sampler2D ima, [[resource_table]] KernelGlobals &kg, float4 &color, float &alpha)
 {
 #if defined(GPU_FRAGMENT_SHADER) || defined(GLSL_CPP_STUBS)
-  float2 dx = gpu_dfdx(co.xy) * texture_lod_bias_get(kg);
-  float2 dy = gpu_dfdy(co.xy) * texture_lod_bias_get(kg);
+  float2 dx = gpu_dfdx(co.xy) * texture_lod_axes_get(kg).x;
+  float2 dy = gpu_dfdy(co.xy) * texture_lod_axes_get(kg).y;
 
   color = textureGrad(ima, co.xy, dx, dy);
 #else

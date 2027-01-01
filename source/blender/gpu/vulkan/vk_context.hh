@@ -24,6 +24,7 @@
 
 namespace blender::gpu {
 class VKFrameBuffer;
+struct VKRenderGraphWait;
 class VKBatch;
 class VKStateManager;
 class VKShader;
@@ -102,7 +103,10 @@ class VKContext : public Context, NonCopyable {
       VkPipelineStageFlags wait_dst_stage_mask = VK_PIPELINE_STAGE_NONE,
       VkSemaphore wait_semaphore = VK_NULL_HANDLE,
       VkSemaphore signal_semaphore = VK_NULL_HANDLE,
-      VkFence signal_fence = VK_NULL_HANDLE);
+      VkFence signal_fence = VK_NULL_HANDLE,
+      VKRenderGraphWait *deferred = nullptr);
+  /** Flush the producer and join only at the external queue submit. */
+  void flush_for_external_work(VKRenderGraphWait &order);
   void finish() override;
 
   void memory_statistics_get(int *r_total_mem_kb, int *r_free_mem_kb) override;

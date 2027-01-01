@@ -29,6 +29,11 @@ void RenderBuffers::init()
     enabled_passes |= EEVEE_RENDER_PASS_DENOISING_NORMAL | EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO;
   }
 
+  if (inst_.film.ray_reconstruction()) {
+    enabled_passes |= EEVEE_RENDER_PASS_DENOISING_NORMAL | EEVEE_RENDER_PASS_DENOISING_ROUGHNESS |
+                      EEVEE_RENDER_PASS_DENOISING_DIFFUSE_ALBEDO |
+                      EEVEE_RENDER_PASS_DENOISING_SPECULAR_ALBEDO;
+  }
   data.color_len = 0;
   data.value_len = 0;
 
@@ -77,6 +82,10 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
   const eViewLayerEEVEEPassType enabled_passes = inst_.film.enabled_passes_get();
 
   extent_ = extent;
+  if (inst_.film.ray_reconstruction()) {
+    inst_.film.rr_hit.clear(float4(0.0f));
+    GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  }
 
   auto pass_extent = [&](eViewLayerEEVEEPassType pass_bit) -> int2 {
     /* Use dummy texture for disabled passes. Allows correct bindings. */

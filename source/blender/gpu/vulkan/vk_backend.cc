@@ -41,6 +41,8 @@
 
 #include "vk_backend.hh"
 
+#include "GPU_debug.hh"
+
 namespace blender {
 
 static CLG_LogRef LOG = {"gpu.vulkan"};
@@ -701,6 +703,7 @@ void VKBackend::compute_dispatch(int groups_x_len, int groups_y_len, int groups_
   VKContext &context = *VKContext::get();
   render_graph::VKResourceAccessInfo &resources = context.reset_and_get_access_info();
   render_graph::VKDispatchNode::CreateInfo dispatch_info(resources);
+  dispatch_info.dispatch_node.profile_label = gpu_dispatch_label;
   context.update_pipeline_data(dispatch_info.dispatch_node.pipeline_data);
   dispatch_info.dispatch_node.group_count_x = groups_x_len;
   dispatch_info.dispatch_node.group_count_y = groups_y_len;
@@ -715,6 +718,7 @@ void VKBackend::compute_dispatch_indirect(StorageBuf *indirect_buf)
   VKStorageBuffer &indirect_buffer = *unwrap(indirect_buf);
   render_graph::VKResourceAccessInfo &resources = context.reset_and_get_access_info();
   render_graph::VKDispatchIndirectNode::CreateInfo dispatch_indirect_info(resources);
+  dispatch_indirect_info.dispatch_indirect_node.profile_label = gpu_dispatch_label;
   context.update_pipeline_data(dispatch_indirect_info.dispatch_indirect_node.pipeline_data);
   dispatch_indirect_info.dispatch_indirect_node.buffer = indirect_buffer.resource();
   dispatch_indirect_info.dispatch_indirect_node.offset = 0;

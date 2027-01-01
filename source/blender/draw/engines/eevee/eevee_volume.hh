@@ -60,6 +60,14 @@ class VolumeModule {
   bool viewport_sampling_is_reset_ = false;
   bool use_reprojection_;
   bool use_lights_;
+  bool rt_only_ = false;
+  bool rt_active_ = false;
+  /* Volume usage is recorded before the RT scene is complete. Keep the final
+   * light routing in module storage until the tag pass is submitted. */
+  int shadow_tag_mode_ = 0;
+  uint64_t rt_geometry_ = 0;
+  uint64_t rt_lights_ = 0;
+
 
   /* Track added/removed volume objects to reset the accumulation history. */
   Set<ObjectKey> previous_objects_;
@@ -115,6 +123,9 @@ class VolumeModule {
   int history_frame_count_ = 0;
   /* Used to detect change in camera projection type. */
   bool history_camera_is_perspective_ = false;
+  int history_frame_ = 0;
+  const Object *history_camera_ = nullptr;
+  float history_scale_ = 0.0f;
   /* Must be set to false on every event that makes the history invalid to sample. */
   bool valid_history_ = false;
 
@@ -134,9 +145,14 @@ class VolumeModule {
     GPU_BATCH_DISCARD_SAFE(cube_batch_);
   }
 
+  const int &shadow_tag_mode() const
+  {
+    return shadow_tag_mode_;
+  }
+
   bool needs_shadow_tagging() const
   {
-    return enabled_ && use_lights_;
+    return enabled_ && use_lights_ && !rt_only_;
   }
 
   /* Return the future value of enabled() that will only be available after end_sync(). */
@@ -167,6 +183,7 @@ class VolumeModule {
   void object_sync(const ObjectHandle &ob_handle);
 
   void end_sync();
+  void finish_lighting();
 
   void set_view(View &main_view, int2 render_extent);
 

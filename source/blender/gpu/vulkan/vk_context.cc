@@ -13,6 +13,8 @@
 #include "gpu_capabilities_private.hh"
 
 #include "vk_backend.hh"
+#include <cstdlib>
+
 #include "vk_context.hh"
 #include "vk_debug.hh"
 #include "vk_framebuffer.hh"
@@ -166,11 +168,27 @@ void VKContext::flush()
   flush_render_graph(RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
 }
 
+void VKContext::flush_for_external_work(VKRenderGraphWait &order)
+{
+  static const bool overlap = [] {
+    const char *v = std::getenv("BLENDER_HWRT_SUBMIT_OVERLAP");
+    return !v || v[0] != '0';
+  }();
+  const auto flags = RenderGraphFlushFlags::SUBMIT | RenderGraphFlushFlags::RENEW_RENDER_GRAPH;
+  if (!overlap) {
+    flush_render_graph(flags | RenderGraphFlushFlags::WAIT_FOR_SUBMISSION);
+    return;
+  }
+  flush_render_graph(flags, VK_PIPELINE_STAGE_NONE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                     VK_NULL_HANDLE, &order);
+}
+
 TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
                                             VkPipelineStageFlags wait_dst_stage_mask,
                                             VkSemaphore wait_semaphore,
                                             VkSemaphore signal_semaphore,
-                                            VkFence signal_fence)
+                                            VkFence signal_fence,
+                                            VKRenderGraphWait *deferred)
 {
   if (has_active_framebuffer()) {
     VKFrameBuffer &framebuffer = *active_framebuffer_get();
@@ -191,7 +209,8 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
       wait_dst_stage_mask,
       wait_semaphore,
       signal_semaphore,
-      signal_fence);
+      signal_fence,
+      deferred);
   render_graph_.reset();
   streaming_buffers_.clear();
   if (bool(flags & RenderGraphFlushFlags::RENEW_RENDER_GRAPH)) {

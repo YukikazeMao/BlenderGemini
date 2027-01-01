@@ -9,12 +9,17 @@
  */
 
 #include <array>
+#ifdef WITH_TBB
+#  include <tbb/task_group.h>
+#endif
 #include <optional>
 
 #include "MEM_guardedalloc.h"
 
 #include "BLI_index_range.hh"
 #include "BLI_listbase.hh"
+#include "BLI_set.hh"
+#include "BLI_task.hh"
 #include "BLI_span.hh"
 #include "BLI_string_ref.hh"
 
@@ -34,6 +39,7 @@
 #include "BKE_paint_bvh.hh"
 #include "BKE_subdiv_modifier.hh"
 
+#include "GPU_capabilities.hh"
 #include "GPU_batch.hh"
 #include "GPU_material.hh"
 
@@ -1087,6 +1093,120 @@ static void init_empty_dummy_batch(gpu::Batch &batch)
   GPU_vertbuf_data_len_set(*vbo, 0);
 
   GPU_batch_vertbuf_add(&batch, vbo, true);
+}
+
+/* Only parallelize the same CPU tangent extractor already used by the VBO
+ * worker loop. All draw submission and GPU corner expansion stay on the caller.
+ * A freshly evaluated mesh owns its batch cache. Group shared meshes once,
+ * after all materials have requested their attributes. */
+static void prepare_surfaces(Span<Object *> objects, const Scene &scene, TaskGraph *graph)
+{
+  struct Job {
+    Object *object;
+    Mesh *mesh;
+    MeshBatchCache *cache;
+  };
+  Vector<Job> jobs;
+  Vector<Object *> deferred;
+  [[maybe_unused]] bool shared_cache = false;
+  Set<MeshBatchCache *> unique;
+  for (Object *object : objects) {
+    Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(*object);
+    MeshBatchCache *cache = mesh_batch_cache_get(mesh);
+    if (graph && cache && unique.contains(cache)) {
+      shared_cache = true;
+    }
+    if (!cache || cache->batch_ready || !(cache->batch_requested & MBC_SURFACE_PER_MAT) ||
+        cache->is_editmode || mesh.runtime->edit_mesh || cache->surface_blas_requested ||
+        cache->final.buff.vbos.contains(VBOType::Tangents) || !cache->cd_used.tan.is_empty() ||
+        cache->cd_used.tan_orco || cache->cd_needed.tan_orco ||
+        BKE_subsurf_modifier_has_gpu_subdiv(&mesh) || bke::object::pbvh_get(*object) ||
+        !unique.add(cache))
+    {
+      if (graph) {
+        deferred.append(object);
+      }
+      continue;
+    }
+    jobs.append({object, &mesh, cache});
+  }
+  if (jobs.is_empty() && !graph) {
+    return;
+  }
+  const bool hq = (scene.r.perf_flag & SCE_PERF_HQ_NORMALS) || GPU_use_hq_normals_workaround();
+  auto prepare = [&](IndexRange range) {
+    for (int i : range) {
+      Job &job = jobs[i];
+      MeshBatchCache &cache = *job.cache;
+      MeshRenderData mr = mesh_render_data_create(
+          *job.object, *job.mesh, false, false, true, false, false, scene.toolsettings);
+      if (mr.bm || mr.mesh != job.mesh) {
+        continue;
+      }
+      mesh_render_data_update_face_normals(mr);
+      if (cache.cd_needed.tan.is_empty()) {
+        continue;
+      }
+      mesh_render_data_update_corner_normals(mr);
+      cache.cd_used.tan = cache.cd_needed.tan;
+      cache.final.buff.vbos.add_new(VBOType::Tangents, extract_tangents(mr, cache, hq));
+    }
+  };
+#ifdef WITH_TBB
+  if (graph && !shared_cache && jobs.size() >= 8 && jobs.size() <= 512) {
+    /* Run CPU-only normal and tangent preparation on independent mesh caches.
+     * Consume small jobs first. GPU batch generation, graph mutation and all
+     * uploads stay on the calling thread. Shared caches wait until the end. */
+    std::sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) {
+      return a.mesh->corners_num < b.mesh->corners_num;
+    });
+    auto groups = std::make_unique<tbb::task_group[]>(jobs.size());
+    auto ready = std::make_unique<std::atomic_bool[]>(jobs.size());
+    for (int i = int(jobs.size()) - 1; i >= 0; --i) {
+      ready[i].store(false, std::memory_order_relaxed);
+      groups[i].run([&, i]() {
+        prepare(IndexRange(i, 1));
+        ready[i].store(true, std::memory_order_release);
+      });
+    }
+    int first = 0;
+    for (int n = 0; n < jobs.size(); ++n) {
+      while (!jobs[first].object) {
+        ++first;
+      }
+      int pick = first;
+      for (int j = first; j < jobs.size(); ++j) {
+        if (jobs[j].object && ready[j].load(std::memory_order_acquire)) {
+          pick = j;
+          break;
+        }
+      }
+      groups[pick].wait();
+      drw_batch_cache_generate_requested(jobs[pick].object, *graph);
+      jobs[pick].object = nullptr;
+    }
+    for (Object *object : deferred) {
+      drw_batch_cache_generate_requested(object, *graph);
+    }
+    return;
+  }
+#endif
+  threading::parallel_for(jobs.index_range(), 1, prepare);
+  if (graph) {
+    for (Object *object : objects) {
+      drw_batch_cache_generate_requested(object, *graph);
+    }
+  }
+}
+
+void DRW_mesh_batch_prepare_surfaces(Span<Object *> objects, const Scene &scene)
+{
+  prepare_surfaces(objects, scene, nullptr);
+}
+
+void DRW_mesh_batch_stream_surfaces(Span<Object *> objects, const Scene &scene, TaskGraph &graph)
+{
+  prepare_surfaces(objects, scene, &graph);
 }
 
 void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,

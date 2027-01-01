@@ -15,6 +15,8 @@
 #include "GPU_debug.hh"
 
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
+#include "engines/eevee_hwrt/hwrt_options.hh"
 #include "eevee_pipeline.hh"
 
 #include "eevee_volume.hh"
@@ -65,7 +67,18 @@ void VolumeModule::init()
   data_.light_clamp = inst_.settings().volumetric_light_clamp;
   data_.light_clamp = (data_.light_clamp > 0.0) ? data_.light_clamp : 1e20;
 
-  use_reprojection_ = (inst_.settings().flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
+  /* RT Film does not use the native viewport TAA toggle. Volume integration
+   * is a separate signal with its own history and view exclusions. */
+  const bool rt = inst_.is_hwrt_engine;
+  data_.validate_history = int(rt) |
+                           (int(rt && hwrt::Options::flag("BLENDER_HWRT_VOLUME_SPARSE", true)) << 1);
+  use_reprojection_ = rt ? (inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                            (inst_.scene->r.scemode & R_MULTIVIEW) == 0 &&
+                            hwrt::Options::flag("BLENDER_HWRT_VOLUME_HISTORY", true)) :
+                           (inst_.settings().flag & SCE_EEVEE_TAA_REPROJECTION) != 0;
+  if (rt && !use_reprojection_) {
+    valid_history_ = false;
+  }
 }
 
 void VolumeModule::begin_sync()
@@ -108,6 +121,8 @@ bool VolumeModule::will_enable() const
 
 void VolumeModule::end_sync()
 {
+  rt_only_ = false;
+  shadow_tag_mode_ = inst_.is_hwrt_engine && inst_.wants_hwrt_shadows() ? 1 : 0;
   enabled_ = will_enable();
   /* Save reset state. */
   viewport_sampling_is_reset_ = inst_.is_viewport() && inst_.sampling.is_reset();
@@ -276,37 +291,6 @@ void VolumeModule::end_sync()
   occupancy.hit_depth_tx_ = hit_depth_tx_;
   occupancy.hit_count_tx_ = hit_count_tx_;
 
-  /* Set extend mode to extend and reject invalid samples in the shader.
-   * This avoids some black rim artifacts near the edge of the re-projected volume.
-   * Filter linear to avoid sharp artifacts during re-projection. */
-  const GPUSamplerState history_sampler = {GPU_SAMPLER_FILTERING_LINEAR,
-                                           GPU_SAMPLER_EXTEND_MODE_EXTEND,
-                                           GPU_SAMPLER_EXTEND_MODE_EXTEND};
-  scatter_ps_.init();
-  scatter_ps_.shader_set(
-      inst_.shaders.static_shader_get(use_lights_ ? VOLUME_SCATTER_WITH_LIGHTS : VOLUME_SCATTER));
-  scatter_ps_.bind_resources(inst_.hiz_buffer.front);
-  scatter_ps_.bind_resources(inst_.lights);
-  scatter_ps_.bind_resources(inst_.sphere_probes);
-  scatter_ps_.bind_resources(inst_.volume_probes);
-  scatter_ps_.bind_resources(inst_.shadows);
-  scatter_ps_.bind_resources(inst_.uniform_data);
-  scatter_ps_.bind_resources(inst_.sampling);
-  scatter_ps_.bind_image("in_scattering_img", &prop_scattering_tx_);
-  scatter_ps_.bind_image("in_extinction_img", &prop_extinction_tx_);
-  scatter_ps_.bind_texture("extinction_tx", &prop_extinction_tx_);
-  scatter_ps_.bind_image("in_emission_img", &prop_emission_tx_);
-  scatter_ps_.bind_image("in_phase_img", &prop_phase_tx_);
-  scatter_ps_.bind_image("in_phase_weight_img", &prop_phase_weight_tx_);
-  scatter_ps_.bind_texture("scattering_history_tx", &scatter_tx_.previous(), history_sampler);
-  scatter_ps_.bind_texture("extinction_history_tx", &extinction_tx_.previous(), history_sampler);
-  scatter_ps_.bind_image("out_scattering_img", &scatter_tx_.current());
-  scatter_ps_.bind_image("out_extinction_img", &extinction_tx_.current());
-  scatter_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
-  /* Sync with the property pass. */
-  scatter_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
-  scatter_ps_.dispatch(math::divide_ceil(data_.tex_size, int3(VOLUME_GROUP_SIZE)));
-
   integration_ps_.init();
   integration_ps_.shader_set(inst_.shaders.static_shader_get(VOLUME_INTEGRATION));
   integration_ps_.bind_resources(inst_.uniform_data);
@@ -333,11 +317,99 @@ void VolumeModule::end_sync()
   resolve_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 }
 
+/* Froxel properties must be synchronized before shadows. Delay choosing the
+ * scatter shader until this view's actual TLAS and light table are available. */
+void VolumeModule::finish_lighting()
+{
+  if (!enabled_) {
+    rt_active_ = false;
+    return;
+  }
+  const bool ray = use_lights_ && inst_.is_hwrt_engine &&
+                   hwrt::options().extended_shadows(inst_.scene->hwrt.shadow_policy) &&
+                   hwrt::Options::flag("BLENDER_HWRT_VOLUME_RT", true) &&
+                   inst_.wants_hwrt_shadows() && inst_.lights.hwrt_shadow_count() > 0 &&
+                   inst_.rt_scene.shadow_coverage_complete() &&
+                   inst_.shaders.static_shader_get(HWRT_VOLUME_SCATTER) != nullptr;
+  rt_only_ = ray && !inst_.lights.hwrt_map_count();
+  if (ray) {
+    shadow_tag_mode_ = rt_only_ ? 3 : 2;
+  }
+  if (inst_.is_hwrt_engine && hwrt::options().stats) {
+    std::fprintf(stderr, "EEVEE_RT_VOLUME tagging=%d traced=%d maps=%d\n",
+                 shadow_tag_mode_, inst_.lights.hwrt_shadow_count(), inst_.lights.hwrt_map_count());
+  }
+  if (ray != rt_active_ ||
+      (ray && (rt_geometry_ != inst_.rt_scene.surface_version() ||
+               rt_lights_ != inst_.rt_scene.radiance_version())))
+  {
+    valid_history_ = false;
+  }
+  rt_active_ = ray;
+  if (ray) {
+    rt_geometry_ = inst_.rt_scene.surface_version();
+    rt_lights_ = inst_.rt_scene.radiance_version();
+  }
+  if (inst_.is_hwrt_engine && hwrt::options().stats) {
+    std::fprintf(stderr, "HWRTVolume ray=%d maps=%d lights=%d grid=%dx%dx%d\n",
+                 int(ray), int(needs_shadow_tagging()), int(use_lights_),
+                 data_.tex_size.x, data_.tex_size.y, data_.tex_size.z);
+  }
+  /* Set extend mode to extend and reject invalid samples in the shader.
+   * This avoids some black rim artifacts near the edge of the re-projected volume.
+   * Filter linear to avoid sharp artifacts during re-projection. */
+  const GPUSamplerState history_sampler = {GPU_SAMPLER_FILTERING_LINEAR,
+                                           GPU_SAMPLER_EXTEND_MODE_EXTEND,
+                                           GPU_SAMPLER_EXTEND_MODE_EXTEND};
+  scatter_ps_.init();
+  scatter_ps_.shader_set(inst_.shaders.static_shader_get(
+      ray ? HWRT_VOLUME_SCATTER : use_lights_ ? VOLUME_SCATTER_WITH_LIGHTS : VOLUME_SCATTER));
+  if (ray) {
+    inst_.rt_scene.bind_shadow_inputs(scatter_ps_);
+  }
+  scatter_ps_.bind_resources(inst_.hiz_buffer.front);
+  scatter_ps_.bind_resources(inst_.lights);
+  scatter_ps_.bind_resources(inst_.sphere_probes);
+  scatter_ps_.bind_resources(inst_.volume_probes);
+  scatter_ps_.bind_resources(inst_.shadows);
+  scatter_ps_.bind_resources(inst_.uniform_data);
+  scatter_ps_.bind_resources(inst_.sampling);
+  scatter_ps_.bind_image("in_scattering_img", &prop_scattering_tx_);
+  scatter_ps_.bind_image("in_extinction_img", &prop_extinction_tx_);
+  scatter_ps_.bind_texture("extinction_tx", &prop_extinction_tx_);
+  scatter_ps_.bind_image("in_emission_img", &prop_emission_tx_);
+  scatter_ps_.bind_image("in_phase_img", &prop_phase_tx_);
+  scatter_ps_.bind_image("in_phase_weight_img", &prop_phase_weight_tx_);
+  scatter_ps_.bind_texture("scattering_history_tx", &scatter_tx_.previous(), history_sampler);
+  scatter_ps_.bind_texture("extinction_history_tx", &extinction_tx_.previous(), history_sampler);
+  scatter_ps_.bind_image("out_scattering_img", &scatter_tx_.current());
+  scatter_ps_.bind_image("out_extinction_img", &extinction_tx_.current());
+  scatter_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+  /* Sync with the property pass. */
+  scatter_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  scatter_ps_.dispatch(math::divide_ceil(data_.tex_size, int3(VOLUME_GROUP_SIZE)));
+}
+
 void VolumeModule::set_view(View &main_view, int2 render_extent)
 {
   data_.main_view_extent = float2(render_extent);
   data_.main_view_extent_inv = 1.0f / float2(render_extent);
   data_.coord_scale = float2(render_extent) / float2(data_.tile_size * data_.tex_size.xy());
+
+  if (inst_.is_hwrt_engine && use_reprojection_) {
+    const int frame = inst_.scene->r.cfra;
+    const Object *camera = inst_.camera_orig_object;
+    const float scale = std::abs(main_view.winmat()[1][1]);
+    if (camera != history_camera_ || (frame != history_frame_ && frame != history_frame_ + 1) ||
+        inst_.velocity.camera_changed_projection() || scale < 0.85f * history_scale_ ||
+        scale > 1.18f * history_scale_)
+    {
+      valid_history_ = false;
+    }
+    history_camera_ = camera;
+    history_frame_ = frame;
+    history_scale_ = scale;
+  }
 
   /* Number of frame to consider for blending with exponential (infinite) average. */
   int exponential_frame_count = 16;
@@ -479,6 +551,7 @@ void VolumeModule::draw_compute(View &main_view, int2 extent)
   extinction_tx_.swap();
 
   inst_.manager->submit(scatter_ps_, main_view);
+  offline_mark(inst_, "Volume.Integrate");
   inst_.manager->submit(integration_ps_, main_view);
 
   /* Copy history data. */

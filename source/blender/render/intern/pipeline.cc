@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <forward_list>
+#include <future>
 #include <memory>
 
 #include "DNA_anim_types.h"
@@ -35,6 +36,8 @@
 #include "BLI_string_utf8.hh"
 #include "BLI_threads.hh"
 #include "BLI_time.hh"
+#include "BLI_path_utils.hh"
+#include <cstdio>
 #include "BLI_timecode.hh"
 #include "BLI_vector.hh"
 #include "BLI_vector_set.hh"
@@ -175,12 +178,84 @@ static void render_callback_exec_id(Render *re, Main *bmain, ID *id, eCbEvent ev
 /** \name Allocation & Free
  * \{ */
 
+#ifdef WITH_PYTHON
+bool BPY_render_write_observed();
+#endif
+
+/* One worker and at most one outstanding frame. Own a snapshot of the
+ * buffers, color settings, metadata and path. Never evaluate a scene,
+ * run callbacks or report errors from the worker. */
+struct EEVEEJpegQueue {
+  std::future<bool> job;
+  std::string path;
+  int frame = 0;
+  double completed = 0;
+
+  bool join(ReportList *reports)
+  {
+    if (!job.valid()) {
+      return true;
+    }
+    if (!job.get()) {
+      BKE_reportf(reports, RPT_ERROR, "Could not save JPEG '%s'", path.c_str());
+      return false;
+    }
+    CLOG_INFO_NOCHECK(&LOG, "Saved: '%s'", path.c_str());
+    if (BLI_getenv("EEVEE_WRITE_TRACE")) {
+      std::fprintf(stderr, "QueueJPEG frame=%d done=%.9f\n", frame, completed);
+    }
+    return true;
+  }
+
+  bool eligible(const Scene *scene, RenderResult &rr) const
+  {
+    if (!G.background || !BLI_getenv("EEVEE_ASYNC_JPEG") ||
+        !STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE) ||
+        scene->r.im_format.imtype != R_IMF_IMTYPE_JPEG90 ||
+        scene->r.im_format.color_mode != ImColorMode::RGB ||
+        (scene->r.mode & (R_TOUCH | R_NO_OVERWRITE)) || (scene->r.scemode & R_MULTIVIEW) ||
+        RE_ResultIsMultiView(&rr) || job.valid())
+    {
+      return false;
+    }
+#ifdef WITH_PYTHON
+    if (BPY_render_write_observed()) {
+      return false;
+    }
+#endif
+    return true;
+  }
+
+  void enqueue(Scene *scene, RenderResult *rr, const char *filepath)
+  {
+    path = filepath;
+    frame = scene->r.cfra;
+    auto fmt = std::make_shared<ImageFormatData>();
+    BKE_image_format_init_for_write(fmt.get(), scene, nullptr);
+    ImBuf *ibuf = RE_render_result_rect_to_ibuf(rr, fmt.get(), scene->r.dither_intensity, 0);
+    if (scene->r.stamp & R_STAMP_ALL) {
+      BKE_imbuf_stamp_info(rr, ibuf);
+    }
+    /* Pixels use implicit sharing. Color management runs on the private ImBuf. */
+    auto save = [this, ibuf, fmt]() {
+      IMB_colormanagement_imbuf_for_write(ibuf, true, false, fmt.get());
+      const bool ok = BKE_imbuf_write(ibuf, path.c_str(), fmt.get());
+      IMB_freeImBuf(ibuf);
+      BKE_image_format_free(fmt.get());
+      completed = BLI_time_now_seconds();
+      return ok;
+    };
+    job = std::async(std::launch::async | std::launch::deferred, save);
+  }
+};
+
 static bool do_write_image_or_movie(Render *re,
                                     Main *bmain,
                                     Scene *scene,
                                     const int totvideos,
                                     const char *filepath_override,
-                                    const bool write_anim_or_still);
+                                    const bool write_anim_or_still,
+                                    EEVEEJpegQueue *queue = nullptr);
 
 /* default callbacks, set in each new render */
 static void result_rcti_nothing(void * /*arg*/, RenderResult * /*rr*/) {}
@@ -601,10 +676,13 @@ void RE_FreeAllPersistentData()
   }
 }
 
-static void re_gpu_texture_caches_free(Render *re)
+static void re_gpu_texture_caches_free(Render *re, bool keep_programs = false)
 {
   /* Free persistent compositor that may be using these textures. */
-  if (re->compositor) {
+  if (keep_programs) {
+    RE_compositor_release_frame(*re);
+  }
+  else if (re->compositor) {
     RE_compositor_free(*re);
   }
 
@@ -2270,7 +2348,8 @@ static bool do_write_image_or_movie(Render *re,
                                     Scene *scene,
                                     const int totvideos,
                                     const char *filepath_override,
-                                    const bool write_anim_or_still)
+                                    const bool write_anim_or_still,
+                                    EEVEEJpegQueue *queue)
 {
   char filepath[FILE_MAX];
   RenderResult rres;
@@ -2328,7 +2407,10 @@ static bool do_write_image_or_movie(Render *re,
       }
 
       /* write images as individual images or stereo */
-      if (ok) {
+      if (ok && queue && queue->eligible(scene, rres)) {
+        queue->enqueue(scene, &rres, filepath);
+      }
+      else if (ok) {
         ok = BKE_image_render_write(re->reports, &rres, scene, true, filepath);
       }
     }
@@ -2509,13 +2591,21 @@ void RE_RenderAnim(Render *re,
   DEG_graph_id_tag_update(re->main, re->pipeline_depsgraph, &re->scene->id, ID_RECALC_AUDIO_MUTE);
 
   scene->r.subframe = 0.0f;
+  EEVEEJpegQueue jpeg_queue;
   for (nfra = sfra, scene->r.cfra = sfra; scene->r.cfra <= efra; scene->r.cfra++) {
     CLOG_INFO(&LOG, "Rendering frame %d", nfra);
 
     char filepath[FILE_MAX];
 
     /* Reduce GPU memory usage so renderer has more space. */
-    RE_FreeGPUTextureCaches();
+    /* Only the current background Vulkan animation owns this shader cache.
+     * Other renders, render teardown and explicit GPU frees remain unconditional. */
+    const bool keep_programs = G.background && STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE) &&
+                               GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+                               !BLI_getenv("EEVEE_NO_COMP_SHADER_REUSE");
+    for (Render *other : RenderGlobal.render_list) {
+      re_gpu_texture_caches_free(other, keep_programs && other == re);
+    }
 
     /* A feedback loop exists here -- render initialization requires updated
      * render layers settings which could be animated, but scene evaluation for
@@ -2635,14 +2725,21 @@ void RE_RenderAnim(Render *re,
     /* run callbacks before rendering, before the scene is updated */
     render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_PRE);
 
+    const bool trace_eevee = STREQ(scene->r.engine, RE_engine_id_BLENDER_EEVEE) &&
+                             BLI_getenv("BLENDER_EEVEE_FILM_LOG");
+    const double eevee_begin = trace_eevee ? BLI_time_now_seconds() : 0.0;
     do_render_full_pipeline(re);
+    const double eevee_drawn = trace_eevee ? BLI_time_now_seconds() : 0.0;
     totrendered++;
+    if (!jpeg_queue.join(re->reports)) {
+      G.is_break = true;
+    }
 
     const bool should_write = !(re->flag & R_SKIP_WRITE);
     bool is_written = false;
     if (re->display->test_break() == 0) {
       if (!G.is_break && should_write) {
-        is_written = do_write_image_or_movie(re, bmain, scene, totvideos, nullptr, write_anim);
+        is_written = do_write_image_or_movie(re, bmain, scene, totvideos, nullptr, write_anim, &jpeg_queue);
         if (!is_written) {
           G.is_break = true;
         }
@@ -2652,6 +2749,11 @@ void RE_RenderAnim(Render *re,
       G.is_break = true;
     }
 
+    if (trace_eevee) {
+      std::fprintf(stderr, "RasterPipeline frame=%d engine=%.4f write=%.4f\n",
+                   scene->r.cfra, 1e3 * (eevee_drawn - eevee_begin),
+                   1e3 * (BLI_time_now_seconds() - eevee_drawn));
+    }
     /* A written frame is complete, even if cancelled during file save. */
     if (is_written || !G.is_break) {
       /* keep after file save */
@@ -2691,6 +2793,10 @@ void RE_RenderAnim(Render *re,
       }
       break;
     }
+  }
+
+  if (!jpeg_queue.join(re->reports)) {
+    G.is_break = true;
   }
 
   /* end movie */

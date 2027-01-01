@@ -31,6 +31,8 @@ using StaticShader = gpu::StaticShader;
 enum eShaderType {
   AMBIENT_OCCLUSION_PASS = 0,
 
+  FILM_RASTER_SEED,
+  FILM_RASTER_RESOLVE,
   FILM_COPY,
   FILM_COMP,
   FILM_COMP_PANORAMIC,
@@ -52,6 +54,32 @@ enum eShaderType {
   HWRT_GI_COMBINE,
   HWRT_GI_TRACE,
   HWRT_GI_RESOLVE,
+  HWRT_GI_WAVELET,
+  HWRT_FILM_COVERAGE,
+  HWRT_FILM_RESOLVE,
+  HWRT_FILM_INTEGRATE,
+  HWRT_FILM_PRESENT,
+  HWRT_FILM_PANORAMA,
+  HWRT_FILM_PASSES,
+  HWRT_FILM_PASSES_PANORAMA,
+  HWRT_FILM_REFLECT,
+  HWRT_NRD_RESOLVE,
+  HWRT_FILM_SEQUENCE,
+  HWRT_U_GEOM,
+  HWRT_U_TEMPORAL,
+  HWRT_U_BLUR,
+  HWRT_U_RELAX,
+  HWRT_U_TRACE,
+  HWRT_U_PENUMBRA,
+  HWRT_U_DIRECT,
+  HWRT_DI_INITIAL,
+  HWRT_DI_SPATIAL,
+  HWRT_SKY_BUILD,
+  HWRT_RECEIVERS,
+  HWRT_GRID_CLASSIFY,
+  HWRT_GRID_INVALIDATE,
+  HWRT_GRID_MERGE,
+  HWRT_GRID_QUERY,
   DEFERRED_LIGHT_SINGLE,
   DEFERRED_LIGHT_DOUBLE,
   DEFERRED_LIGHT_TRIPLE,
@@ -61,6 +89,7 @@ enum eShaderType {
   DEFERRED_SHADOW_FILTER,
   DEFERRED_PLANAR_EVAL,
   DEFERRED_THICKNESS_AMEND,
+  HWRT_THICKNESS_AMEND,
   DEFERRED_TILE_CLASSIFY,
   DEFERRED_TILE_CLASSIFY_FALLBACK,
 
@@ -101,6 +130,7 @@ enum eShaderType {
   FAST_GI_SETUP,
 
   LIGHT_COOKIE_PACK,
+  HWRT_ALPHA_PACK,
   LIGHT_CULLING_DEBUG,
   LIGHT_CULLING_SELECT,
   LIGHT_CULLING_SORT,
@@ -123,6 +153,7 @@ enum eShaderType {
   MOTION_BLUR_TILE_FLATTEN_RGBA,
   MOTION_BLUR_TILE_FLATTEN_RG,
 
+  HWRT_REFLECTION_RESOLVE,
   RAY_DENOISE_BILATERAL,
   RAY_DENOISE_SPATIAL,
   RAY_DENOISE_TEMPORAL,
@@ -132,11 +163,14 @@ enum eShaderType {
   RAY_TRACE_FALLBACK,
   RAY_TRACE_PLANAR,
   RAY_TRACE_SCREEN,
+  HWRT_RAY_ROUTE,
   RAY_HWRT_COMPACT,
   RAY_HWRT_TRACE,
   HWRT_REFLECTION,
   HWRT_OBSERVE,
   HWRT_REFLECTION_CACHED,
+  HWRT_REFLECTION_GRID,
+  HWRT_MIRROR_MERGE,
   HWRT_CACHE_RESOLVE,
 
   RENDERPASS_CLEAR,
@@ -168,6 +202,7 @@ enum eShaderType {
   SHADOW_TILEMAP_TAG_USAGE_VOLUME,
   SHADOW_VIEW_VISIBILITY,
 
+  HWRT_SUBSURFACE,
   SUBSURFACE_CONVOLVE,
   SUBSURFACE_SETUP,
 
@@ -211,6 +246,7 @@ enum eShaderType {
   VOLUME_RESOLVE,
   VOLUME_SCATTER,
   VOLUME_SCATTER_WITH_LIGHTS,
+  HWRT_VOLUME_SCATTER,
 
   MAX_SHADER_TYPE,
 };
@@ -244,6 +280,10 @@ enum ShaderGroups : uint32_t {
   WORLD_SHADERS = 1 << 19,
   MATERIAL_SHADERS = 1 << 20,
   VOLUME_PROBE_SHADERS = 1 << 21,
+  HWRT_VIEW_GI = 1 << 22,
+  HWRT_VIEW_REFLECTION = 1 << 23,
+  HWRT_VIEW_SHADOW = 1 << 24,
+  HWRT_FILM_SHADERS = 1 << 25,
 };
 ENUM_OPERATORS(ShaderGroups)
 
@@ -327,7 +367,8 @@ class ShaderModule {
                                    eMaterialPipeline pipeline_type,
                                    eMaterialGeometry geometry_type,
                                    bool deferred_compilation,
-                                   blender::Material *default_mat);
+                                   blender::Material *default_mat,
+                                   bool fragment_hwrt = false);
   GPUMaterial *world_shader_get(blender::World *blender_world,
                                 bNodeTree *nodetree,
                                 eMaterialPipeline pipeline_type,

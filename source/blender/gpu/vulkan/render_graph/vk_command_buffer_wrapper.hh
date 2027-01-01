@@ -127,6 +127,8 @@ class VKCommandBufferInterface {
                               uint32_t offset,
                               uint32_t size,
                               const void *p_values) = 0;
+  virtual void profile_begin(const char * /*label*/) {}
+  virtual void profile_end() {}
   virtual void begin_query(VkQueryPool vk_query_pool,
                            uint32_t query_index,
                            VkQueryControlFlags vk_query_control_flags) = 0;
@@ -161,6 +163,14 @@ class VKCommandBufferInterface {
       const VkAccelerationStructureBuildRangeInfoKHR *p_build_range_infos) = 0;
 };
 
+struct VKDispatchQueries {
+  static constexpr uint32_t capacity = 512;
+  VkQueryPool pool = VK_NULL_HANDLE;
+  uint32_t used = 0;
+  const char *labels[capacity];
+  uint64_t timeline = 0;
+};
+
 class VKCommandBufferWrapper : public VKCommandBufferInterface {
  private:
   VkCommandBuffer vk_command_buffer_ = VK_NULL_HANDLE;
@@ -171,6 +181,38 @@ class VKCommandBufferWrapper : public VKCommandBufferInterface {
                          const VolkDeviceTable &functions,
                          const VKExtensions &extensions,
                          const VKWorkarounds &workarounds);
+
+  VKDispatchQueries *queries = nullptr;
+  bool profiling = false;
+  /* Enabled only if the submission thread requested timestamps. */
+  bool profile_requested = false;
+  uint32_t unprofiled = 0;
+  void profile_begin(const char *label) override
+  {
+    if (!queries || queries->used >= VKDispatchQueries::capacity) {
+      unprofiled += uint32_t(profile_requested);
+      return;
+    }
+    /* Compute dispatch is always outside a rendering scope. Leave pools
+     * untouched on submissions that do not contain a tagged dispatch. */
+    if (queries->used == 0) {
+      functions->vkCmdResetQueryPool(vk_command_buffer_, queries->pool, 0,
+                                     VKDispatchQueries::capacity * 2);
+    }
+    profiling = true;
+    queries->labels[queries->used] = label;
+    functions->vkCmdWriteTimestamp(vk_command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   queries->pool, 2 * queries->used);
+  }
+  void profile_end() override
+  {
+    if (profiling) {
+      functions->vkCmdWriteTimestamp(vk_command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     queries->pool, 2 * queries->used + 1);
+      queries->used++;
+      profiling = false;
+    }
+  }
 
   void begin_recording() override;
   void end_recording() override;

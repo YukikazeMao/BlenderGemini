@@ -6,6 +6,7 @@
 
 #include "draw_view.bsl.hh"
 #include "eevee_bxdf.bsl.hh"
+#include "eevee_closure.bsl.hh"
 #include "eevee_gbuffer_read.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
 #include "eevee_uniform.bsl.hh"
@@ -160,6 +161,112 @@ void generate_rays([[resource_table]] RayGenerate &srt,
   imageStoreFast(srt.out_ray_data_img, texel, float4(samp.direction, inv_pdf));
 }
 
+/* The primary RT route consumes the same tile list and sampling dimensions
+ * as the compatibility generator. Publish one indirect launch per target:
+ * individual hardware rays and only the tiles needing the screen fallback. */
+struct RayRoute {
+  [[specialization_constant(0)]] int closure_index;
+  [[storage(4, read)]] const uint (&tiles_coord_buf)[];
+  [[storage(0, write)]] uint (&route_pixels)[];
+  [[storage(1, read_write)]] uint (&route_dispatch)[];
+  [[storage(2, write)]] uint (&screen_tiles)[];
+  [[storage(3, read_write)]] uint (&screen_dispatch)[];
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_ray_data_img;
+  [[image(1, write, RAYTRACE_RAYTIME_FORMAT)]] image2D route_time_img;
+  [[image(2, write, RAYTRACE_RADIANCE_FORMAT)]] image2D route_color_img;
+  [[shared]] uint live[2];
+  [[shared]] uint fallback_count;
+  [[shared]] uint base_index;
+};
+
+[[compute, local_size(8, 8)]]
+void generate_route([[resource_table]] RayRoute &srt,
+                    [[resource_table]] const Uniform &uni,
+                    [[resource_table]] const Sampling &sampling,
+                    [[resource_table]] const UtilityTexture &util_tx,
+                    [[resource_table]] const draw::View &views,
+                    [[resource_table]] const gbuffer::Reader &reader,
+                    [[work_group_id]] const uint3 group_id,
+                    [[local_invocation_id]] const uint3 local_id)
+{
+  uint lane = local_id.y * 8u + local_id.x;
+  if (lane < 2u) {
+    srt.live[lane] = 0u;
+  }
+  if (lane == 0u) {
+    srt.fallback_count = 0u;
+  }
+  barrier();
+  uint encoded_tile = srt.tiles_coord_buf[group_id.x];
+  int2 t = int2(local_id.xy + unpackUvec2x16(encoded_tile) * 8u);
+  int2 size = imageSize(srt.out_ray_data_img).xy;
+  bool dispatch_ray = false;
+  uint bit = 1u << (lane & 31u);
+  if (all(lessThan(t, size))) {
+    int2 p = t * uni.raytrace_buf.trace_pixel_scale + uni.raytrace_buf.trace_pixel_offset;
+    float4 ray = float4(0.0f);
+    if (all(lessThan(p, uni.raytrace_buf.full_resolution))) {
+      gbuffer::Header h = reader.read_header(p);
+      ClosureUndetermined cl = reader.read_bin(h, p, srt.closure_index);
+      bool independent = cl.type == CLOSURE_BSDF_DIFFUSE_ID &&
+                         (uni.raytrace_buf.hwrt_options & 32) != 0;
+      if (cl.type != CLOSURE_NONE_ID && !independent) {
+        const ViewMatrices view = views.get(0);
+        float2 uv = (float2(p) + 0.5f) / float2(textureSize(reader.gbuf_header_tx, 0).xy);
+        float3 V = view.world_incident_vector(view.point_screen_to_world(float3(uv, 0.5f)));
+        float2 xi = fract(util_tx.fetch(float2(t), UTIL_BLUE_NOISE_LAYER).rg +
+                          sampling.rng_2D_get(SAMPLING_RAYTRACE_U));
+        BsdfSample sample_ray = ray_generate_direction(xi, cl, V, reader.read_thickness(h, p));
+        if (sample_ray.pdf > 0.0f) {
+          ray = float4(sample_ray.direction, max(6.0e-8f, 1.0f / sample_ray.pdf));
+          dispatch_ray = rt_lobe_eligible(cl, closure_apparent_roughness_get(cl),
+                                          uni.raytrace_buf.hwrt_max_roughness,
+                                          uni.raytrace_buf.hwrt_options);
+          if (dispatch_ray) {
+            atomicOr(srt.live[lane >> 5u], bit);
+          }
+          else {
+            atomicOr(srt.fallback_count, 1u);
+          }
+        }
+      }
+    }
+    imageStoreFast(srt.out_ray_data_img, t, ray);
+    if (ray.w == 0.0f) {
+      imageStoreFast(srt.route_time_img, t, float4(0.0f));
+      imageStoreFast(srt.route_color_img, t, float4(0.0f));
+    }
+  }
+  barrier();
+  uint n = uint(bitCount(srt.live[0])) + uint(bitCount(srt.live[1]));
+  if (lane == 0u) {
+    if (n != 0u) {
+      uint begin = atomicAdd(srt.route_dispatch[3], n);
+      srt.base_index = begin;
+      atomicMax(srt.route_dispatch[0], (begin + n + 63u) / 64u);
+      if (begin == 0u) {
+        atomicExchange(srt.route_dispatch[1], 1u);
+        atomicExchange(srt.route_dispatch[2], 1u);
+      }
+    }
+    if (srt.fallback_count != 0u) {
+      uint next = atomicAdd(srt.screen_dispatch[0], 1u);
+      srt.screen_tiles[next] = encoded_tile;
+      if (next == 0u) {
+        atomicExchange(srt.screen_dispatch[1], 1u);
+        atomicExchange(srt.screen_dispatch[2], 1u);
+      }
+    }
+  }
+  barrier();
+  if (dispatch_ray) {
+    uint offset = uint(bitCount(srt.live[lane >> 5u] & (bit - 1u))) +
+                  (lane >= 32u ? uint(bitCount(srt.live[0])) : 0u);
+    srt.route_pixels[srt.base_index + offset] = uint(t.y * size.x + t.x);
+  }
+}
+
 }  // namespace eevee::raytracing
 
 PipelineCompute eevee_ray_generate(eevee::raytracing::generate_rays);
+PipelineCompute eevee_hwrt_ray_route(eevee::raytracing::generate_route);

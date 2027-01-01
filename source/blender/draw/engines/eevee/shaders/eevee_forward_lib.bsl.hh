@@ -23,6 +23,82 @@
 
 namespace eevee {
 
+/* Thin alpha-blended surfaces bypass the deferred HWRT pass. Use the fragment
+ * TLAS for a bounded one-hit estimate. Keep the old probe for escaped rays and
+ * unsupported coverage. No recursive shading or screen-space dependency. */
+float3 forward_world_ray(KernelGlobals &kg, float3 P, float3 Ng, float3 D,
+                         float3 fallback, float xi, float2 uv)
+{
+  if (!kg.pipe.is_occupancy_pipe && kg.pipe.use_hwrt_fragment) [[static_branch]] {
+    hwrt::ShadowQuery &scene = kg.hwrt_fragment;
+    if (scene.hwrt_coverage_mode == 2) {
+      return fallback;
+    }
+    float b = max(0.00012f, reduce_max(abs(P)) * 0.0000015f);
+    float3 origin = P + Ng * (dot(Ng, D) < 0.0f ? -b : b);
+    rayQuery q;
+    rayQueryInitialize(q, scene.shadow_as, gpu_RayFlagsNoOpaque, 0x01u, origin, b * 0.25f, D, 1.0e16f);
+    while (rayQueryProceed(q)) {
+      uint object = rayQueryGetIntersectionInstanceId(q, false);
+      uint primitive = rayQueryGetIntersectionPrimitiveIndex(q, false);
+      float alpha = scene.opacity(object, primitive, rayQueryGetIntersectionBarycentrics(q, false),
+                                  rayQueryGetIntersectionFrontFace(q, false));
+      if (alpha < 0.0f || alpha > fract(xi + float(primitive & 255u) * 0.75487767f)) {
+        rayQueryConfirmIntersection(q);
+      }
+    }
+    if (rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone) {
+      return fallback;
+    }
+    uint object = rayQueryGetIntersectionInstanceId(q, true);
+    uint4 inst = floatBitsToUint(scene.shadow_coverage[2u * object]);
+    uint tri = inst.x + rayQueryGetIntersectionPrimitiveIndex(q, true);
+    uint packed_n = scene.shadow_triangles[tri].w;
+    uint offset = inst.y + 3u * min(packed_n & 65535u, inst.z - 1u);
+    if (scene.shadow_coverage[offset].y >= 0.0f) {
+      /* Textured opacity uses both auxiliary slots for UV transforms. */
+      return fallback;
+    }
+    float3 albedo = scene.shadow_coverage[offset + 1u].rgb;
+    float3 lit = scene.shadow_coverage[offset + 2u].rgb;
+    float2 oct = unpackSnorm4x8(packed_n).zw;
+    float3 n = float3(oct, 1.0f - abs(oct.x) - abs(oct.y));
+    if (n.z < 0.0f) {
+      n.xy = (1.0f - abs(n.yx)) * float2(n.x < 0.0f ? -1.0f : 1.0f, n.y < 0.0f ? -1.0f : 1.0f);
+    }
+    float4x3 inv = rayQueryGetIntersectionWorldToObject(q, true);
+    float3 N = safe_normalize(transpose(float3x3(inv[0], inv[1], inv[2])) * n);
+    N = dot(N, D) > 0.0f ? -N : N;
+    float3 Q = origin + D * rayQueryGetIntersectionT(q, true);
+    LightEvalIterator &lights = kg.light_eval;
+    const LightCullingData &c = lights.light_data.light_cull_buf;
+    for (uint j = 0u; j < uint(c.sun_lights_len); j++) {
+      LightData sun = lights.light_data.light_buf[uint(c.local_lights_len) + j];
+      float3 L = LightVector::get(sun, true, Q).L;
+      float cosine = dot(N, L);
+      if (cosine > 0.0f && sun.power_factor[LIGHT_DIFFUSE] > 0.0f) {
+        float vis = (sun.flags & LIGHT_HWRT_SHADOW) != 0 ?
+                        scene.ray_visibility(Q, N, L, 1.0f, true, xi, uint(sun.flags) >> 24u) :
+                        1.0f;
+        lit += albedo * sun.color.rgb * (sun.power_factor[LIGHT_DIFFUSE] * cosine * max(vis, 0.0f) * M_1_PI);
+      }
+    }
+    /* One cosine-weighted sky sample at the reflected surface. The sphere
+     * atlas already excludes the directional term evaluated above. */
+    float2 xy = sample_disk(uv);
+    float3 H = from_up_axis(N) * float3(xy, sqrt(max(0.0f, 1.0f - dot(xy, xy))));
+    if (scene.ray_visibility(Q, N, H, 1.0f, true, fract(xi + 0.5f), 0u) > 0.0f) {
+      LightprobeRenderData &probes = kg.lightprobes;
+      int world = max(probes.spheres.select_probe(float3(0.0f), 1.0f), 0);
+      lit += albedo * probes.spheres.sample_probe(
+          H, 0.0f, probes.spheres.lightprobe_sphere_buf[world].atlas_coord).rgb;
+    }
+    return lit;
+  }
+  return fallback;
+}
+
+
 void forward_lighting_eval(KernelGlobals &kg,
                            const ShadingData &sd,
                            const ViewMatrices view,
@@ -67,7 +143,21 @@ void forward_lighting_eval(KernelGlobals &kg,
     ctx.ray_count = uni.uniform_buf.shadow.ray_count;
     ctx.ray_step_count = uni.uniform_buf.shadow.step_count;
 
-    lights.eval_reflection(ctx, vPz);
+    ctx.hard_sun_full = float3(0.0f);
+    ctx.hard_sun_lit = float3(0.0f);
+    ctx.has_soft_shadow = false;
+    if (pipe.use_hwrt_fragment) [[static_branch]] {
+      light::VisibleLightIterator iter;
+      iter.init(lights.light_data, frag_co, vPz, uint(ctx.receiver_light_set));
+      while (iter.next(lights.light_data)) {
+        LightData lamp = lights.light_data.light_buf[iter.index_get()];
+        float vis = hwrt_fragment_visibility(kg, sd, lamp, sd.P, 1.0f, 0.0f);
+        ctx.light_eval_single(srt, lamp, iter.is_directional(), vis);
+      }
+    }
+    else {
+      lights.eval_reflection(ctx, vPz);
+    }
 
     if (srt.constants.light_closure_eval_count_transmit > 0) [[static_branch]] {
       ClosureUndetermined cl_transmit = sd.closure_get(pipe, 0).data;
@@ -78,7 +168,18 @@ void forward_lighting_eval(KernelGlobals &kg,
         ctx_tr.stack.cl[0] = closure_light_new(kg.util_tx, cl_transmit, V, thickness);
 
         /* NOTE: Only evaluates `stack.cl[0]`. */
-        lights.eval_transmission(ctx_tr, vPz);
+        if (pipe.use_hwrt_fragment) [[static_branch]] {
+          light::VisibleLightIterator iter;
+          iter.init(lights.light_data, frag_co, vPz, uint(ctx_tr.receiver_light_set));
+          while (iter.next(lights.light_data)) {
+            LightData lamp = lights.light_data.light_buf[iter.index_get()];
+            float vis = hwrt_fragment_visibility(kg, sd, lamp, sd.P, 1.0f, thickness.value());
+            ctx_tr.light_eval_single(srt, lamp, iter.is_directional(), vis);
+          }
+        }
+        else {
+          lights.eval_transmission(ctx_tr, vPz);
+        }
 
         if (cl_transmit.type == CLOSURE_BSSRDF_BURLEY_ID) {
           if (pipe.use_sss) [[static_branch]] {
@@ -151,6 +252,36 @@ void forward_lighting_eval(KernelGlobals &kg,
         if (cl.weight() > CLOSURE_WEIGHT_CUTOFF) {
           float3 direct_light = ctx.stack.cl[i].light_shadowed;
           float3 indirect_light = lightprobes.eval(samp, cl, sd.P, V, thickness);
+          if (pipe.use_hwrt_fragment && pipe.use_transparency) [[static_branch]] {
+            if (kg.hwrt_frag_samples > 0 && any(greaterThan(sd.transmittance, float3(0.0f)))) {
+              float3 u = fract(kg.util_tx.fetch(frag_co, UTIL_BLUE_NOISE_LAYER).xyz +
+                               kg.sampling.rng_3D_get(SAMPLING_SHADOW_U));
+              if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
+                float rough = to_closure_reflection(cl).roughness;
+                /* GGX slope sampling for thin, nearly specular glazing. */
+                float2 lens = sample_disk(u.xy);
+                float slope = square(rough) * inversesqrt(max(1.0f - dot(lens, lens), 1e-5f));
+                float3 H = from_up_axis(cl.N) * normalize(float3(lens * slope, 1.0f));
+                float3 R = reflect(-V, H);
+                if (dot(R, cl.N) <= 0.0f) {
+                  R = reflect(-V, cl.N);
+                }
+                float3 traced = forward_world_ray(kg, sd.P, sd.Ng, R, indirect_light, u.z, fract(u.yz + 0.5f));
+                indirect_light = mix(traced, indirect_light, smoothstep(0.15f, 0.5f, rough));
+              }
+              else if (cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
+                float3 sum = float3(0.0f);
+                for (int k = 0; k < 4; k++) {
+                  float2 xy = sample_disk(fract(u.xy + random::hammersley_2d(k, 4)));
+                  float3 D = from_up_axis(cl.N) * float3(xy, sqrt(max(0.0f, 1.0f - dot(xy, xy))));
+                  sum += forward_world_ray(kg, sd.P, sd.Ng, D, indirect_light, u.z,
+                                           fract(u.yz + float(k) * float2(0.381966f, 0.754878f)));
+                }
+                indirect_light = sum * 0.25f;
+              }
+            }
+          }
+
 
           if (kg.pipe.use_reflection) [[static_branch]] {
             if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {

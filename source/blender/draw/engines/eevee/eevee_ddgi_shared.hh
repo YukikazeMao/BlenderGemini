@@ -63,7 +63,7 @@ struct [[host_shared]] DDGIMaterial {
   float4 diffuse_and_roughness;
   /** xyz: normal-incidence reflectance, w: grazing reflectance. */
   float4 specular_f0_and_f90;
-  /** xyz: emitted radiance. */
+  /** xyz: emitted radiance. w: verified clear exit IOR, zero for other surfaces. */
   float4 emissive;
 };
 
@@ -87,7 +87,7 @@ struct [[host_shared]] DDGILight {
   float4 gobo_params0;
   /** xyz: mapping offset (or xy: sun_origin_xy for Sun proc), w: uintBitsToFloat(style_flag). */
   float4 gobo_tex_offset;
-  /** xyz: mapping rotation, w: unused. */
+  /** xyz: mapping rotation, w: secondary shadow link code (zero for all blockers). */
   float4 gobo_tex_rot;
   /** xyz: mapping scale, w: tc_mode (0=default, 1=Gen, 2=Normal, 3=UV, 4=Object, 7=Refl). */
   float4 gobo_tex_scale;

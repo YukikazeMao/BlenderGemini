@@ -10,14 +10,23 @@
 #include "gpu_shader_math_constants.bsl.hh"
 #include "gpu_shader_math_vector_reduce.bsl.hh"
 
+/* Slots 6..9 and 12..14 alias the largest projection. Slots 10..11 alias
+ * level 3. Only the per-viewport scissors may differ. */
+uint shadow_viewport_level(uint index)
+{
+  if ((index >= 12u && index <= 14u) || (index >= 6u && index < 10u)) {
+    return uint(SHADOW_TILEMAP_LOD);
+  }
+  return (index == 10u || index == 11u) ? 3u : index;
+}
+
 /**
  * Select the smallest viewport that can contain the given rectangle of tiles to render.
  * Returns the viewport size in tile.
  */
 int2 shadow_viewport_size_get(uint viewport_index)
 {
-  /* TODO(fclem): Experiment with non squared viewports. */
-  return int2(int(1u << viewport_index));
+  return int2(int(1u << shadow_viewport_level(viewport_index)));
 }
 
 /* ---------------------------------------------------------------------- */

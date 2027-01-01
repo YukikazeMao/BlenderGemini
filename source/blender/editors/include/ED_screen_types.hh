@@ -40,6 +40,8 @@ struct ScreenAnimData {
   int nextfra;
   /** Used for frame dropping */
   double lagging_frame_count;
+  /** Next ideal animation tick for bounded, sequential playback. Zero when inactive. */
+  double sequential_deadline;
   /** Playback was invoked from animation editor */
   bool from_anim_edit;
 };

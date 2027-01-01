@@ -9,8 +9,10 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <thread>
 
+#include "BLI_mutex.hh"
 #include "BLI_threads.hh"
 #include "BLI_utility_mixins.hh"
 #include "BLI_vector.hh"
@@ -30,6 +32,52 @@
 
 namespace blender::gpu {
 class VKBackend;
+
+/* One owner, one submission, one worker notification. The worker releases
+ * graph references before publishing. All failures wait on scope exit, even
+ * if an external library never calls its submit callback. No GPU idle. */
+struct VKRenderGraphWait {
+  Mutex is_submitted_mutex;
+  std::condition_variable_any is_submitted_condition;
+  bool is_submitted = false;
+  bool armed = false;
+
+  /* Opportunistically append an already recorded, same-queue external
+   * command buffer before the graph's timeline signal. The worker never
+   * waits for the SDK. The callback waits only for the host VkResult. */
+  bool accept_external = false;
+  bool sealed = false;
+  VkCommandBuffer external = VK_NULL_HANDLE;
+  VkFence external_fence = VK_NULL_HANDLE;
+  VkResult external_result = VK_NOT_READY;
+
+  bool offer(VkCommandBuffer command, VkFence fence)
+  {
+    if (!armed || !accept_external || !command || !fence) {
+      return false;
+    }
+    std::scoped_lock lock(is_submitted_mutex);
+    if (sealed || external) {
+      return false;
+    }
+    external = command;
+    external_fence = fence;
+    return true;
+  }
+
+  void wait()
+  {
+    if (armed) {
+      std::unique_lock<Mutex> lock(is_submitted_mutex);
+      is_submitted_condition.wait(lock, [&] { return is_submitted; });
+      armed = false;
+    }
+  }
+  ~VKRenderGraphWait()
+  {
+    wait();
+  }
+};
 
 struct VKExtensions {
   /**
@@ -431,7 +479,8 @@ class VKDevice : public NonCopyable {
                                     VkPipelineStageFlags wait_dst_stage_mask,
                                     VkSemaphore wait_semaphore,
                                     VkSemaphore signal_semaphore,
-                                    VkFence signal_fence);
+                                    VkFence signal_fence,
+                                    VKRenderGraphWait *deferred = nullptr);
   void wait_for_timeline(TimelineValue timeline);
   void wait_queue_idle();
 

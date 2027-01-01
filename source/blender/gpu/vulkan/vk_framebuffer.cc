@@ -64,6 +64,7 @@ void VKFrameBuffer::bind(bool enabled_srgb)
   update_size();
   viewport_reset();
   scissor_reset();
+  has_viewport_limits_ = false;
 
   enabled_srgb_ = enabled_srgb;
   Shader::set_framebuffer_srgb_target(enabled_srgb && srgb_);
@@ -117,12 +118,30 @@ void VKFrameBuffer::render_area_update(VkRect2D &render_area) const
 #endif
 }
 
+void vk_framebuffer_multi_scissors_set(FrameBuffer *fb, const int extents[GPU_MAX_VIEWPORTS][2])
+{
+  auto &vk_fb = *static_cast<VKFrameBuffer *>(fb);
+  for (int i = 0; i < GPU_MAX_VIEWPORTS; i++) {
+    vk_fb.viewport_limits_[i] = int2(extents[i][0], extents[i][1]);
+  }
+  vk_fb.has_viewport_limits_ = true;
+}
+
 void VKFrameBuffer::vk_render_areas_append(
     Vector<VkRect2D, GPU_MAX_VIEWPORTS> &r_render_areas) const
 {
   BLI_assert(r_render_areas.is_empty());
   VkRect2D render_area;
   render_area_update(render_area);
+  if (multi_viewport_ && has_viewport_limits_) {
+    for (const int2 &limit : viewport_limits_) {
+      VkRect2D rect = render_area;
+      rect.extent.width = std::min(rect.extent.width, uint32_t(max_ii(0, limit.x - rect.offset.x)));
+      rect.extent.height = std::min(rect.extent.height, uint32_t(max_ii(0, limit.y - rect.offset.y)));
+      r_render_areas.append(rect);
+    }
+    return;
+  }
   r_render_areas.append_n_times(render_area, this->multi_viewport_ ? GPU_MAX_VIEWPORTS : 1);
 }
 

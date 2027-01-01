@@ -206,6 +206,7 @@ gpu::Batch *DRW_volume_batch_cache_get_selection_surface(Volume *volume);
 /**
  * Can be called for any surface type. Mesh *mesh is the final mesh.
  */
+void DRW_mesh_batch_prepare_surfaces(Span<Object *> objects, const Scene &scene);
 void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,
                                            Object &ob,
                                            Mesh &mesh,

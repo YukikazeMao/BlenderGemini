@@ -21,12 +21,47 @@ namespace eevee::shadow {
  */
 int viewport_select(int2 rect_size)
 {
-  /* TODO(fclem): Experiment with non squared viewports. */
   int max_dim = max(rect_size.x, rect_size.y);
+  if (max_dim <= 1) {
+    return 0;
+  }
   /* Assumes max_dim is non-null. */
   int power_of_two = findMSB(uint(max_dim));
   if ((1 << power_of_two) != max_dim) {
     power_of_two += 1;
+  }
+  /* Many small spot-light views have very narrow footprints. Retain
+   * two dedicated level-3 scissors before considering full-size aliases. */
+  if (power_of_two == 3) {
+    if (rect_size.x <= 4 && rect_size.y <= 6) {
+      return 10;
+    }
+    if (rect_size.x <= 6 && rect_size.y <= 4) {
+      return 11;
+    }
+  }
+  /* Choose the tightest whole-page bin that contains the exclusive bounds.
+   * All seven aliases keep the original 32x32 projection, LOD and map stride.
+   * The ordinary square is always available, including on other backends. */
+  if (power_of_two == SHADOW_TILEMAP_LOD && SHADOW_TILEMAP_RES == 32) {
+    if (rect_size.x <= 8 && rect_size.y <= 24) {
+      return 12;
+    }
+    if (rect_size.x <= 12) {
+      return (rect_size.y <= 22) ? 8 : 6;
+    }
+    if (max_dim <= 20) {
+      return 14;
+    }
+    if (rect_size.x <= 28 && rect_size.y <= 16) {
+      return 7;
+    }
+    if (rect_size.x <= 28 && rect_size.y <= 22) {
+      return 13;
+    }
+    if (rect_size.y <= 26) {
+      return 9;
+    }
   }
   return power_of_two;
 }
@@ -70,7 +105,14 @@ void tilemap_finalize_main([[resource_table]] TilemapFinalize &srt,
   bool is_cubemap = (tilemap_data.projection_type == SHADOW_PROJECTION_CUBEFACE);
   int lod_max = is_cubemap ? SHADOW_TILEMAP_LOD : 0;
 
-  srt.lod_rendered = 0u;
+  /* Each lane already reads every parent tile for the update rectangle.
+   * Remember which levels can be sampled immediately and which need a view
+   * in this batch. Never sample a pending page if the view budget ran out. */
+  uint allocated = 0u;
+  uint pending = 0u;
+  if (local_index == 0u) {
+    srt.lod_rendered = 0u;
+  }
 
   for (int lod = lod_max; lod >= 0; lod--) {
     int2 tile_co_lod = tile_co >> lod;
@@ -87,6 +129,9 @@ void tilemap_finalize_main([[resource_table]] TilemapFinalize &srt,
     barrier();
 
     ShadowTileData tile = shadow_tile_unpack(srt.tiles_buf[tile_index]);
+    uint bit = 1u << uint(lod);
+    allocated |= (tile.is_used && tile.is_allocated) ? bit : 0u;
+    pending |= tile.do_update ? bit : 0u;
     bool lod_valid_thread = all(equal(tile_co, tile_co_lod << lod));
     bool do_page_render = tile.is_used && tile.do_update && lod_valid_thread;
     if (do_page_render) {
@@ -172,24 +217,15 @@ void tilemap_finalize_main([[resource_table]] TilemapFinalize &srt,
   /* Broadcast result of `lod_rendered`. */
   barrier();
 
-  /* With all threads (LOD0 size dispatch) load each lod tile from the highest lod
-   * to the lowest, keeping track of the lowest one allocated which will be use for shadowing.
-   * This guarantee a O(1) lookup time.
-   * Add one render view per LOD that has tiles to be rendered. */
-  int valid_tile_index = -1;
-  uint valid_lod = 0u;
-  for (int lod = lod_max; lod >= 0; lod--) {
-    int2 tile_co_lod = tile_co >> lod;
-    int tile_index = shadow_tile_offset(uint2(tile_co_lod), tilemap_data.tiles_index, lod);
-    ShadowTileData tile = shadow_tile_unpack(srt.tiles_buf[tile_index]);
-
-    bool lod_is_rendered = ((srt.lod_rendered >> lod) & 1u) == 1u;
-    if (tile.is_used && tile.is_allocated && (!tile.do_update || lod_is_rendered)) {
-      /* Save highest lod for this thread. */
-      valid_tile_index = tile_index;
-      valid_lod = uint(lod);
-    }
-  }
+  /* The old coarse-to-fine scan kept the last eligible tile, i.e. the
+   * lowest LOD number. Resolve it in constant time after the group barrier. */
+  uint eligible = allocated & (~pending | srt.lod_rendered);
+  uint valid_lod = eligible != 0u ? uint(findLSB(eligible)) : 0u;
+  int valid_tile_index = eligible != 0u ?
+                             shadow_tile_offset(uint2(tile_co >> int(valid_lod)),
+                                                tilemap_data.tiles_index,
+                                                int(valid_lod)) :
+                             -1;
 
   /* Store the highest LOD valid page for rendering. */
   ShadowTileDataPacked tile_packed = (valid_tile_index != -1) ? srt.tiles_buf[valid_tile_index] :

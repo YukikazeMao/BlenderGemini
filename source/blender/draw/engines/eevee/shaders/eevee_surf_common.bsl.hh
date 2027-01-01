@@ -13,6 +13,23 @@
 
 namespace eevee {
 
+/* Raster vertex snapping shifts the interpolated position off the exact pixel
+ * ray. Even a tiny fraction of a pixel can exceed the ray bias at distance.
+ * Intersect that ray with the interpolated triangle plane before storing Z. */
+float hwrt_receiver_z(const ViewMatrices &view, float2 uv, float3 P, float3 Ng, float z)
+{
+  float3 ray = view.point_screen_to_view(float3(uv, 0.0f));
+  float3 step_z = view.normal_view_to_world(ray / ray.z);
+  float denom = dot(step_z, Ng);
+  if (abs(denom) > 1.0e-4f) {
+    float corrected = dot(P - view.position(), Ng) / denom;
+    if (abs(corrected - z) < 0.001f * abs(z)) {
+      return corrected;
+    }
+  }
+  return z;
+}
+
 /* Common interface */
 struct VertOutCommon {
   /* World Position. */

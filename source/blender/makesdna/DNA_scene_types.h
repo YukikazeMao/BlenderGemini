@@ -2608,6 +2608,8 @@ enum RaytraceEEVEE_Flag : int {
   RAYTRACE_EEVEE_HWRT_DEBUG = (1 << 3),
   RAYTRACE_EEVEE_HWRT_FILTER = (1 << 4),
   RAYTRACE_EEVEE_HWRT_TEXTURES = (1 << 5),
+  /* Opt in per HWRT view. The original EEVEE ray pipeline ignores this bit. */
+  RAYTRACE_EEVEE_HWRT_SHARED_IRRADIANCE = (1 << 6),
 };
 ENUM_OPERATORS(RaytraceEEVEE_Flag)
 
@@ -2615,6 +2617,9 @@ enum RaytraceEEVEE_DenoiseStages : int {
   RAYTRACE_EEVEE_DENOISE_SPATIAL = (1 << 0),
   RAYTRACE_EEVEE_DENOISE_TEMPORAL = (1 << 1),
   RAYTRACE_EEVEE_DENOISE_BILATERAL = (1 << 2),
+  /* Opt out so existing HWRT scenes benefit without versioning. */
+  RAYTRACE_EEVEE_SKIP_REFLECTED_FILTER = (1 << 3),
+  RAYTRACE_EEVEE_SKIP_DIFFUSE_FILTER = (1 << 4),
 };
 ENUM_OPERATORS(RaytraceEEVEE_DenoiseStages)
 
@@ -2745,8 +2750,8 @@ struct SceneEEVEE {
   int gi_irradiance_pool_size = 16;
   int oidn_flags = 0;
 
-  int taa_samples = 16;
-  int taa_render_samples = 64;
+  int taa_samples = 8;
+  int taa_render_samples = 16;
 
   float volumetric_start = 0.1f;
   float volumetric_end = 100.0f;
@@ -2867,6 +2872,13 @@ struct SceneHWRT {
   float cache_spacing = 0.25f;
   int debug_mode = 0;
   int quality = 0;
+  /** Zero preserves the original engine policy for files saved before EEVEE_RT. */
+  int shadow_policy = 0;
+  /** Viewport only. Preserve the original path when loading earlier files. */
+  int viewport_reconstruction = 0;
+  /** Independently opt in to GI experiments. Zero keeps saved shots unchanged. */
+  int gi_features = 0;
+  int gi_light_samples = 0;
 };
 
 struct SceneGpencil {

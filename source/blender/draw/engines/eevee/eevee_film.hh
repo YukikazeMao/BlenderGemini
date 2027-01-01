@@ -48,6 +48,31 @@ namespace blender::eevee {
 
 using namespace draw;
 
+struct RayTraceBuffer;
+/* Scoped to one animation and GPU context. No scene or instance pointers. */
+struct RasterFilmCache {
+  Texture history[2], guide[2];
+  Texture combined[2], weights[2], depth, stats;
+  Texture radiance;
+  Texture sphere_atlas;
+  Texture surface_color, surface_depth, surface_velocity;
+  StorageArrayBuffer<float4, 16, true> output{"Raster readback"};
+
+  uint32_t probe_key = 0;
+  int probe_frame = 0;
+  float4x4 light_vp = float4x4::identity();
+  float2 light_jitter = float2(0);
+  float4x4 vp = float4x4::identity(), window = float4x4::identity();
+  float4 view_z = float4(0);
+  float3 origin = float3(0);
+  int2 size = int2(0);
+  int frame = 0, bank = 0, samples = 0, border = 0;
+  uint32_t scene = 0, camera = 0, layer = 0, lighting = 0;
+  float exposure = 0;
+  bool valid = false;
+};
+
+struct FilmSequence;
 class Instance;
 
 /* -------------------------------------------------------------------- */
@@ -73,6 +98,73 @@ class Film {
 
  private:
   Instance &inst_;
+
+  /* EEVEE_RT owns the color integrator, history and presentation. Blender
+   * pass layouts and final RenderEngine read-back remain shared. */
+  struct Integrator;
+  std::shared_ptr<Integrator> integrator_;
+  void integrator_sync();
+  float2 rt_pixel_phase() const;
+  void rt_sample_table();
+  void rt_passes_sync();
+  void rt_submit(View &view);
+  PassSimple rt_passes_ps_ = {"EEVEE_RT.Film.OutputPasses"};
+  bool integrate_sample(View &view, bool temporal);
+  bool present_combined(View &view);
+  bool rt_beauty_ = false;
+  bool rt_present_ = false;
+  bool needs_auxiliary_ = true;
+  int writer_ = 0;
+  struct TemporalState;
+  std::shared_ptr<TemporalState> temporal_;
+  void film_trace(const View *view);
+  void film_temporal_init();
+  void film_temporal_sync();
+  bool film_temporal_resolve(View &view);
+  void film_temporal_present();
+  bool temporal_candidate_ = false;
+  float temporal_mix_ = 0.0f;
+  gpu::Texture *handoff_tx_ = nullptr;
+  int temporal_border_ = -1;
+  int film_percent_ = 100;
+  int film_scale_reason_ = 0;
+  uint64_t film_weights_ = 0;
+  bool film_lens_motion_ = false;
+  int temporal_exclusion_ = 0;
+  bool temporal_route_ = false;
+  bool offline_inspect_ = false;
+  uint offline_reject_ = 0;
+  int lighting_group_ = 1;
+  RasterFilmCache *raster_ = nullptr;
+  int raster_mode_ = 0, raster_budget_ = 0;
+  bool raster_ready_ = false, raster_reuse_ = false, raster_written_ = false;
+  bool raster_seeded_ = false;
+  friend class SphereProbeModule;
+  uint32_t probe_key_ = 0;
+  bool probe_cached_ = false;
+  bool probe_animated_ = false;
+  int surface_group_ = 1;
+  int surface_builds_ = 0, ray_builds_ = 0;
+  bool grouped_rays_ = false;
+  bool staged_ = false;
+  bool raster_continuous() const;
+  float raster_change_ = -1.0f;
+  void raster_init();
+  void raster_resolve(View &view);
+  void raster_swap();
+
+  FilmSequence *sequence_ = nullptr;
+  gpu::Texture *sequence_output_ = nullptr;
+  gpu::Texture *sequence_guide_ = nullptr;
+  void sequence_sync();
+  void sequence_object(const Object &ob, bool duplicated);
+  void sequence_prepare();
+  void sequence_capture(View &view, RayTraceBuffer &buffer, uint64_t before, gpu::Texture *combined);
+  void sequence_resolve(View &view);
+  uint offline_meshes_ = 0;
+  int film_exclusion() const;
+  void init_temporal_scale();
+  int accumulate_combined_ = -1;
 
   /** Incoming combined buffer with post FX applied (motion blur + depth of field). */
   gpu::Texture *combined_final_tx_ = nullptr;
@@ -115,6 +207,15 @@ class Film {
   Texture dlaa_depth_tx_;
   Texture dlaa_mv_tx_;
   Texture dlaa_output_tx_;
+  Texture rr_normal_, rr_diffuse_, rr_specular_;
+  bool use_rr_ = false;
+  int rr_frame_ = -1;
+  int dlss_mode_ = 0;
+  int dlss_failed_mode_ = 0;
+  int2 dlss_failed_extent_ = int2(0);
+  bool rr_reuse_ = false;
+  bool dlss_direct_ = false;
+  SwapChain<Texture, 2> rr_history_;
   void *dlaa_handle_ = nullptr;
   bool use_dlaa_ = false;
   bool dlaa_history_valid_ = false;
@@ -146,6 +247,10 @@ class Film {
   ~Film();
 
   static void free_oidn_cache();
+  bool ray_reconstruction() const { return use_rr_; }
+  bool dlss_enabled() const { return dlss_mode_ != 0 && use_dlaa_; }
+  bool rr_direct() const { return dlss_direct_ && use_rr_; }
+  Texture rr_hit;
 
   bool oidn_enabled() const
   {
@@ -156,6 +261,55 @@ class Film {
 
   void sync();
   void end_sync();
+
+  static int raster_mode();
+  void raster_attach(RasterFilmCache *cache) { raster_ = cache; }
+  void raster_finish(bool complete);
+  bool raster_fast() const { return raster_ && raster_mode_ >= 2 && raster_mode_ <= 5; }
+  bool raster_probes() const;
+  void raster_schedule();
+  int raster_group() const { return surface_group_; }
+  bool raster_repeat() const;
+  bool raster_hold() const;
+  bool raster_group_rays() const { return grouped_rays_; }
+  void raster_surface(bool restore);
+  void raster_trace_count() { ray_builds_++; }
+  bool raster_active() const { return raster_ != nullptr; }
+  void raster_clock(const char *stage);
+  void raster_visible_object(ObjectRef &ob);
+  void raster_sync_begin() { probe_key_ = 0; }
+  void raster_seed(View &view, RayTraceBuffer &buffer, int2 extent);
+  void raster_retain(RayTraceBuffer &buffer);
+  uint64_t raster_phase() const;
+
+  void sequence_attach(FilmSequence *cache, const char *viewname);
+  void sequence_finish(bool completed);
+  bool sequence_requested() const
+  {
+    return sequence_ != nullptr;
+  }
+  void offline_begin();
+  void offline_object(const Object &ob, bool duplicated);
+  void offline_prepare();
+  bool offline_inspecting() const
+  {
+    return offline_inspect_ || sequence_requested();
+  }
+  int lighting_group() const
+  {
+    return lighting_group_;
+  }
+
+  bool temporal_geometry_requested() const;
+  void playback_begin();
+  void playback_end();
+  float extra_gi_samples() const;
+  int reflected_gi_samples() const;
+  bool quality_output() const;
+  void temporal_capture(View &view,
+                        RayTraceBuffer &buffer,
+                        uint64_t before,
+                        gpu::Texture *combined);
 
   void invalidate_history()
   {
@@ -234,6 +388,24 @@ class Film {
   static int overscan_pixels_get(float overscan, int2 extent)
   {
     return math::ceil(max_ff(0.0f, overscan) * math::reduce_max(extent));
+  }
+
+  int film_percent() const
+  {
+    return film_percent_;
+  }
+
+  uint64_t film_extra_weights() const
+  {
+    return film_weights_;
+  }
+
+  float2 film_scale() const
+  {
+    if (film_percent_ == 100) {
+      return float2(1.0f / float(data_.scaling_factor));
+    }
+    return float2(data_.render_extent - 2 * data_.overscan) / float2(data_.extent);
   }
 
   int scaling_factor_get() const

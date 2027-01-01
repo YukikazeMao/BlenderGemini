@@ -7,6 +7,11 @@
  */
 
 #include <sstream>
+#if defined(_WIN32) && !defined(WITH_BUILDINFO)
+#  include <process.h>
+#  include <sys/stat.h>
+#  include "BLI_hash_mm2a.hh"
+#endif
 
 #include "BKE_appdir.hh"
 #include "BKE_blender_version.h"
@@ -32,6 +37,12 @@ namespace gpu {
 
 void VKPipelinePool::init()
 {
+#if defined(_WIN32) && !defined(WITH_BUILDINFO)
+  local_static_libraries_ = !(G.debug & G_DEBUG_GPU) &&
+                            (BLI_getenv("BLENDER_HWRT_PIPELINE_CACHE") ||
+                             BLI_exists((std::string(BKE_appdir_program_dir()) + SEP_STR +
+                                         "vk-startup" SEP_STR "pipelines.bin").c_str()));
+#endif
   VKDevice &device = VKBackend::get().device;
   VkPipelineCacheCreateInfo create_info = {};
   create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -53,8 +64,10 @@ VkPipeline VKPipelinePool::get_or_create_compute_pipeline(const VKComputeInfo &c
                                                           StringRefNull name)
 {
   bool created = false;
-  VkPipelineCache vk_pipeline_cache = is_static_shader ? vk_pipeline_cache_static_ :
-                                                         vk_pipeline_cache_non_static_;
+  /* The project cache includes material shader libraries and their linked pipelines. */
+  VkPipelineCache vk_pipeline_cache = (is_static_shader || local_static_libraries_) ?
+                                          vk_pipeline_cache_static_ :
+                                          vk_pipeline_cache_non_static_;
   return compute_.get_or_create(compute_info, vk_pipeline_cache, vk_pipeline_base, name, created);
 }
 
@@ -135,8 +148,10 @@ VkPipeline VKPipelinePool::get_or_create_graphics_pipeline(const VKGraphicsInfo 
       graphics_info.shaders.state == graphics_info.fragment_out.state,
       "VKGraphicsInfo.shader.state and VKGraphicsInfo.fragment_out.state should be identical, "
       "otherwise an incorrect fragment output library will be linked.");
-  VkPipelineCache vk_pipeline_cache = is_static_shader ? vk_pipeline_cache_static_ :
-                                                         vk_pipeline_cache_non_static_;
+  /* The project cache includes material shader libraries and their linked pipelines. */
+  VkPipelineCache vk_pipeline_cache = (is_static_shader || local_static_libraries_) ?
+                                          vk_pipeline_cache_static_ :
+                                          vk_pipeline_cache_non_static_;
   return graphics_.get_or_create(
       graphics_info, vk_pipeline_cache, vk_pipeline_base, name, r_created);
 }
@@ -178,7 +193,8 @@ static VkPipeline create_graphics_pipeline_libs(const VKGraphicsInfo &graphics_i
 
   VkPipeline vertex_input_lib = device.pipelines.get_or_create_vertex_input_lib(
       graphics_info.vertex_in);
-  VkPipeline shaders_lib = device.pipelines.get_or_create_shaders_lib(graphics_info.shaders);
+  VkPipeline shaders_lib = device.pipelines.get_or_create_shaders_lib(graphics_info.shaders,
+                                                                    vk_pipeline_cache);
   VkPipeline fragment_output_lib = device.pipelines.get_or_create_fragment_output_lib(
       graphics_info.fragment_out);
 
@@ -526,11 +542,16 @@ VkPipeline VKPipelineMap<VKGraphicsInfo::VertexIn>::create(
 /** \name Shaders library
  * \{ */
 
-VkPipeline VKPipelinePool::get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info)
+VkPipeline VKPipelinePool::get_or_create_shaders_lib(const VKGraphicsInfo::Shaders &shaders_info,
+                                                     VkPipelineCache parent_cache)
 {
   bool created = false;
   return shaders_libs_.get_or_create(
-      shaders_info, vk_pipeline_cache_non_static_, VK_NULL_HANDLE, "ShadersLib", created);
+      shaders_info,
+      local_static_libraries_ ? parent_cache : vk_pipeline_cache_non_static_,
+      VK_NULL_HANDLE,
+      "ShadersLib",
+      created);
 }
 
 template<>
@@ -630,6 +651,135 @@ void VKPipelinePool::free_data(const VKDevice &device)
 /** \name Persistent cache
  * \{ */
 
+#if defined(_WIN32) && !defined(WITH_BUILDINFO)
+/* Isolated opt-in for local incremental builds without a commit stamp. */
+static void local_pipeline_cache(bool write,
+                                 VkPipelineCache vk_pipeline_cache_static_,
+                                 bool packaged = false)
+{
+  if ((G.debug & (G_DEBUG_GPU | G_DEBUG_GPU_RENDERDOC | G_DEBUG_GPU_SHADER_DEBUG_INFO)) ||
+      (packaged && (write || BLI_getenv("BLENDER_VK_NO_STARTUP_PACK"))) ||
+      (!packaged && !BLI_getenv("BLENDER_HWRT_PIPELINE_CACHE")))
+  {
+    return;
+  }
+  BLI_stat_t exe{};
+  if (BLI_stat(BKE_appdir_program_path(), &exe) != 0) {
+    return;
+  }
+  VKDevice &device = VKBackend::get().device;
+  const auto &props = device.physical_device_properties_get();
+  struct Header {
+    int64_t modified, bytes;
+    uint32_t vendor, device, driver, size;
+    uint8_t uuid[VK_UUID_SIZE];
+    uint32_t checksum, version;
+  };
+  Header header{};
+  header.modified = exe.st_mtime;
+  header.bytes = exe.st_size;
+  header.vendor = props.vendorID;
+  header.device = props.deviceID;
+  header.driver = props.driverVersion;
+  header.version = 2;
+  memcpy(header.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
+  char root[FILE_MAX];
+  /* Read the optional install-time seed separately. Never overwrite it with a user cache. */
+  std::string path;
+  if (packaged) {
+    path = std::string(BKE_appdir_program_dir()) + SEP_STR + "vk-startup" SEP_STR "pipelines.bin";
+  }
+  else {
+    const char *override_dir = BLI_getenv("BLENDER_VK_CACHE_ROOT");
+    std::string dir;
+    if (override_dir && BLI_path_is_abs_from_cwd(override_dir)) {
+      dir = std::string(override_dir) + SEP_STR;
+    }
+    else {
+      BKE_appdir_folder_caches(root, sizeof(root));
+      dir = root;
+    }
+    dir += "vk-pipeline-cache" SEP_STR;
+    if (write) {
+      BLI_dir_create_recursive(dir.c_str());
+    }
+    path = dir + "hwrt-project-v2.bin";
+  }
+  constexpr size_t limit = 128 * 1024 * 1024;
+  const VkDevice vk = device.vk_handle();
+  auto &fn = device.functions;
+  if (write) {
+    size_t size = 0;
+    if (fn.vkGetPipelineCacheData(vk, vk_pipeline_cache_static_, &size, nullptr) != VK_SUCCESS ||
+        size <= sizeof(VkPipelineCacheHeaderVersionOne) || size > limit)
+    {
+      return;
+    }
+    Vector<unsigned char> bytes(size);
+    if (fn.vkGetPipelineCacheData(vk, vk_pipeline_cache_static_, &size, bytes.data()) != VK_SUCCESS) {
+      return;
+    }
+    if (size != size_t(bytes.size())) {
+      return;
+    }
+    header.size = uint32_t(size);
+    header.checksum = BLI_hash_mm2(bytes.data(), size, 0);
+    const std::string tmp = path + "." + std::to_string(_getpid()) + ".tmp";
+    fstream file(tmp, std::ios::binary | std::ios::out | std::ios::trunc);
+    file.write(reinterpret_cast<const char *>(&header), sizeof(header));
+    file.write(reinterpret_cast<const char *>(bytes.data()), size);
+    file.close();
+    if (!file || BLI_rename_overwrite(tmp.c_str(), path.c_str()) != 0) {
+      BLI_delete(tmp.c_str(), false, false);
+    }
+    return;
+  }
+  fstream file(path, std::ios::binary | std::ios::in | std::ios::ate);
+  const std::streamsize length = file.tellg();
+  if (length <= std::streamsize(sizeof(Header)) || length > std::streamsize(limit + sizeof(Header))) {
+    return;
+  }
+  file.seekg(0);
+  Header stored{};
+  file.read(reinterpret_cast<char *>(&stored), sizeof(stored));
+  header.size = uint32_t(length - sizeof(Header));
+  header.checksum = stored.checksum;
+  if (!file || memcmp(&header, &stored, sizeof(Header)) != 0 ||
+      header.size <= sizeof(VkPipelineCacheHeaderVersionOne))
+  {
+    return;
+  }
+  Vector<unsigned char> bytes(header.size);
+  file.read(reinterpret_cast<char *>(bytes.data()), header.size);
+  if (!file || header.checksum != BLI_hash_mm2(bytes.data(), header.size, 0)) {
+    return;
+  }
+  /* Reject a mismatched embedded driver header before passing opaque bytes to Vulkan. */
+  VkPipelineCacheHeaderVersionOne prefix{};
+  memcpy(&prefix, bytes.data(), sizeof(prefix));
+  if (prefix.headerSize != sizeof(prefix) ||
+      prefix.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+      prefix.vendorID != props.vendorID || prefix.deviceID != props.deviceID ||
+      memcmp(prefix.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) != 0)
+  {
+    return;
+  }
+  VkPipelineCacheCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  info.initialDataSize = header.size;
+  info.pInitialData = bytes.data();
+  VkPipelineCache cache = VK_NULL_HANDLE;
+  if (fn.vkCreatePipelineCache(vk, &info, nullptr, &cache) == VK_SUCCESS) {
+    if (fn.vkMergePipelineCaches(vk, vk_pipeline_cache_static_, 1, &cache) == VK_SUCCESS) {
+      if (BLI_getenv("BLENDER_VK_STARTUP_AUDIT")) {
+        fprintf(stderr, "VKStartup pipelines=%s bytes=%u\n", packaged ? "package" : "user", header.size);
+      }
+    }
+    fn.vkDestroyPipelineCache(vk, cache, nullptr);
+  }
+}
+#endif
+
 #ifdef WITH_BUILDINFO
 struct VKPipelineCachePrefixHeader {
   /* `BC` stands for "Blender Cache" + 2 bytes for file versioning. */
@@ -672,6 +822,10 @@ static std::string pipeline_cache_filepath_get()
 
 void VKPipelinePool::read_from_disk()
 {
+#if defined(_WIN32) && !defined(WITH_BUILDINFO)
+  local_pipeline_cache(false, vk_pipeline_cache_static_, true);
+  local_pipeline_cache(false, vk_pipeline_cache_static_);
+#endif
 #ifdef WITH_BUILDINFO
   /* Don't read the shader cache when GPU debugging is enabled. When enabled we use different
    * shaders and compilation settings. Previous generated pipelines will not be used. */
@@ -728,6 +882,9 @@ void VKPipelinePool::read_from_disk()
 
 void VKPipelinePool::write_to_disk()
 {
+#if defined(_WIN32) && !defined(WITH_BUILDINFO)
+  local_pipeline_cache(true, vk_pipeline_cache_static_);
+#endif
 #ifdef WITH_BUILDINFO
   /* Don't write the pipeline cache when GPU debugging is enabled. When enabled we use different
    * shaders and compilation settings. Writing them to disk will clutter the pipeline cache. */

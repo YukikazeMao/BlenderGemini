@@ -194,7 +194,7 @@ struct LightprobeVolumeRenderData {
   SphericalHarmonicL1<float4> sample_probe_no_bias(const Sampling &sampling, float3 P) const
   {
     float3 lP;
-    int index = select_volume_dithered(sampling, P, 0, lP);
+    int index = select_volume_dithered(sampling.rng_1D_get(SAMPLING_LIGHTPROBE), P, 0, lP);
     VolumeProbeData grid_data = grids_infos_buf[index];
     return sample_probe(grid_data, lP);
   }
@@ -205,9 +205,19 @@ struct LightprobeVolumeRenderData {
                                            float3 Ng) const
   {
     float3 lP;
-    int index = select_volume_dithered(sampling, P, 0, lP);
+    int index = select_volume_dithered(sampling.rng_1D_get(SAMPLING_LIGHTPROBE), P, 0, lP);
     VolumeProbeData grid_data = grids_infos_buf[index];
     return sample_probe_with_bias(grid_data, lP, Ng, V);
+  }
+
+  SphericalHarmonicL1<float4> sample_probe_rotated(float rotation,
+                                                   float3 P,
+                                                   float3 V,
+                                                   float3 Ng) const
+  {
+    float3 lP;
+    int index = select_volume_dithered(rotation, P, 0, lP);
+    return sample_probe_with_bias(grids_infos_buf[index], lP, Ng, V);
   }
 
  private:
@@ -238,13 +248,13 @@ struct LightprobeVolumeRenderData {
     return index;
   }
 
-  int select_volume_dithered(const Sampling &sampling,
+  int select_volume_dithered(float rotation,
                              float3 P,
                              int grid_index_start,
                              float3 &lP) const
   {
     int index = -1;
-    float random = square(random::pcg_4d(float4(P, sampling.rng_1D_get(SAMPLING_LIGHTPROBE))).x) *
+    float random = square(random::pcg_4d(float4(P, rotation)).x) *
                    0.75f;
 #ifdef GPU_METAL
 /* NOTE: Performs a chunked unroll to avoid the compiler unrolling the entire loop, avoiding

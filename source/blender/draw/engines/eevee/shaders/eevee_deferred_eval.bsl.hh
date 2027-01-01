@@ -14,6 +14,7 @@
 #include "eevee_gbuffer_read.bsl.hh"
 #include "eevee_hiz.bsl.hh"
 #include "eevee_light_eval.bsl.hh"
+#include "eevee_hwrt_shadow_lib.bsl.hh"
 #include "eevee_lightprobe.bsl.hh"
 #include "eevee_renderpass.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
@@ -111,125 +112,392 @@ struct LightEval {
 
 /* Deferred direct light evaluation function.
  * Load all BSDFs closures and evaluate LTC for each selected lights. */
+/* Spatial RIS uses a strictly positive proposal on the entire local HWRT
+ * subset of one tile and z-bin. Linking and occlusion are applied at the
+ * destination. Never reject a source based on which light it happened to draw. */
+bool di_local(LightData lamp)
+{
+  return light::di_eligible(lamp);
+}
+
+float di_target(LightData lamp, float3 P)
+{
+  LightVector lv = LightVector::get(lamp, false, P);
+  float power = reduce_max(lamp.color) * lamp.point_power;
+  float t = power * light_attenuation_surface(lamp, false, lv) / max(0.01f, square(lv.dist));
+  return t > 1.0e-6f ? min(t, 1.0e12f) : 1.0e-6f;
+}
+
+float di_random(uint &state)
+{
+  state = state * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return float(((word >> 22u) ^ word) >> 8u) * (1.0f / 16777216.0f);
+}
+
+struct DIInitial {
+  [[storage(5, read)]] const uint (&di_keys)[];
+  [[sampler(11)]] usampler2D di_prev_tx;
+  [[image(1, write, UINT_32_32_32_32)]] uimage2D di_next_img;
+  [[push_constant]] const float4x4 prev_vp;
+  [[push_constant]] const float4 prev_depth;
+  [[push_constant]] const bool di_auto;
+  [[push_constant]] const int history_mode;
+  [[push_constant]] const int di_stride;
+  [[image(0, write, UINT_32_32_32_32)]] uimage2D di_init_img;
+  [[push_constant]] const float di_seed;
+};
+
+[[compute, local_size(8, 8)]]
+void di_initial_comp([[resource_table]] DIInitial &out_data,
+                     [[resource_table]] const gbuffer::Reader &reader,
+                     [[resource_table]] const LightRenderData &lights,
+                     [[resource_table]] const draw::View &views,
+                     [[resource_table]] const HiZ &hiz,
+                     [[global_invocation_id]] const uint3 gid)
+{
+  int2 p = int2(gid.xy);
+  int2 size = imageSize(out_data.di_init_img);
+  if (any(greaterThanEqual(p, size))) {
+    return;
+  }
+  float d = texelFetch(hiz.hiz_tx, p, 0).r - 2.4e-7f;
+  const ViewMatrices view = views.get(0);
+  float3 P = gbuffer::receiver_world(view, reader.gbuf_header_tx, p, (float2(p) + 0.5f) / float2(size), d);
+  float z = dot(view.forward(), P) - dot(view.forward(), view.position());
+  const LightCullingData &c = lights.light_cull_buf;
+  int bin = clamp(light::culling_z_to_zbin(c.zbin_scale, c.zbin_bias, z), 0, CULLING_ZBIN_COUNT - 1);
+  /* Decide before drawing a light. All receivers with the same tile and
+   * z range use the same policy. Zero W selects exact evaluation downstream. */
+  bool bypass = reader.read_header(p).closure_len() == 0u;
+  /* Reuse the first tile word for both the small-list decision and RIS.
+   * Up to 32 local lights need only one word load. */
+  uint packed_range = lights.light_zbin_buf[bin];
+  uint lo = packed_range & 65535u;
+  uint hi = packed_range >> 16u;
+  uint2 tile = uint2(float2(p) / c.tile_size);
+  uint start = (tile.x + tile.y * c.tile_x_len) * c.tile_word_len;
+  uint first = lo >> 5u;
+  uint end_word = min((hi >> 5u) + 1u, c.tile_word_len);
+  uint initial_bits = 0u;
+  if (!bypass && lo <= hi && first < end_word) {
+    initial_bits = lights.light_tile_buf[start + first] & light::zbin_mask(first, lo, hi);
+  }
+  if (out_data.di_auto && !bypass) {
+    int population = int(bitCount(initial_bits));
+    for (uint k = first + 1u; k < end_word && population <= 4; k++) {
+      population += int(bitCount(lights.light_tile_buf[start + k] & light::zbin_mask(k, lo, hi)));
+    }
+    bypass = population <= 4;
+  }
+  if (bypass) {
+    imageStore(out_data.di_init_img, p, uint4(0u, 0u, lights.light_zbin_buf[bin], 0u));
+    if (out_data.history_mode > 0) {
+      imageStore(out_data.di_next_img, p, uint4(0u));
+    }
+    return;
+  }
+  uint state = gid.x * 2654435761u ^ gid.y * 2246822519u ^ floatBitsToUint(out_data.di_seed);
+  float sum = 0.0f;
+  float chosen = 0.0f;
+  uint id = 0u;
+  uint exact_mask = 0u;
+  uint mask = 0u;
+  uint stride = uint(out_data.di_stride);
+  uint offset = stride - c.local_lights_len;
+  for (uint k = first; k < end_word && lo <= hi; k++) {
+    uint bits = initial_bits;
+    if (k != first) {
+      bits = lights.light_tile_buf[start + k] & light::zbin_mask(k, lo, hi);
+    }
+    if (c.di_exact_offset != 0u) {
+      bits &= ~lights.light_tile_buf[c.di_exact_offset + start + k];
+    }
+    while (bits != 0u) {
+      uint light_index = k * 32u + uint(findLSB(bits));
+      bits &= bits - 1u;
+      if (light_index >= c.visible_count || light_index >= c.local_lights_len) {
+        continue;
+      }
+      LightData lamp = lights.light_buf[light_index];
+      if (!di_local(lamp)) {
+        if (k == 0u) {
+          exact_mask |= 1u << (light_index & 31u);
+        }
+        continue;
+      }
+      {
+        if (out_data.history_mode > 0) {
+          uint src = out_data.di_keys[stride + uint(light_index)] - offset;
+          if (src < 32u) {
+            mask |= 1u << src;
+          }
+        }
+        float t = di_target(lamp, P);
+        sum += t;
+        if (di_random(state) * sum < t) {
+          chosen = t;
+          id = uint(light_index);
+        }
+      }
+    }
+  }
+  float W = chosen > 0.0f ? sum / chosen : 0.0f;
+  /* Preserve a fresh draw, never a previously merged or spatial sample.
+   * A source-space mask verifies equal support independent of the winner. */
+  if (out_data.history_mode > 0) {
+    uint4 fresh = uint4(0u);
+    if (W > 0.0f && mask != 0u && reader.read_header(p).closure_len() > 0u) {
+      gbuffer::Layers primary = reader.read_layers(p);
+      float3 N = primary.surface_N();
+      uint src = out_data.di_keys[stride + id] - offset;
+      uint normal = packSnorm4x8(float4(N, 0.0f)) & 0xffffffu;
+      fresh = uint4(normal | (src << 24u), floatBitsToUint(W), mask, floatBitsToUint(abs(z)));
+      if (out_data.history_mode == 2) {
+        float4 clip = out_data.prev_vp * float4(P, 1.0f);
+        float2 uv = (clip.xy / max(clip.w, 1.0e-8f)) * 0.5f + 0.5f;
+        if (clip.w > 0.0f && all(greaterThanEqual(uv, float2(0.0f))) &&
+            all(lessThan(uv, float2(1.0f)))) {
+          int2 q = min(int2(uv * float2(size)), size - 1);
+          uint4 old = texelFetch(out_data.di_prev_tx, q, 0);
+          float depth = dot(out_data.prev_depth, float4(P, 1.0f));
+          uint old_src = old.x >> 24u;
+          if (old.z == mask && old_src < c.local_lights_len &&
+              dot(unpackSnorm4x8(old.x).xyz, N) > 0.96f &&
+              abs(depth - uintBitsToFloat(old.w)) < max(0.001f, abs(depth) * 0.005f)) {
+            uint other = out_data.di_keys[2u * stride + offset + old_src];
+            if (other < c.visible_count) {
+              float t = di_target(lights.light_buf[other], P);
+              float w = t * uintBitsToFloat(old.y);
+              sum += w;
+              if (di_random(state) * sum < w) {
+                id = other;
+                chosen = t;
+              }
+              W = 0.5f * sum / chosen;
+              id |= 0x80000000u;
+            }
+          }
+        }
+      }
+    }
+    imageStore(out_data.di_next_img, p, fresh);
+  }
+  W = W > 0.0f && W < 1.0e24f ? W : 0.0f;
+  imageStore(out_data.di_init_img, p,
+             uint4(id, floatBitsToUint(W), exact_mask, floatBitsToUint(z)));
+}
+
+struct DISpatial {
+  [[resource_table]] eevee::light::LightBlockerResources di_blockers;
+  [[sampler(LIGHT_COOKIE_TEX_SLOT)]] sampler2DArray di_cookie_tx;
+  [[resource_table]] hwrt::ShadowQuery query;
+  [[resource_table]] UtilityTexture utility;
+  [[push_constant]] const int di_rays;
+  [[push_constant]] const float3 di_shift;
+  [[sampler(10)]] usampler2D di_init_tx;
+  [[image(0, write, UINT_32_32_32_32)]] uimage2D di_spatial_img;
+  [[push_constant]] const int neighbors;
+  [[push_constant]] const float di_seed;
+};
+
+[[compute, local_size(8, 8)]]
+void di_spatial_comp([[resource_table]] DISpatial &srt,
+                     [[resource_table]] const draw::Infos &infos,
+                     [[resource_table]] const LightRenderData &lights,
+                     [[resource_table]] const draw::View &views,
+                     [[resource_table]] const HiZ &hiz,
+                     [[resource_table]] const gbuffer::Reader &reader,
+                     [[global_invocation_id]] const uint3 gid)
+{
+  int2 p = int2(gid.xy);
+  int2 size = imageSize(srt.di_spatial_img);
+  if (any(greaterThanEqual(p, size))) {
+    return;
+  }
+  uint4 base = texelFetch(srt.di_init_tx, p, 0);
+  if (base.y == 0u) {
+    imageStore(srt.di_spatial_img, p, uint4(0u));
+    return;
+  }
+  const ViewMatrices view = views.get(0);
+  float d = texelFetch(hiz.hiz_tx, p, 0).r - 2.4e-7f;
+  float3 P = gbuffer::receiver_world(view, reader.gbuf_header_tx, p, (float2(p) + 0.5f) / float2(size), d);
+  float z = uintBitsToFloat(base.w);
+  const LightCullingData &c = lights.light_cull_buf;
+  int bin = clamp(light::culling_z_to_zbin(c.zbin_scale, c.zbin_bias, z), 0, CULLING_ZBIN_COUNT - 1);
+  uint range_bits = lights.light_zbin_buf[bin];
+  if (reader.read_header(p).closure_len() == 0u) {
+    imageStore(srt.di_spatial_img, p, uint4(0u));
+    return;
+  }
+  gbuffer::Layers primary = reader.read_layers(p);
+  float3 N = primary.surface_N();
+  uint state = gid.x * 2246822519u ^ gid.y * 3266489917u ^ floatBitsToUint(srt.di_seed) ^ 719u;
+  uint id = base.x & 0x7fffffffu;
+  if (id >= min(c.visible_count, c.local_lights_len)) {
+    imageStore(srt.di_spatial_img, p, uint4(0u));
+    return;
+  }
+  float chosen = di_target(lights.light_buf[id], P);
+  float sum = chosen * uintBitsToFloat(base.y);
+  float count = 1.0f;
+  int tile = int(lights.light_cull_buf.tile_size);
+  int rotation = int(di_random(state) * 4.0f);
+  for (int i = 0; i < srt.neighbors; i++) {
+    int k = (i + rotation) & 3;
+    int2 q = p + (k == 0 ? int2(1, 0) : k == 1 ? int2(0, 1) :
+                  k == 2 ? int2(-1, 0) : int2(0, -1));
+    if (any(lessThan(q, int2(0))) || any(greaterThanEqual(q, size)) ||
+        any(notEqual(q / tile, p / tile))) {
+      continue;
+    }
+    uint4 r = texelFetch(srt.di_init_tx, q, 0);
+    if (reader.read_header(q).closure_len() == 0u) {
+      continue;
+    }
+    gbuffer::Layers other = reader.read_layers(q);
+    if (r.y == 0u) {
+      continue;
+    }
+    int other_bin = clamp(light::culling_z_to_zbin(c.zbin_scale, c.zbin_bias, uintBitsToFloat(r.w)),
+                          0, CULLING_ZBIN_COUNT - 1);
+    if (lights.light_zbin_buf[other_bin] != range_bits || r.z != base.z ||
+        abs(uintBitsToFloat(r.w) - z) > 0.01f * abs(z) ||
+        dot(N, other.surface_N()) < 0.96f) {
+      continue;
+    }
+    r.x &= 0x7fffffffu;
+    if (r.x >= min(c.visible_count, c.local_lights_len)) {
+      continue;
+    }
+    float t = di_target(lights.light_buf[r.x], P);
+    float w = t * uintBitsToFloat(r.y);
+    sum += w;
+    count += 1.0f;
+    if (di_random(state) * sum < w) {
+      id = r.x;
+      chosen = t;
+    }
+  }
+  float result = sum / (count * chosen);
+  float weight = result > 0.0f && result < 1.0e24f ? result : 0.0f;
+  if (c.di_exact_offset == 0u) {
+    imageStore(srt.di_spatial_img, p, uint4(id, floatBitsToUint(weight), range_bits, base.z));
+    return;
+  }
+  uint4 sample_out = uint4(0u);
+  if (weight > 0.0f) {
+    /* Trace only the selected lamp, in compute. Keep stochastic ray traversal
+     * outside the divergent fragment light loop. The hit is not cached. */
+    LightData lamp = lights.light_buf[id];
+    LightVector lv = LightVector::get(lamp, false, P);
+    float3 Ng = primary.header.geometry_normal(primary.surface_N());
+    float visibility = 1.0f;
+    if (!di_local(lamp)) {
+      weight = 0.0f;
+    }
+    else if (lv.dist > 1.0e-6f &&
+             light_attenuation_surface(lamp, false, lv) >= LIGHT_ATTENUATION_THRESHOLD) {
+      float3 noise = srt.utility.fetch(float2(p), UTIL_BLUE_NOISE_LAYER).xyz;
+      float3 xi = fract(noise + srt.di_shift + float((uint(lamp.flags) >> 16u) & 255u) *
+                        float3(0.75487767f, 0.56984029f, 0.41f));
+      if ((lamp.flags & LIGHT_HWRT_SOFT) == 0) {
+        visibility = srt.query.ray_visibility(P, Ng, lv.L, lv.dist, false, xi.z, uint(lamp.flags) >> 24u);
+      }
+      else {
+        float sum_v = 0.0f;
+        for (int i = 0; i < srt.di_rays; i++) {
+          float2 u = fract(random::hammersley_2d(i, srt.di_rays) + xi.xy);
+          float v = srt.query.emitter(lamp, false, P, Ng, lv, u,
+                                      fract(xi.z + float(i) * 0.618034f), false).x;
+          if (v < 0.0f) {
+            weight = 0.0f;
+            break;
+          }
+          sum_v += v;
+        }
+        visibility = sum_v / float(srt.di_rays);
+      }
+    }
+    if (!(visibility >= 0.0f && visibility <= 1.0f)) {
+      weight = 0.0f;
+    }
+    /* Complete the selected emitter here. The fragment iterator now has a
+     * uniform list per tile and depth interval. A zero contribution (unlinked,
+     * blocked, cutoff or occluded) is a valid estimate, unlike an empty sample.
+     * The Shadow pass and transmission still run the full exact evaluator. */
+    if (weight > 0.0f) {
+      sample_out.w = range_bits + 1u;
+      uint object_id = 0u;
+      uchar light_set = 0;
+      if (primary.header.use_object_id()) {
+        object_id = reader.read_object_id(p);
+        light_set = receiver_light_set_get(infos.get(object_id));
+      }
+      float att = light_attenuation_surface(lamp, false, lv);
+      if (visibility > 0.0f && att >= LIGHT_ATTENUATION_THRESHOLD &&
+          light::light_linking_affects_receiver(lamp.light_set_membership, light_set))
+      {
+        float scale = srt.di_blockers.eval_blocker_and_override(lamp.blocker_and_override, P, object_id);
+        if (scale > 1.0e-6f) {
+          LightShape shape = LightShape::get(lamp, lv);
+          float3 style = light::light_style_color(lamp, P, lv, srt.di_cookie_tx) *
+                         light_falloff_compensation(lamp, lv.dist);
+          float3 V = view.world_incident_vector(P);
+          lamp.color *= weight;
+          for (uint i = 0u; i < 3u; i++) [[unroll]] {
+            if (i < primary.header.closure_len()) {
+              ClosureLight cl = closure_light_new(srt.utility, primary.layer[i], V);
+              light::eval_single_closure(srt.utility.utility_tx, lamp, lv, shape, cl, style,
+                                         att * scale, visibility);
+              sample_out[i] = rgb9e5_encode(cl.light_shadowed);
+            }
+          }
+        }
+      }
+    }
+  }
+  imageStore(srt.di_spatial_img, p, sample_out);
+}
+
+PipelineCompute di_initial(di_initial_comp,
+                              LightEvalConstants{
+                                  .light_closure_eval_count_reflect = 1,
+                                  .light_closure_eval_count_transmit = 1,
+                                  .light_closure_count_reflect = 1,
+                                  .light_closure_count_transmit = 1,
+                              },
+                              ShadowRenderConstants{
+                                  .shadow_random = false,
+                                  .shadow_static_noise = false,
+                              });
+PipelineCompute di_spatial(di_spatial_comp,
+                              LightEvalConstants{
+                                  .light_closure_eval_count_reflect = 1,
+                                  .light_closure_eval_count_transmit = 1,
+                                  .light_closure_count_reflect = 1,
+                                  .light_closure_count_transmit = 1,
+                              },
+                              ShadowRenderConstants{
+                                  .shadow_random = false,
+                                  .shadow_static_noise = false,
+                              });
+
 /** Native closures, attenuation, linking, cookies and passes. A negative visibility
  * asks the common evaluator to resolve the existing shadow maps. */
 struct RayLightIterator {
   [[resource_table]] LightEvalData inner;
   [[resource_table]] LightRenderData light_data;
-  [[acceleration_structure(0)]] const accelerationStructure shadow_as;
+  [[resource_table]] hwrt::ShadowQuery query;
 
+  [[sampler(10)]] usampler2D di_result_tx;
+  [[sampler(11)]] sampler2DArray u_shadow_tx;
+  [[push_constant]] const float hwrt_di_seed;
   [[push_constant]] const int hwrt_shadow_samples;
-  [[push_constant]] const int hwrt_coverage_mode;
-  [[storage(5, read)]] const uint4 (&shadow_triangles)[];
-  [[storage(7, read)]] const float4 (&shadow_coverage)[];
-  [[storage(12, read)]] const uint4 (&shadow_uv)[];
-  [[sampler(8)]] sampler2DArray opacity_repeat_tx;
-  [[sampler(9)]] sampler2DArray opacity_clamp_tx;
-
-  float opacity(uint object, uint primitive, float2 bary, bool front) const
-  {
-    uint4 inst = floatBitsToUint(shadow_coverage[object]);
-    uint tri = inst.x + primitive;
-    uint slot = min(shadow_triangles[tri].w & 65535u, inst.z - 1u);
-    uint offset = inst.y + slot * 3u;
-    float4 info = shadow_coverage[offset];
-    /* Vulkan reports object-space faces. Match the raster pipeline that reverses
-     * winding on mirrored objects, without inverting the authored face twice. */
-    if (info.z != 0.0f && !front) {
-      return 0.0f;
-    }
-    if (info.w != 0.0f) {
-      return -1.0f;
-    }
-    if (info.y < 0.0f) {
-      return saturate(info.x);
-    }
-    uint4 uv_tri = shadow_uv[tri];
-    if (uv_tri.w == 0xffffffffu) {
-      return -1.0f;
-    }
-    float2 uv = unpackHalf2x16(uv_tri.x) * (1.0f - bary.x - bary.y) +
-                unpackHalf2x16(uv_tri.y) * bary.x + unpackHalf2x16(uv_tri.z) * bary.y;
-    float4 u = shadow_coverage[offset + 1u];
-    float4 v = shadow_coverage[offset + 2u];
-    float2 st = float2(dot(u.xyz, float3(uv, 1.0f)), dot(v.xyz, float3(uv, 1.0f)));
-    int flags = int(u.w);
-    int extend = flags & 3;
-    if (extend == 2 && (any(lessThan(st, float2(0.0f))) || any(greaterThan(st, float2(1.0f))))) {
-      return 0.0f;
-    }
-    if (extend == 3) {
-      st = 1.0f - abs(fract(st * 0.5f) * 2.0f - 1.0f);
-    }
-    if ((flags & 32) != 0) {
-      st = (floor(st * 256.0f) + 0.5f) / 256.0f;
-    }
-    float3 coord = float3(st, info.y);
-    float4 texel = extend == 0 ? textureLod(opacity_repeat_tx, coord, 0.0f) :
-                                 textureLod(opacity_clamp_tx, coord, 0.0f);
-    int component = (flags >> 2) & 7;
-    float value = component == 0 ? dot(texel.rgb, float3(0.2126f, 0.7152f, 0.0722f)) :
-                                   texel[clamp(component - 1, 0, 3)];
-    return saturate(value * info.x);
-  }
-
-  float ray_visibility(float3 P, float3 Ng, float3 L, float distance, bool sun, float alpha) const
-  {
-    float bias = max(0.00012f, reduce_max(abs(P)) * 0.0000015f);
-    if (!sun) {
-      if (distance <= max(1e-6f, bias * 0.5f)) {
-        return 1.0f;
-      }
-      bias = min(bias, distance * 0.01f);
-    }
-    const float3 face = dot(Ng, L) >= 0.0f ? Ng : -Ng;
-    const float3 offset = face * bias + L * (bias * 0.25f);
-    const float3 origin = P + offset;
-    float tmax = 1.0e16f;
-    if (!sun) {
-      /* Point at the same sample after the normal offset. A blocker behind a local
-       * source must never cast a shadow onto a receiver in front of the light. */
-      L = normalize_and_get_length(L * distance - offset, tmax);
-      tmax -= bias * 0.5f;
-    }
-    if (hwrt_coverage_mode == 2) {
-      return -1.0f;
-    }
-    const bool evaluate = hwrt_coverage_mode == 1;
-    rayQuery q;
-    rayQueryInitialize(q,
-                       shadow_as,
-                       gpu_RayFlagsTerminateOnFirstHit |
-                           (evaluate ? gpu_RayFlagsNoOpaque : gpu_RayFlagsOpaque),
-                       0x02u,
-                       origin,
-                       bias * 0.25f,
-                       L,
-                       tmax);
-    while (rayQueryProceed(q)) {
-      if (evaluate && rayQueryGetIntersectionType(q, false) == gpu_RayQueryCandidateIntersectionTriangle)
-      {
-        uint object = rayQueryGetIntersectionInstanceId(q, false);
-        uint primitive = rayQueryGetIntersectionPrimitiveIndex(q, false);
-        float coverage = opacity(object, primitive,
-                                 rayQueryGetIntersectionBarycentrics(q, false),
-                                 rayQueryGetIntersectionFrontFace(q, false));
-        if (coverage < 0.0f) {
-          return -1.0f;
-        }
-        float xi = fract(alpha + float(floatBitsToUint(shadow_coverage[object].w) & 255u) * 0.56984029f +
-                         float(primitive & 255u) * 0.75487767f);
-        if (coverage > xi) {
-          rayQueryConfirmIntersection(q);
-        }
-      }
-    }
-    return rayQueryGetIntersectionType(q, true) == gpu_RayQueryCommittedIntersectionNone ?
-               1.0f :
-               0.0f;
-  }
-
-  float visibility_at(LightData lamp, bool sun, float3 P, float3 Ng, float2 texel) const
+  [[push_constant]] const bool u_transmit;
+  [[specialization_constant(0)]] int hwrt_native_di;
+  float visibility_at(LightData lamp, bool sun, float3 P, float3 Ng, float2 texel, bool primary) const
   {
     LightVector lv = LightVector::get(lamp, sun, P);
     if (!sun && (lv.dist <= 1e-6f ||
@@ -240,6 +508,16 @@ struct RayLightIterator {
     /* Use the original shape, never the jittered VSM projection. The latter already
      * applies spatial jitter and a separate, non-physical overblur scale. */
     bool soft = (lamp.flags & LIGHT_HWRT_SOFT) != 0;
+    int slot = int((uint(lamp.flags) >> 8u) & 7u) - 1;
+    if (primary && slot >= 0) {
+      int3 size = textureSize(u_shadow_tx, 0);
+      if (slot < size.z && size.x > 1) {
+        float4 sample_data = texelFetch(u_shadow_tx, int3(int2(texel), slot), 0);
+        if (sample_data.w > 0.0f) {
+          return sample_data.x;
+        }
+      }
+    }
     float3 noise = inner.utility_tx.fetch(texel, UTIL_BLUE_NOISE_LAYER).xyz;
     float3 shift = float3(0.0f);
     if (inner.shadow_data.constants.shadow_random) [[static_branch]] {
@@ -250,39 +528,14 @@ struct RayLightIterator {
     float3 scramble = fract(noise + shift +
                             float((uint(lamp.flags) >> 16u) & 255u) * float3(0.75487767f, 0.56984029f, 0.41f));
     if (!soft) {
-      return ray_visibility(P, Ng, lv.L, lv.dist, sun, scramble.z);
+      return query.ray_visibility(P, Ng, lv.L, lv.dist, sun, scramble.z, uint(lamp.flags) >> 24u);
     }
     float sum = 0.0f;
     int count = clamp(hwrt_shadow_samples, 1, 64);
     for (int j = 0; j < count; j++) {
       float2 u = fract(random::hammersley_2d(j, count) + scramble.xy);
-      float3 L = lv.L;
-      float distance = lv.dist;
-      if (sun) {
-        float cos_angle = inversesqrt(1.0f + square(lamp.sun.shape_radius));
-        L = from_up_axis(lv.L) * sample_uniform_cone(u, cos_angle);
-      }
-      else if (is_area_light(lamp.type)) {
-        float2 unit = lamp.type == LIGHT_RECT ? u * 2.0f - 1.0f : sample_disk(u);
-        float2 xy = unit * lamp.area.size;
-        float3 delta = lamp.position() - P + lamp.x_axis() * xy.x + lamp.y_axis() * xy.y;
-        L = normalize_and_get_length(delta, distance);
-      }
-      else {
-        /* Solid angle of a spherical emitter, clipped at the first intersection with
-         * its surface. The shading integral is still evaluated by native EEVEE LTC. */
-        float radius = lamp.local.local.shape_radius;
-        if (lv.dist <= radius) {
-          return 1.0f;
-        }
-        float cos_angle = sqrt(max(0.0f, 1.0f - square(radius / lv.dist)));
-        float3 local_dir = sample_uniform_cone(u, cos_angle);
-        L = from_up_axis(lv.L) * local_dir;
-        float perp_sq = square(lv.dist) * dot(local_dir.xy, local_dir.xy);
-        distance = lv.dist * local_dir.z - sqrt(max(0.0f, square(radius) - perp_sq));
-      }
-      float sample_value = ray_visibility(
-          P, Ng, L, distance, sun, fract(scramble.z + float(j) * 0.618034f));
+      float sample_value = query.emitter(lamp, sun, P, Ng, lv, u,
+                                         fract(scramble.z + float(j) * 0.618034f), false).x;
       if (sample_value < 0.0f) {
         return -1.0f;
       }
@@ -298,24 +551,149 @@ struct RayLightIterator {
     if (inner.constants.light_closure_eval_count_reflect > 0) [[static_branch]] {
       light::VisibleLightIterator it;
       it.init(light_data, ctx.texel, vPz, uint(ctx.receiver_light_set));
-      while (it.next(light_data)) {
-        LightData emitter = light_data.light_buf[it.index_get()];
-        const bool sun = it.is_directional();
+      /* Streaming RIS over the discrete list. Each eligible lamp appears once.
+       * A fresh random threshold per item selects one with probability t / sum(t).
+       * The existing LTC integral already accounts for the emitter area. */
+      float total = 0.0f;
+      float selected_weight = 0.0f;
+      uint selected = 0u;
+      uint state = 0u;
+      uint4 spatial = uint4(0u);
+      if (hwrt_native_di == 4) {
+        spatial = texelFetch(di_result_tx, int2(ctx.texel), 0);
+        const LightCullingData &c = light_data.light_cull_buf;
+        int bin = clamp(light::culling_z_to_zbin(c.zbin_scale, c.zbin_bias, vPz),
+                        0, CULLING_ZBIN_COUNT - 1);
+        if (light_data.light_zbin_buf[bin] != spatial.z || spatial.x >= c.visible_count ||
+            spatial.x >= c.local_lights_len) {
+          spatial.y = 0u;
+        }
+        if (spatial.y != 0u && c.local_lights_len <= 32u) {
+          it.restrict_first_word(spatial.w | (1u << (spatial.x & 31u)));
+        }
+      }
+      if (hwrt_native_di == 5) {
+        uint4 contribution = texelFetch(di_result_tx, int2(ctx.texel), 0);
+        const LightCullingData &c = light_data.light_cull_buf;
+        int bin = clamp(light::culling_z_to_zbin(c.zbin_scale, c.zbin_bias, vPz),
+                        0, CULLING_ZBIN_COUNT - 1);
+        if (contribution.w != 0u && c.di_exact_offset != 0u &&
+            contribution.w - 1u == light_data.light_zbin_buf[bin])
+        {
+          it.restrict_exact(c.di_exact_offset);
+          ctx.di_valid = true;
+          for (uint i = 0u; i < 3u; i++) [[unroll]] {
+            if (inner.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
+              float3 radiance = rgb9e5_decode(contribution[i]);
+              ctx.stack.cl[i].light_shadowed += radiance;
+              if (ctx.stack.cl[i].type == LIGHT_DIFFUSE) {
+                ctx.di_lit += radiance;
+              }
+            }
+          }
+        }
+      }
+      /* Empty or mismatched reservoirs take the full-light fallback. */
+      bool resample = hwrt_native_di > 0 && hwrt_native_di < 4;
+      if (resample) {
+        /* Do not couple the reservoir draw to area-shadow jitter. */
+        float seed = hwrt_di_seed;
+        state = uint(ctx.texel.x) * 2654435761u ^ uint(ctx.texel.y) * 2246822519u ^
+                floatBitsToUint(seed);
+      }
+      /* Use the same evaluator and ray query for retained lights and the winner. */
+      for (uint step = 0u; step <= light_data.light_cull_buf.items_count; step++) {
+        bool finish = !it.next(light_data);
+        if (finish && selected_weight <= 0.0f) {
+          break;
+        }
+        LightData emitter = light_data.light_buf[finish ? selected : uint(it.index_get())];
+        const bool sun = !finish && it.is_directional();
+        if (finish) {
+          emitter.color *= total / selected_weight;
+        }
         float visibility = -1.0f;
         if ((emitter.flags & LIGHT_HWRT_SHADOW) != 0 &&
             light::light_linking_affects_receiver(emitter.light_set_membership, ctx.receiver_light_set))
         {
-          visibility = visibility_at(emitter, sun, ctx.P, ctx.Ng, ctx.texel);
+          if (!finish && spatial.y != 0u && !sun && di_local(emitter)) {
+            if (uint(it.index_get()) != spatial.x) {
+              continue;
+            }
+            emitter.color *= uintBitsToFloat(spatial.y);
+          }
+          if (!finish && resample && !sun && all(greaterThanEqual(emitter.color, float3(0.0f)))) {
+            LightVector lv = LightVector::get(emitter, false, ctx.P);
+            float attenuation = light_attenuation_surface(emitter, false, lv);
+            if (attenuation < LIGHT_ATTENUATION_THRESHOLD) {
+              continue;
+            }
+            /* Shared proposal for all reflective closures. Do not drop lights on the
+             * basis of diffuse albedo, or glossy-only lobes would lose support. */
+            /* point_power includes flux independently of the LTC shape integral.
+             * Keep signed or numerically unsafe emitters in the exact path. */
+            float power = reduce_max(emitter.color) * emitter.point_power;
+            float t = hwrt_native_di == 1 ? 1.0f : hwrt_native_di == 2 ? power :
+                      power * attenuation / max(0.01f, square(lv.dist));
+            if (!(power >= 0.0f && t >= 0.0f && t <= 1.0e20f)) {
+              visibility = visibility_at(emitter, false, ctx.P, ctx.Ng, ctx.texel, true);
+              ctx.light_eval_single(inner, emitter, false, visibility);
+              continue;
+            }
+            t = max(t, 1.0e-8f);
+            total += t;
+            float xi = di_random(state);
+            if (xi * total < t) {
+              selected = it.index_get();
+              selected_weight = t;
+            }
+            continue;
+          }
+          visibility = visibility_at(emitter, sun, ctx.P, ctx.Ng, ctx.texel, true);
         }
         ctx.light_eval_single(inner, emitter, sun, visibility);
+        if (finish) {
+          break;
+        }
       }
     }
+  }
+
+  void eval_deferred_reflection(light::EvalCtx<false> &ctx, float vPz, bool /*shadowed_only*/)
+  {
+    /* Hardware visibility and reservoir metadata always use the complete evaluator. */
+    ctx.shadowed_only = false;
+    eval_reflection(ctx, vPz);
   }
 
   void eval_transmission(light::EvalCtx<true> &ctx, float vPz)
   {
     if (inner.constants.light_closure_eval_count_transmit > 0) [[static_branch]] {
-      light::foreach_visible(light_data, ctx.texel, vPz, ctx, inner);
+      if (!u_transmit) {
+        light::foreach_visible(light_data, ctx.texel, vPz, 0u, ctx, inner);
+        return;
+      }
+      light::VisibleLightIterator it;
+      it.init(light_data, ctx.texel, vPz, uint(ctx.receiver_light_set));
+      while (it.next(light_data)) {
+        LightData lamp = light_data.light_buf[it.index_get()];
+        bool sun = it.is_directional();
+        float visibility = -1.0f;
+        if ((lamp.flags & LIGHT_HWRT_SHADOW) != 0 &&
+            light::light_linking_affects_receiver(lamp.light_set_membership, ctx.receiver_light_set)) {
+          LightVector lv = LightVector::get(lamp, sun, ctx.P);
+          float3 P = ctx.P;
+          if (dot(ctx.Ng, lv.L) < 0.0f) {
+            float step_length = max(0.0f, ctx.thickness.value());
+            if (!sun) {
+              step_length = min(step_length, max(0.0f, lv.dist - 0.0001f));
+            }
+            P += lv.L * step_length;
+          }
+          visibility = visibility_at(lamp, sun, P, ctx.Ng, ctx.texel, false);
+        }
+        ctx.light_eval_single(inner, lamp, sun, visibility);
+      }
     }
   }
 };
@@ -349,13 +727,15 @@ void light_eval_impl(LightEval &srt,
 
   const ViewMatrices view = views.get(0);
 
-  const float3 P = view.point_screen_to_world(float3(v_out.screen_uv, depth));
+  const float3 P = gbuffer::receiver_world(view, reader.gbuf_header_tx, texel, v_out.screen_uv, depth);
   const float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
   const float3 V = view.world_incident_vector(P);
   const float vPz = dot(view.forward(), P) - dot(view.forward(), view.position());
 
   light::EvalCtx<false> ctx;
   ctx.has_soft_shadow = false;
+  ctx.di_valid = false;
+  ctx.di_lit = float3(0.0f);
   /* Unroll light stack array assignments to avoid non-constant indexing. */
   for (uint i = 0u; i < 3; i++) [[unroll]] {
     if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
@@ -384,7 +764,9 @@ void light_eval_impl(LightEval &srt,
 
   /* TODO(fclem): If transmission (no SSS) is present, we could reduce LIGHT_CLOSURE_EVAL_COUNT
    * by 1 for this evaluation and skip evaluating the transmission closure twice. */
-  lights.eval_reflection(ctx, vPz);
+  const bool shadowed_only = !srt.use_transmission && srt.render_pass_shadow_id == -1 &&
+                             imageSize(srt.direct_radiance_imgs).z <= 3;
+  lights.eval_deferred_reflection(ctx, vPz, shadowed_only);
 
   if (srt.use_transmission) {
     light::EvalCtx<true> ctx_tr = light::init_from_reflect_ctx(ctx);
@@ -415,7 +797,24 @@ void light_eval_impl(LightEval &srt,
   /* An extended direct-light array reserves layers 3..5 for diffuse visibility,
    * unoccluded irradiance and normal/bin metadata. Never filter material color
    * or the other closures. Per-channel ratios preserve colored illumination. */
-  if (imageSize(srt.direct_radiance_imgs).z > 3 && !srt.use_transmission && ctx.has_soft_shadow) {
+  /* Five layers identify the disjoint local DI layout. An excluded/occluded
+   * winner is a real zero sample. An invalid reservoir leaves metadata clear. */
+  if (imageSize(srt.direct_radiance_imgs).z == 5 && !srt.use_transmission && ctx.di_valid) {
+    uint3 bins = gbuf.header.bin_index_per_layer();
+    uint count = 0u;
+    uint owner = 0u;
+    for (uint i = 0u; i < 3u; i++) [[unroll]] {
+      if (i < closure_count && gbuf.layer[i].type == CLOSURE_BSDF_DIFFUSE_ID) {
+        count++;
+        owner = bins[i];
+      }
+    }
+    if (count == 1u) {
+      imageStore(srt.direct_radiance_imgs, int3(texel, 3), uint4(rgb9e5_encode(ctx.di_lit)));
+      imageStore(srt.direct_radiance_imgs, int3(texel, 4), uint4(owner + 1u));
+    }
+  }
+  if (imageSize(srt.direct_radiance_imgs).z == 6 && !srt.use_transmission && ctx.has_soft_shadow) {
     uint3 bins = gbuf.header.bin_index_per_layer();
     for (uint i = 0u; i < 3; i++) [[unroll]] {
       if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
@@ -552,6 +951,16 @@ void hwrt_light_eval_frag([[resource_table]] LightEval &srt,
                      [[frag_coord]] const float4 frag_co,
                      [[in]] const VertOut v_out)
 {
+  /* A stencil test masks stores, but other lanes of the fragment quad can
+   * still execute. Never send a padding pixel or another closure variant's
+   * receiver through rayQuery. Mirror deferred_tile_classify's exact count. */
+  const int2 pixel = int2(frag_co.xy);
+  if (!in_texture_range(pixel, reader.gbuf_header_tx) ||
+      int(reader.read_header(pixel).closure_len()) !=
+          lights.inner.constants.light_closure_eval_count_reflect)
+  {
+    return;
+  }
   light_eval_impl(srt, lights, views, infos, uni, lightprobes, hiz, util_tx, reader,
                   render_passes, frag_co, v_out);
 }
@@ -621,7 +1030,7 @@ void sphere_eval_frag([[resource_table]] LightEvalIterator &lights,
 
   const ViewMatrices view = views.get(0);
 
-  float3 P = view.point_screen_to_world(float3(v_out.screen_uv, depth));
+  float3 P = gbuffer::receiver_world(view, reader.gbuf_header_tx, texel, v_out.screen_uv, depth);
   float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
   float3 V = view.world_incident_vector(P);
   float vPz = dot(view.forward(), P) - dot(view.forward(), view.position());
@@ -796,7 +1205,7 @@ void planar_eval_frag([[resource_table]] PlanarProbeEval & /*srt*/,
 
   const ViewMatrices view = views.get(0);
 
-  float3 P = view.point_screen_to_world(float3(v_out.screen_uv, depth));
+  float3 P = gbuffer::receiver_world(view, reader.gbuf_header_tx, texel, v_out.screen_uv, depth);
   float3 Ng = gbuf.header.geometry_normal(gbuf.surface_N());
   float3 V = view.world_incident_vector(P);
   float vPz = dot(view.forward(), P) - dot(view.forward(), view.position());

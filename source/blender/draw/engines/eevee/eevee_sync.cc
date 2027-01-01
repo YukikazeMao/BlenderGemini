@@ -10,11 +10,13 @@
 
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
+#include "BLI_path_utils.hh"
 #include "DNA_curves_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_particle_types.h"
 #include "DNA_pointcloud_types.h"
 #include "DNA_volume_types.h"
+#include "GPU_context.hh"
 
 #include "draw_cache.hh"
 #include "draw_common.hh"
@@ -145,6 +147,8 @@ void SyncModule::sync_alpha_blended_passes(const ObjectHandle &ob_handle,
   }
 }
 
+void shadow_clusters_add(ShadowModule &owner, const ObjectHandle &ob);
+
 void SyncModule::sync_common(const ObjectHandle &ob_handle,
                              Span<Material *> materials,
                              Span<GPUMaterial *> gpu_materials)
@@ -156,6 +160,7 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
   bool has_time_dependent_shadows = false;
   bool has_shadow_offset = false;
   float inflate_bounds = 0.0f;
+  bool displaced = false;
 
   for (const Material *material : materials) {
     has_volume |= material->has_volume;
@@ -168,6 +173,7 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
 
     const bool has_displacement = GPU_material_has_displacement_output(gpu_material) &&
                                   (bl_material->displacement_method != MA_DISPLACEMENT_BUMP);
+    displaced |= has_displacement;
     const bool has_time_node = GPU_material_flag_get(gpu_material, GPU_MATFLAG_SCENE_TIME);
     const bool mat_has_shadow_offset = GPU_material_flag_get(gpu_material,
                                                              GPU_MATFLAG_SHADOW_OFFSET);
@@ -208,8 +214,8 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
   inst_.lights.sync_receiver_object(ob_handle);
   if (ob_handle.object->type == OB_MESH) {
     inst_.outline.sync_object(ob_handle.object, ob_handle.res_handle);
-    if (has_sss_material || has_rt_thickness_material) {
-      inst_.rt_thickness.sync_mesh_object(ob_handle, has_rt_thickness_material);
+    if (inst_.rt_thickness && (has_sss_material || has_rt_thickness_material)) {
+      inst_.rt_thickness->sync_mesh_object(ob_handle, has_rt_thickness_material);
     }
   }
   inst_.portals.sync_object(ob_handle, materials);
@@ -222,6 +228,15 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
 
   if (has_volume) {
     inst_.volume.object_sync(ob_handle);
+  }
+
+  /* The CPU mesh only bounds the actual caster when the shader cannot
+   * move its vertices. All other objects retain the native full-box path. */
+  if (inst_.is_viewport() && !inst_.is_image_render && !inst_.is_hwrt_engine &&
+      !inst_.is_baking() && !displaced && !has_shadow_offset && !has_time_dependent_shadows &&
+      GPU_backend_get_type() == GPU_BACKEND_VULKAN && !BLI_getenv("EEVEE_FULL_CASTER_BOUNDS"))
+  {
+    shadow_clusters_add(inst_.shadows, ob_handle);
   }
 
   if (inflate_bounds != 0.0f) {
@@ -421,11 +436,13 @@ void SyncModule::sync_pointcloud(const ObjectRef &ob_ref)
     drawcall_add(pass);
   });
 
+  sync_common(ob_handle, {&material}, {material.shading.gpumat});
   if (inst_.is_hwrt_engine && material.has_surface) {
     inst_.hwrt_raster_geometry = true;
-    inst_.hwrt_map_casters |= (ob_handle.object->visibility_flag & OB_HIDE_SHADOW) == 0;
+    if ((ob_handle.object->visibility_flag & OB_HIDE_SHADOW) == 0) {
+      inst_.hwrt_map_casters |= !inst_.rt_scene.sync_shadow_proxy(ob_handle, nullptr, material_slot);
+    }
   }
-  sync_common(ob_handle, {&material}, {material.shading.gpumat});
 }
 
 /** \} */
@@ -556,11 +573,13 @@ void SyncModule::sync_curves(const ObjectRef &ob_ref, HairParticleInfo const *ha
     drawcall_add(pass);
   });
 
+  sync_common(ob_handle, {&material}, {material.shading.gpumat});
   if (inst_.is_hwrt_engine && material.has_surface) {
     inst_.hwrt_raster_geometry = true;
-    inst_.hwrt_map_casters |= (ob_handle.object->visibility_flag & OB_HIDE_SHADOW) == 0;
+    if ((ob_handle.object->visibility_flag & OB_HIDE_SHADOW) == 0) {
+      inst_.hwrt_map_casters |= !inst_.rt_scene.sync_shadow_proxy(ob_handle, hair_particle, mat_nr);
+    }
   }
-  sync_common(ob_handle, {&material}, {material.shading.gpumat});
 }
 
 /** \} */

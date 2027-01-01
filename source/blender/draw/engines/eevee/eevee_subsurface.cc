@@ -7,9 +7,13 @@
  */
 
 #include <algorithm>
+#include <cstdio>
+
+#include "BLI_path_utils.hh"
 
 #include "eevee_instance.hh"
 #include "eevee_subsurface.hh"
+#include "../eevee_hwrt/hwrt_options.hh"
 
 namespace blender::eevee {
 
@@ -28,7 +32,28 @@ void SubsurfaceModule::end_sync()
   /* Process direct / indirect radiance separately for correct light-path intensity. */
   /* Note that we do not branch on clamp.surface_indirect since it is applied on the spherical
    * harmonics or rays before SSS evaluation. */
-  use_split_radiance_ = inst_.uniform_data.data.clamp.direct_scale != 1.0f ||
+  gpu::Shader *rt_shader = nullptr;
+  if (inst_.is_hwrt_engine && inst_.raytracing.use_raytracing() &&
+      inst_.lights.has_receiver_tokens() && inst_.rt_scene.subsurface_ready() &&
+      !BLI_getenv("BLENDER_HWRT_SSS_SCREEN"))
+  {
+    rt_shader = inst_.shaders.static_shader_get(HWRT_SUBSURFACE);
+  }
+  /* Only reduce the tangent disk during actual interaction. The chord,
+   * per-channel diffusion and hidden-side lighting remain active. */
+  const bool moving = inst_.is_viewport() && !inst_.is_viewport_image_render &&
+                      (inst_.is_navigating || inst_.is_transforming || inst_.is_playback);
+  if (rt_shader && moving && hwrt::Options::flag("BLENDER_HWRT_INTERACTIVE_SSS", false)) {
+    data_.sample_len = 8;
+  }
+  if (inst_.is_hwrt_engine && BLI_getenv("BLENDER_EEVEE_RT_STATS")) {
+    std::fprintf(stderr, "EEVEE_RT_SSS route=%s taps=%d lights=%d legacy=%d directory=%d shadow_complete=%d\n",
+                 rt_shader ? "TLAS" : "screen", int(data_.sample_len),
+                 inst_.rt_scene.light_count(), int(bool(inst_.rt_thickness)),
+                 int(inst_.rt_scene.subsurface_ready()),
+                 int(inst_.rt_scene.shadow_coverage_complete()));
+  }
+  use_split_radiance_ = rt_shader != nullptr || inst_.uniform_data.data.clamp.direct_scale != 1.0f ||
                         inst_.uniform_data.data.clamp.indirect_scale != 1.0f ||
                         inst_.settings().clamp_surface_direct != 0.0f;
 
@@ -60,14 +85,29 @@ void SubsurfaceModule::end_sync()
                                GPU_SAMPLER_CUSTOM_COMPARE,
                                GPU_SAMPLER_STATE_TYPE_PARAMETERS};
 
-    gpu::Shader *sh = inst_.shaders.static_shader_get(SUBSURFACE_CONVOLVE);
+    gpu::Shader *sh = rt_shader ? rt_shader : inst_.shaders.static_shader_get(SUBSURFACE_CONVOLVE);
 
     PassSimple &pass = convolve_ps_;
     pass.init();
     pass.state_set(DRW_STATE_NO_DRAW);
-    pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
+    if (!rt_shader) {
+      pass.specialize_constant(sh, "use_split_radiance", use_split_radiance_);
+    }
     pass.shader_set(sh);
-    pass.bind_resources(inst_.uniform_data);
+    if (rt_shader) {
+      inst_.rt_scene.bind_resources(pass);
+      pass.bind_ubo("sss_sun", &inst_.world.sunlight);
+      pass.push_constant("sss_lights", inst_.rt_scene.light_count());
+      pass.push_constant("sss_adaptive",
+                         moving && hwrt::Options::flag("BLENDER_HWRT_SSS_ADAPTIVE", true));
+      pass.push_constant("sss_boundary", hwrt::Options::flag("BLENDER_HWRT_SSS_BOUNDARY", true));
+      pass.push_constant("sss_chord", hwrt::Options::flag("BLENDER_HWRT_SSS_CHORD", true));
+      pass.push_constant("sss_world", inst_.world.sun_threshold() > 0.0f &&
+                                          !inst_.world.has_volume_absorption());
+    }
+    else {
+      pass.bind_resources(inst_.uniform_data);
+    }
     pass.bind_ubo(SUBSURFACE_BUF_SLOT, data_);
     pass.bind_resources(inst_.gbuffer);
     pass.bind_texture("radiance_tx", &radiance_tx_, sampler);
@@ -113,6 +153,9 @@ void SubsurfaceModule::render(gpu::Texture *direct_diffuse_light_tx,
   convolve_dispatch_buf_.clear_to_zero();
 
   inst_.manager->submit(setup_ps_, view);
+  if (inst_.is_hwrt_engine) {
+    inst_.film.raster_clock("sss_setup");
+  }
   inst_.manager->submit(convolve_ps_, view);
 
   object_id_tx_.release();

@@ -119,13 +119,31 @@ class Instance : public DrawEngine {
  public:
   /** Selected by the owning draw engine, never by an animated, evaluated Scene ID. */
   const bool is_hwrt_engine;
+  /* Borrowed only until render_frame returns. No camera, signal, frame
+   * history or borrowed images survive retirement in the engine cache. */
+  std::shared_ptr<void> *film_nrd = nullptr;
+  /* Submission receipt for production frames. No GPU readback or extra
+   * fence. Per-projection masks keep duplicate layers from masking gaps. */
+  struct RTOutputRecord {
+    bool enabled = false;
+    uint32_t bit = 0, quality = 0, diffuse = 0, specular = 0;
+    uint32_t diffuse_reset = 0, specular_reset = 0;
+    int projections = 0, gi = 0, directions = 0;
+    int sdk[3] = {}, failed = 0;
+  } rt_output;
+  draw::StorageBuffer<uint4, true> invalid_light_buf{"EEVEE.InvalidLight"};
+  bool track_invalid_light = false;
+  bool retry_invalid_light = false;
+  bool light_retry = false;
   /** Updated by surface synchronization, before lights are assigned shadow routes.
    * Curves, hair and point clouds have raster draws but no mesh BLAS. */
   bool hwrt_raster_geometry = false;
   bool hwrt_map_casters = false;
   const SceneEEVEE &settings() const;
   bool wants_hwrt_shadows() const;
+  bool full_gi_environment() const;
   bool wants_hwrt_gi() const;
+  bool use_rt_reconstruction() const;
 
   ShaderModule &shaders;
   SyncModule sync;
@@ -143,7 +161,7 @@ class Instance : public DrawEngine {
   {
     return ddgi && ddgi->is_active();
   }
-  RTThicknessModule rt_thickness;
+  std::unique_ptr<RTThicknessModule> rt_thickness;
   VBAOModule vbao;
   OutlineModule outline;
   RayTraceModule raytracing;
@@ -221,6 +239,9 @@ class Instance : public DrawEngine {
 
   /** For limiting number of submitted samples in flight on the GPU. */
   gpu::WorkInFlightPtr samples_in_flight;
+  int rt_in_flight = 0;
+  uint64_t rt_ticket = 0;
+  const char *rt_render_view = nullptr;
 
   /** Debug mode from debug value. */
   eDebugMode debug_mode = eDebugMode::DEBUG_NONE;
@@ -238,7 +259,7 @@ class Instance : public DrawEngine {
         ambient_occlusion(*this, uniform_data.data.ao),
         rt_scene(*this),
         ddgi(hwrt ? nullptr : std::make_unique<DDGIModule>(*this)),
-        rt_thickness(*this),
+        rt_thickness(hwrt ? nullptr : std::make_unique<RTThicknessModule>(*this)),
         vbao(*this),
         outline(*this),
         raytracing(*this, uniform_data.raytrace),
@@ -266,7 +287,7 @@ class Instance : public DrawEngine {
 
   StringRefNull name_get() final
   {
-    return is_hwrt_engine ? "EEVEE HWRT" : "EEVEE";
+    return is_hwrt_engine ? "EEVEE_RT" : "EEVEE";
   }
 
   bool uses_render_border() const final

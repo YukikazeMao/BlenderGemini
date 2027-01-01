@@ -75,6 +75,9 @@ class SphereProbeModule {
    *
    * NOTE: TextureFromPool doesn't support cube-maps.
    */
+  bool full_environment_ = false;
+  uint64_t hwrt_capture_ = 0;
+  Texture hwrt_world_ = {"HWRT.RawDiffuseWorld"};
   Texture cubemap_tx_ = {"Probe.Cubemap"};
   /** Index of the probe being updated. */
   int probe_index_ = 0;
@@ -126,6 +129,16 @@ class SphereProbeModule {
   void end_sync();
 
   void viewport_draw(View &view, gpu::FrameBuffer *view_fb);
+
+  uint64_t hwrt_capture() const { return full_environment_ ? hwrt_capture_ : 0; }
+
+  template<typename PassType> void bind_hwrt_world(PassType &pass)
+  {
+    if (!hwrt_world_.is_valid()) {
+      hwrt_world_.ensure_cube(gpu::TextureFormat::SFLOAT_32_32_32_32, 1, GPU_TEXTURE_USAGE_SHADER_READ);
+    }
+    pass.bind_texture("hit_environment_tx", &hwrt_world_);
+  }
 
   template<typename PassType> void bind_resources(PassType &pass)
   {

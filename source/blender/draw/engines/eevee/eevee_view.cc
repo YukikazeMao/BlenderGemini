@@ -22,7 +22,9 @@
 #include "GPU_debug.hh"
 
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
 
+#include "BLI_path_utils.hh"
 #include "eevee_view.hh"
 
 namespace blender::eevee {
@@ -91,8 +93,12 @@ void ShadingView::render()
   GPU_debug_group_begin(name_);
 
   /* Needs to be before anything else because it query its own gbuffer. */
-  inst_.portals.set_view(render_view_, extent_);
-  inst_.planar_probes.set_view(render_view_, extent_);
+  /* Both auxiliary views release the shared G-buffer even when their
+   * object list is empty. Grouping requires both lists to be empty. */
+  if (!inst_.film.raster_repeat()) {
+    inst_.portals.set_view(render_view_, extent_);
+    inst_.planar_probes.set_view(render_view_, extent_);
+  }
 
   /* Hand off gsplat compute workload for the current view before draws. */
   DRW_gsplat_ensure_radiance(*inst_.manager, render_view_);
@@ -112,10 +118,13 @@ void ShadingView::render()
       GPU_ATTACHMENT_TEXTURE(rbufs.vector_tx));
 
   GBuffer &gbuf = inst_.gbuffer;
-  gbuf.acquire(extent_,
-               inst_.pipelines.deferred.header_layer_count(),
-               inst_.pipelines.deferred.closure_layer_count(),
-               inst_.pipelines.deferred.normal_layer_count());
+  if (!inst_.film.raster_repeat()) {
+    gbuf.acquire(extent_,
+                 /* HWRT stores signed view Z after the header and object ID. */
+                 inst_.pipelines.deferred.header_layer_count() + int(inst_.is_hwrt_engine),
+                 inst_.pipelines.deferred.closure_layer_count(),
+                 inst_.pipelines.deferred.normal_layer_count());
+  }
 
   gbuffer_fb_.ensure(GPU_ATTACHMENT_TEXTURE(rbufs.depth_tx),
                      GPU_ATTACHMENT_TEXTURE(rbufs.combined_tx),
@@ -147,12 +156,16 @@ void ShadingView::render()
   inst_.pipelines.background.clear(render_view_);
 
   /* TODO(fclem): Move it after the first prepass (and hiz update) once pipeline is stabilized. */
+  offline_mark(inst_, "LightSetup");
   inst_.lights.set_view(render_view_, extent_);
 
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
 
+  offline_mark(inst_, "Volume.Prepass");
   inst_.volume.draw_prepass(main_view_);
+  inst_.film.raster_clock("setup");
 
+  const uint64_t previous_draw = rt_buffer_opaque_.reconstruction.last_draw;
   inst_.pipelines.deferred.render(main_view_,
                                   render_view_,
                                   prepass_fb_,
@@ -162,19 +175,33 @@ void ShadingView::render()
                                   rt_buffer_opaque_,
                                   rt_buffer_refract_);
 
+  offline_mark(inst_, "World");
   inst_.pipelines.background.render(render_view_, combined_fb_);
 
+  offline_mark(inst_, "Outline");
   inst_.outline.render(render_view_, extent_, rbufs.combined_tx);
 
-  inst_.rt_thickness.draw_debug(render_view_, combined_fb_, extent_);
-  inst_.gbuffer.release();
+  if (inst_.rt_thickness) {
+    inst_.rt_thickness->draw_debug(render_view_, combined_fb_, extent_);
+  }
+  if (!inst_.film.raster_hold()) {
+    inst_.gbuffer.release();
+  }
 
+  offline_mark(inst_, "Volume.Scatter");
   inst_.volume.draw_compute(main_view_, extent_);
 
+  offline_mark(inst_, "Volume.Resolve");
   inst_.volume.draw_resolve(main_view_);
 
+  offline_mark(inst_, "AO");
   inst_.ambient_occlusion.render_pass(render_view_);
 
+  if (inst_.is_hwrt_engine) {
+    inst_.film.temporal_capture(
+        render_view_, rt_buffer_opaque_, previous_draw, rbufs.combined_tx);
+  }
+  offline_mark(inst_, "Forward");
   inst_.pipelines.forward.render(
       render_view_, rbufs.depth_tx, prepass_fb_, transparent_fb_, combined_fb_, extent_);
 
@@ -190,8 +217,14 @@ void ShadingView::render()
     inst_.ddgi->draw_debug(render_view_, combined_fb_);
   }
 
+  inst_.film.raster_clock("forward");
   gpu::Texture *combined_final_tx = render_postfx(rbufs.combined_tx);
+  offline_mark(inst_, "Film.Accumulate");
   inst_.film.accumulate(jitter_view_, combined_final_tx);
+  inst_.film.raster_clock("film");
+  if (inst_.film.raster_fast() || inst_.film.raster_group_rays()) {
+    inst_.film.raster_retain(rt_buffer_opaque_);
+  }
 
   rbufs.release();
   postfx_tx_.release();
@@ -218,7 +251,9 @@ gpu::Texture *ShadingView::render_postfx(gpu::Texture *input_tx)
   gpu::Texture *output_tx = postfx_tx_;
 
   /* Swapping is done internally. Actual output is set to the next input. */
+  offline_mark(inst_, "MotionBlur");
   inst_.motion_blur.render(render_view_, &input_tx, &output_tx);
+  offline_mark(inst_, "DOF");
   inst_.depth_of_field.render(render_view_, &input_tx, &output_tx, dof_buffer_);
 
   return input_tx;
@@ -286,6 +321,20 @@ void ShadingView::update_view()
     }
   }
 
+  else if (film.film_percent() != 100) {
+    /* CameraData is defined on D + 2bD. The new jittered draw uses I + 2bR.
+     * Scale the rows of the clip transform about its center. This preserves
+     * crop translation, lens shift and asymmetric projections, including ortho. */
+    const int2 d = film.film_extent_get();
+    const int border = Film::overscan_pixels_get(inst_.camera.overscan(), d);
+    const float2 factor = film.film_scale() * float2(d + 2 * border) /
+                          float2(film.render_extent_original_get());
+    for (int column = 0; column < 4; ++column) {
+      winmat[column][0] *= factor.x;
+      winmat[column][1] *= factor.y;
+    }
+  }
+
   /* Anti-Aliasing / Super-Sampling jitter. */
   float2 jitter = inst_.film.pixel_jitter_get() / float2(extent_);
   /* Transform to NDC space. */
@@ -342,8 +391,20 @@ void CaptureView::render_world()
       }
     };
 
+    auto capture_diffuse = [&]() {
+      if (inst_.full_gi_environment()) {
+        auto &world = inst_.sphere_probes.hwrt_world_;
+        world.ensure_cube(gpu::TextureFormat::SFLOAT_32_32_32_32,
+                          update_info->cube_target_extent, GPU_TEXTURE_USAGE_SHADER_READ);
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE | GPU_BARRIER_FRAMEBUFFER);
+        GPU_texture_copy(world, inst_.sphere_probes.cubemap_tx_);
+        inst_.sphere_probes.hwrt_capture_++;
+        GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
+      }
+    };
     if (inst_.pipelines.world.use_lightpath_node()) {
       render_cubemap(RAY_TYPE_DIFFUSE);
+      capture_diffuse();
       inst_.sphere_probes.remap_to_octahedral_projection(
           update_info->atlas_coord, false, true, WORLD_SUN_DIFFUSE);
 
@@ -353,6 +414,7 @@ void CaptureView::render_world()
     }
     else {
       render_cubemap(RAY_TYPE_GLOSSY);
+      capture_diffuse();
       inst_.sphere_probes.remap_to_octahedral_projection(
           update_info->atlas_coord, true, true, WORLD_SUN_COMBINED);
     }

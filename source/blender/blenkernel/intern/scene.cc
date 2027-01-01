@@ -172,6 +172,19 @@ CurveMapping *BKE_paint_default_curve_inverted()
   return cumap;
 }
 
+/* Keep the automatic HWRT filters local to the independent raster block.
+ * Existing HWRT files retain their saved values and animation. */
+static void scene_hwrt_defaults(SceneHWRT &hwrt)
+{
+  SceneEEVEE &raster = hwrt.raster;
+  raster.ray_tracing_method = RAYTRACE_EEVEE_METHOD_HARDWARE;
+  raster.shadow_filter_flags = SCE_EEVEE_SHADOW_POISSON | SCE_EEVEE_SHADOW_BILATERAL |
+                               SCE_EEVEE_SHADOW_TEMPORAL | SCE_EEVEE_SHADOW_ATROUS;
+  raster.ray_tracing_options.flag |= RAYTRACE_EEVEE_HWRT_COMPACT | RAYTRACE_EEVEE_HWRT_FILTER |
+                                     RAYTRACE_EEVEE_HWRT_TEXTURES |
+                                     RAYTRACE_EEVEE_HWRT_SHARED_IRRADIANCE;
+}
+
 static void scene_init_data(ID *id)
 {
   Scene *scene = id_cast<Scene *>(id);
@@ -180,7 +193,7 @@ static void scene_init_data(ID *id)
   CurveMapping *mblur_shutter_curve;
 
   INIT_DEFAULT_STRUCT_AFTER(scene, id);
-  scene->hwrt.raster.ray_tracing_method = RAYTRACE_EEVEE_METHOD_HARDWARE;
+  scene_hwrt_defaults(scene->hwrt);
 
   STRNCPY(scene->r.bake.filepath, U.renderdir);
 
@@ -1378,7 +1391,7 @@ static void scene_blend_read_data(BlendDataReader *reader, ID *id)
   if (sce->hwrt.schema == 0) {
     const SceneHWRT defaults{};
     sce->hwrt = dna::shallow_copy(defaults);
-    sce->hwrt.raster.ray_tracing_method = RAYTRACE_EEVEE_METHOD_HARDWARE;
+    scene_hwrt_defaults(sce->hwrt);
   }
 
   sce->depsgraph_hash = nullptr;

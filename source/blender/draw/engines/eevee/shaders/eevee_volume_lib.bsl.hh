@@ -25,9 +25,27 @@ struct UnifiedVolumeProperties {
 
 /* Per froxel jitter to break slices and flickering.
  * Wrapped so that changing it is easier. */
-float volume_froxel_jitter(int2 froxel, float offset)
+bool volume_use_stratified_sampling(const eevee::Uniform &uni)
 {
-  return random::interleaved_gradient(float2(froxel), 0.0f, offset);
+  /* Retain the independent RT engine and coarse-grid sampling policy. */
+  return uni.uniform_buf.volumes.tile_size <= 2 &&
+         (uni.uniform_buf.volumes.validate_history & 1) == 0;
+}
+
+float volume_froxel_jitter(const eevee::Uniform &uni, int2 froxel, float offset)
+{
+  if (!volume_use_stratified_sampling(uni)) {
+    return random::interleaved_gradient(float2(froxel), 0.0f, offset);
+  }
+  /* Stratify depth in each 2x2 block. A single interleaved gradient across
+   * the image produces coherent diagonal contours in bright light shafts.
+   * The same phase must be used for occupancy, shading and shadow requests. */
+  int2 block = froxel / 2;
+  uint seed = random::detail::pcg(uint(block.x) + uint(block.y) * 65537u);
+  uint lane = uint((froxel.x & 1) * 2 + ((froxel.x ^ froxel.y) & 1));
+  uint stratum = (lane ^ seed) & 3u;
+  float subcell = float((seed >> 2u) & 65535u) * (1.0f / 65536.0f);
+  return fract((float(stratum) + subcell) * 0.25f + offset);
 }
 
 /* Volume froxel texture normalized linear Z to view space Z.
@@ -262,6 +280,26 @@ struct UnifiedVolumeData {
     VolumeResolveSample volume;
     volume.scattering = texture(volume_scattering_tx, coord).rgb;
     volume.transmittance = texture(volume_transmittance_tx, coord).rgb;
+
+    /* Suppress residual depth jitter in fine volume grids. All taps use
+     * the receiver's volume depth, never neighbouring surface colors.
+     * Reject strong lighting discontinuities and leave empty rays alone. */
+    if (volume_use_stratified_sampling(uniforms) && reduce_max(volume.scattering) > 0.0f) {
+      float2 step_uv = uniforms.uniform_buf.volumes.inv_tex_size.xy * 0.75f;
+      float3 center = volume.scattering;
+      float3 sum = center;
+      float weight = 1.0f;
+      for (int i = 0; i < 4; i++) {
+        float2 side = float2((i & 1) == 0 ? -1.0f : 1.0f, (i & 2) == 0 ? -1.0f : 1.0f);
+        float3 tap =
+            textureLod(volume_scattering_tx, coord + float3(side * step_uv, 0.0f), 0.0f).rgb;
+        float contrast = reduce_max(abs(tap - center)) / max(reduce_max(tap + center), 1e-8f);
+        float w = 1.0f - smoothstep(0.15f, 0.50f, contrast);
+        sum += tap * w;
+        weight += w;
+      }
+      volume.scattering = sum / weight;
+    }
     return volume;
   }
 };

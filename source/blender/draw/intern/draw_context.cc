@@ -112,11 +112,15 @@
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_query.hh"
 
+#include "BLI_path_utils.hh"
 #include "BLI_time.hh"
 
 #include "DRW_select_buffer.hh"
 
 namespace blender {
+namespace draw {
+void DRW_mesh_batch_stream_surfaces(Span<Object *> objects, const Scene &scene, TaskGraph &graph);
+}
 
 thread_local DRWContext *DRWContext::g_context = nullptr;
 
@@ -1185,7 +1189,8 @@ void DRW_cache_free_old_batches(Main *bmain)
 
 static void drw_engines_cache_populate(draw::ObjectRef &ref,
                                        DupliCacheManager &dupli_cache,
-                                       ExtractionGraph &extraction)
+                                       ExtractionGraph &extraction,
+                                       Vector<Object *> *surface_jobs = nullptr)
 {
   if (ref.is_dupli() == false) {
     draw::drw_batch_cache_validate(ref.object);
@@ -1201,7 +1206,12 @@ static void drw_engines_cache_populate(draw::ObjectRef &ref,
   /* TODO: in the future it would be nice to generate once for all viewports.
    * But we need threaded DRW manager first. */
   if (ref.is_dupli() == false) {
-    draw::drw_batch_cache_generate_requested(ref.object, *extraction.graph);
+    if (surface_jobs && ref.object->type == OB_MESH && ref.object->mode == OB_MODE_OBJECT) {
+      surface_jobs->append(ref.object);
+    }
+    else {
+      draw::drw_batch_cache_generate_requested(ref.object, *extraction.graph);
+    }
   }
   /* Batch generation for duplis happens after iter_callback. */
 }
@@ -1841,9 +1851,22 @@ static void drw_draw_render_loop_3d(DRWContext &draw_ctx, RenderEngineType *engi
   draw_ctx.engines_init_and_sync([&](DupliCacheManager &duplis, ExtractionGraph &extraction) {
     /* Only iterate over objects for internal engines or when overlays are enabled */
     if (do_populate_loop) {
+      /* Object-mode rendered views can prepare independent evaluated meshes in
+       * parallel after collecting material attributes. Submit the remaining
+       * extraction requests on the draw thread. */
+      const bool prepare = engine_type == &DRW_engine_viewport_eevee_type &&
+                           draw_ctx.v3d && draw_ctx.v3d->shading.type == OB_RENDER &&
+                           !draw_ctx.is_image_render() && !draw_ctx.object_edit &&
+                           draw_ctx.object_mode == OB_MODE_OBJECT &&
+                           GPU_backend_get_type() == GPU_BACKEND_VULKAN &&
+                           !BLI_getenv("EEVEE_SERIAL_VIEW_MESH");
+      Vector<Object *> surface_jobs;
       foreach_obref_in_scene(draw_ctx, should_draw_object, [&](ObjectRef &ob_ref) {
-        drw_engines_cache_populate(ob_ref, duplis, extraction);
+        drw_engines_cache_populate(ob_ref, duplis, extraction, prepare ? &surface_jobs : nullptr);
       });
+      if (!surface_jobs.is_empty()) {
+        DRW_mesh_batch_stream_surfaces(surface_jobs, *draw_ctx.scene, *extraction.graph);
+      }
     }
   });
 
@@ -2191,6 +2214,15 @@ void DRW_render_object_iter(
     should_draw_object = should_draw_object_all;
   }
 
+  const char *mode = BLI_getenv("BLENDER_EEVEE_FILM");
+  const bool parallel_surfaces = engine && (engine->flag & RE_ENGINE_ANIMATION) &&
+                                 engine->frame_cache &&
+                                 STREQ(draw_ctx.scene->r.engine, "BLENDER_EEVEE") &&
+                                 !draw_ctx.object_edit && !draw_ctx.v3d &&
+                                 ((mode && mode[0] >= '1' && mode[0] <= '6' && !mode[1]) ||
+                                  GPU_backend_get_type() == GPU_BACKEND_VULKAN) &&
+                                 !BLI_getenv("BLENDER_EEVEE_SERIAL_MESH");
+  Vector<Object *> meshes;
   draw_ctx.sync([&](DupliCacheManager &duplis, ExtractionGraph &extraction) {
     foreach_obref_in_scene(draw_ctx, should_draw_object, [&](ObjectRef &ob_ref) {
       if (ob_ref.is_dupli() == false) {
@@ -2200,11 +2232,24 @@ void DRW_render_object_iter(
         duplis.try_add(ob_ref);
       }
       callback(ob_ref, engine, depsgraph);
-      if (ob_ref.is_dupli() == false) {
-        draw::drw_batch_cache_generate_requested(ob_ref.object, *extraction.graph);
+      if (!ob_ref.is_dupli()) {
+        if (parallel_surfaces && ob_ref.object->type == OB_MESH &&
+            ob_ref.object->mode == OB_MODE_OBJECT)
+        {
+          meshes.append(ob_ref.object);
+        }
+        else {
+          draw::drw_batch_cache_generate_requested(ob_ref.object, *extraction.graph);
+        }
       }
       /* Batch generation for duplis happens after iter_callback. */
     });
+    if (!meshes.is_empty()) {
+      DRW_mesh_batch_prepare_surfaces(meshes, *draw_ctx.scene);
+      for (Object *ob : meshes) {
+        draw::drw_batch_cache_generate_requested(ob, *extraction.graph);
+      }
+    }
   });
 }
 

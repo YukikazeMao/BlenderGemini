@@ -26,7 +26,9 @@ class VKTopLevelAS : public TopLevelAS {
   uint32_t max_primitive_count_;
 
   /** Backing buffer for the VkAccelerationStructure handle.  */
-  VKBuffer buffer_;
+  std::unique_ptr<VKBuffer> buffer_;
+  /** The render graph serializes reuse through the scratch buffer's R/W link. */
+  VKBuffer scratch_;
   /** Create info for building the acceleration structure using the render graph.  */
   render_graph::VKBuildAccelerationStructureNode::CreateInfo build_acceleration_structure_info_ =
       {};
@@ -44,7 +46,12 @@ class VKTopLevelAS : public TopLevelAS {
                           uint8_t mask,
                           uint32_t custom_index = 0) override;
   void update_instance(InstanceID instance_id, const float4x4 &mat, uint8_t mask) override;
+  bool set_instance_non_opaque(InstanceID instance_id) override;
   void build() override;
+  bool build_succeeded() const override
+  {
+    return !is_dirty_ && vk_acceleration_structure_ != VK_NULL_HANDLE;
+  }
   void bind(int slot) override;
 
   VkAccelerationStructureKHR vk_acceleration_structure() const
@@ -55,7 +62,7 @@ class VKTopLevelAS : public TopLevelAS {
 
   const VKResourceWithHandle<VkBuffer> &vk_buffer() const  // TODO: Rename?
   {
-    return buffer_.resource();
+    return buffer_->resource();
   }
 
   VkDeviceAddress vk_device_address() const
@@ -82,6 +89,7 @@ class VKBottomLevelAS : public BottomLevelAS {
   ~VKBottomLevelAS();
 
   void add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buffer) override;
+  bool add_aabbs(VertBuf &bounds) override;
   void build() override;
 
   VkAccelerationStructureKHR vk_acceleration_structure() const

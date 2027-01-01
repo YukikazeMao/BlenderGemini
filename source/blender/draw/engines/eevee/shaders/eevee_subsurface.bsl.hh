@@ -10,6 +10,7 @@
 #include "eevee_gbuffer_read.bsl.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_sampling_lib.bsl.hh"
+#include "eevee_rt_shading_lib.bsl.hh"
 #include "eevee_subsurface_shared.hh"
 #include "gpu_shader_codegen_lib.glsl"
 #include "gpu_shader_math_angle.bsl.hh"
@@ -286,6 +287,285 @@ void convolve_main([[resource_table]] Convolve &srt,
 }
 
 /** \} */
+
+/* Burley diffusion on actual receiver geometry. Project a tangent disk along
+ * the geometric normal and select the closest same-draw intersection to the
+ * disk plane. The G-buffer is only an irradiance cache, never the hit test. */
+struct SurfaceRT {
+  [[resource_table]] ddgi::RayTrace scene;
+  [[uniform(9)]] const LightData (&sss_sun)[2];
+  [[push_constant]] const bool sss_world;
+  [[push_constant]] const bool sss_chord;
+  [[push_constant]] const bool sss_adaptive;
+  [[push_constant]] const bool sss_boundary;
+  [[push_constant]] const int sss_lights;
+  [[storage(8, read)]] const uint (&tiles_coord_buf)[];
+  [[uniform(SUBSURFACE_BUF_SLOT)]] const SubsurfaceData &subsurface_buf;
+  [[sampler(2)]] sampler2DArray radiance_tx;
+  [[sampler(3)]] sampler2DDepth depth_tx;
+  [[sampler(4)]] usampler2D object_id_tx;
+  [[image(0, write, DEFERRED_RADIANCE_FORMAT)]] uimage2DArray out_direct_light_img;
+  [[image(1, write, RAYTRACE_RADIANCE_FORMAT)]] image2D out_indirect_light_img;
+};
+
+[[compute, local_size(SUBSURFACE_GROUP_SIZE, SUBSURFACE_GROUP_SIZE)]]
+void rt_main([[resource_table]] SurfaceRT &srt,
+             [[resource_table]] const draw::View &views,
+             [[resource_table]] const gbuffer::Reader &reader,
+             [[work_group_id]] const uint3 group_id,
+             [[local_invocation_id]] const uint3 thread_id)
+{
+  uint2 tile = unpackUvec2x16(srt.tiles_coord_buf[group_id.x]);
+  int2 p = int2(tile * uint(SUBSURFACE_GROUP_SIZE) + thread_id.xy);
+  int2 size = textureSize(srt.depth_tx, 0);
+  if (any(greaterThanEqual(p, size))) {
+    return;
+  }
+  const gbuffer::Layers g = reader.read_layers(p);
+  if (g.layer[0].type != CLOSURE_BSSRDF_BURLEY_ID) {
+    return;
+  }
+  uint receiver = reader.read_object_id(p);
+  const ClosureSubsurface cl = to_closure_subsurface(g.layer[0]);
+  float radius = reduce_max(cl.sss_radius);
+  const ViewMatrices view = views.get(0);
+  float2 uv = (float2(p) + 0.5f) / float2(size);
+  float z = reverse_z::read(texelFetch(srt.depth_tx, p, 0).r);
+  float3 P = gbuffer::receiver_world(view, reader.gbuf_header_tx, p, uv, z);
+  float pixel = 2.0f / (abs(view.winmat[0][0]) * float(size.x));
+  if (view.is_perspective()) {
+    pixel *= abs(view.depth_screen_to_view(z));
+  }
+  if (receiver == 0u || radius <= max(pixel, 1e-6f)) {
+    return;
+  }
+  float3 N = g.header.geometry_normal(reader.read_normal(p));
+  float3 T, B;
+  make_orthonormal_basis(N, T, B);
+  float spin = 2.3999632f * random::interleaved_gradient(float2(p), 0, 0.0f);
+  float2x2 rotation = from_rotation(AngleRadian{spin});
+  float3 tint = cl.color / max(1e-6f, reduce_max(cl.color));
+  float3 d = burley_setup(max(cl.sss_radius, float3(srt.subsurface_buf.min_radius * radius)), tint);
+  float3 pooled_d = float3(0.0f);
+  float pooled_w = 0.0f;
+  float3 base_d = texelFetch(srt.radiance_tx, int3(p, 0), 0).rgb;
+  float3 base_i = texelFetch(srt.radiance_tx, int3(p, 1), 0).rgb;
+  float3 sum_d = float3(0.0f), sum_i = float3(0.0f), weights = float3(0.0f);
+  /* The G-buffer identifies a draw but not a material within that draw. Find
+   * the entry in a small symmetric interval. Never extrapolate a material
+   * from the nearest neighbouring disk tap or from the back of the shell. */
+  uint entry_address = 0xffffffffu;
+  if (srt.sss_boundary) {
+    float band = max(0.6f * pixel, 3.0f * ddgi::surface_bias(P, N, 0.0f));
+    float closest = band;
+    rayQuery probe_ray;
+    rayQueryInitialize(probe_ray, srt.scene.scene_as, gpu_RayFlagsNoOpaque, 0x01u,
+                       P + N * band, 0.0f, -N, 2.0f * band);
+    while (rayQueryProceed(probe_ray)) {
+      if (rayQueryGetIntersectionType(probe_ray, false) !=
+          gpu_RayQueryCandidateIntersectionTriangle) {
+        continue;
+      }
+      uint obj = rayQueryGetIntersectionInstanceId(probe_ray, false);
+      float delta = abs(rayQueryGetIntersectionT(probe_ray, false) - band);
+      if (delta >= closest ||
+          floatBitsToUint(srt.scene.ray_coverage[2u * obj + 1u].x) != receiver) {
+        continue;
+      }
+      uint4 face = floatBitsToUint(srt.scene.ray_coverage[2u * obj]);
+      if (face.z == 0u) {
+        continue;
+      }
+      uint tri = rayQueryGetIntersectionPrimitiveIndex(probe_ray, false);
+      uint field = srt.scene.tri_normal_buf[face.x + tri].w;
+      float3 fn = ddgi::oct_decode(unpackSnorm4x8(field).zw);
+      float4x3 inv = rayQueryGetIntersectionWorldToObject(probe_ray, false);
+      fn = safe_normalize(transpose(float3x3(inv[0], inv[1], inv[2])) * fn);
+      if (dot(fn, N) < 0.12f) {
+        continue;
+      }
+      closest = delta;
+      entry_address = face.y + 3u * min(field & 65535u, face.z - 1u);
+    }
+  }
+  /* Locations are quantiles ordered by radius. During interaction subsample
+   * the whole distribution, never a prefix. Both sums use the same constant
+   * inverse inclusion probability, which cancels in the normalization. */
+  int stride = (srt.sss_adaptive && srt.subsurface_buf.sample_len >= 16 &&
+                radius < 4.0f * pixel && dot(N, view.world_incident_vector(P)) > 0.55f) ? 2 : 1;
+  int first = stride == 2 ? ((p.x ^ p.y) & 1) : 0;
+  for (int i = first; i < srt.subsurface_buf.sample_len; i += stride) {
+    float2 local = rotation * srt.subsurface_buf.samples[i].xy * radius;
+    float r = length(local);
+    float3 direct = base_d;
+    float3 indirect = base_i;
+    float jacobian = 1.0f;
+    if (r > 0.35f * pixel) {
+      float reach = max(r * 1.5f, pixel);
+      float3 O = P + T * local.x + B * local.y + N * reach;
+      rayQuery ray;
+      rayQueryInitialize(ray, srt.scene.scene_as, gpu_RayFlagsNoOpaque, 0x01u, O,
+                         0.0f, -N, 2.0f * reach);
+      float nearest = reach;
+      uint owner = 0u;
+      float3 hit_n = N;
+      float3 Q = P;
+      while (rayQueryProceed(ray)) {
+        if (rayQueryGetIntersectionType(ray, false) != gpu_RayQueryCandidateIntersectionTriangle) {
+          continue;
+        }
+        uint id = rayQueryGetIntersectionInstanceId(ray, false);
+        float t = rayQueryGetIntersectionT(ray, false);
+        if (abs(t - reach) >= nearest ||
+            floatBitsToUint(srt.scene.ray_coverage[2u * id + 1u].x) != receiver) {
+          continue;
+        }
+        uint prim = rayQueryGetIntersectionPrimitiveIndex(ray, false);
+        /* Unknown opacity stays conservative for shadow rays. Diffusion must
+         * never borrow irradiance from that slot, even on the same draw. */
+        uint4 entry = floatBitsToUint(srt.scene.ray_coverage[2u * id]);
+        if (entry.z == 0u) {
+          continue;
+        }
+        uint slot = min(srt.scene.tri_normal_buf[entry.x + prim].w & 65535u, entry.z - 1u);
+        uint address = entry.y + slot * 3u;
+        if ((srt.sss_boundary && address != entry_address) ||
+            (int(srt.scene.ray_coverage[address].w) & 1) != 0) {
+          continue;
+        }
+        if (!srt.scene.accept(id, prim, rayQueryGetIntersectionBarycentrics(ray, false),
+                              rayQueryGetIntersectionFrontFace(ray, false), false)) {
+          continue;
+        }
+        uint idx = srt.scene.instance_buf[id].x + prim;
+        float3 n = ddgi::oct_decode(unpackSnorm4x8(srt.scene.tri_normal_buf[idx].w).zw);
+        float4x3 m = rayQueryGetIntersectionWorldToObject(ray, false);
+        n = safe_normalize(transpose(float3x3(m[0], m[1], m[2])) * n);
+        if (dot(n, N) < 0.12f) {
+          continue;
+        }
+        nearest = abs(t - reach);
+        Q = O - N * t;
+        hit_n = n;
+        owner = id;
+      }
+      if (nearest >= reach) {
+        continue;
+      }
+      float spatial = distance(P, Q);
+      jacobian = r / max(spatial * max(dot(hit_n, N), 0.5f), 1e-8f);
+      r = spatial;
+      float3 ss = view.point_world_to_screen(Q);
+      int2 q = int2(floor(ss.xy * float2(size)));
+      bool cached = false;
+      if (all(greaterThanEqual(q, int2(0))) && all(lessThan(q, size)) &&
+          texelFetch(srt.object_id_tx, q, 0).r == receiver) {
+        float qz = reverse_z::read(texelFetch(srt.depth_tx, q, 0).r);
+        float3 X = view.point_screen_to_world(float3((float2(q) + 0.5f) / float2(size), qz));
+        if (abs(dot(X - Q, hit_n)) < 0.8f * pixel && distance(X, Q) < 3.0f * pixel) {
+          cached = true;
+          direct = texelFetch(srt.radiance_tx, int3(q, 0), 0).rgb;
+          indirect = texelFetch(srt.radiance_tx, int3(q, 1), 0).rgb;
+        }
+      }
+      if (!cached) {
+        /* Back of the silhouette: evaluate lights with real shadow rays. Keep
+         * the local low-frequency indirect estimate, never borrow background. */
+        direct = ddgi::eval_direct_lights_impl(srt.scene, srt.sss_lights, owner, Q,
+            hit_n, hit_n, hit_n, float3(1.0f), float4(0.0f), 1.0f, uint3(uint2(p), uint(i)), 2, true);
+        if (srt.sss_world && reduce_max(srt.sss_sun[0].color.rgb) > 0.0f) {
+          float3 L = srt.sss_sun[0].object_to_world.z_axis();
+          float b = ddgi::surface_bias(Q, hit_n, 0.0f);
+          if (dot(hit_n, L) > 0.0f &&
+              !ddgi::trace_shadow_segment(srt.scene, Q + b * hit_n, L, 1e30f, 0.25f*b, 0.5f*b, 0u)) {
+            direct += srt.sss_sun[0].color.rgb * (dot(hit_n, L) * M_1_PI);
+          }
+        }
+      }
+    }
+    float3 w = burley_eval(d, r) * (srt.subsurface_buf.samples[i].z * jacobian);
+    float common_w = dot(w, float3(1.0f / 3.0f));
+    pooled_d += direct * common_w;
+    pooled_w += common_w;
+    sum_d += direct * w;
+    sum_i += indirect * w;
+    weights += w;
+  }
+  if (reduce_min(weights) <= 1e-10f) {
+    return;
+  }
+  float3 diffuse_d = sum_d / weights;
+  if (srt.sss_chord) {
+    /* The hidden side of a silhouette is sampled by the tangent disk, but a
+     * grazing dielectric exit reflects most of this long-range contribution.
+     * Apply the normalized Schlick escape factor only to transported light. */
+    float NV = saturate(dot(N, view.world_incident_vector(P)));
+    float escape = 1.0f - pow(1.0f - NV, 5.0f);
+    /* Blend the independent diffusion profiles with their shared radial
+     * estimate where disparate channel radii become unstable at grazing angles.
+     * Each estimate integrates the incoming RGB, including colored emitters. */
+    float spread = saturate(1.0f - reduce_min(d) / max(reduce_max(d), 1e-6f));
+    float share = spread * (0.3f + 0.6f * (1.0f - NV));
+    float3 common_d = pooled_d / max(pooled_w, 1e-10f);
+    diffuse_d = mix(base_d, mix(diffuse_d, common_d, share), escape);
+
+    /* Find an actual exit, not the next object behind a thin/open surface.
+     * A chord longer than twelve diffusion lengths has negligible weight. */
+    float bias = max(pixel * 0.15f, ddgi::surface_bias(P, N, 0.0f));
+    float bound = 12.0f * reduce_max(d);
+    if (bound > 2.0f * bias && NV > 0.02f) {
+      rayQuery inside;
+      rayQueryInitialize(inside, srt.scene.scene_as, gpu_RayFlagsNoOpaque, 0x01u,
+                         P, bias, -N, bound);
+      while (rayQueryProceed(inside)) {
+        if (rayQueryGetIntersectionType(inside, false) != gpu_RayQueryCandidateIntersectionTriangle) {
+          continue;
+        }
+        uint inst = rayQueryGetIntersectionInstanceId(inside, false);
+        if (floatBitsToUint(srt.scene.ray_coverage[2u * inst + 1u].x) != receiver) {
+          continue;
+        }
+        rayQueryConfirmIntersection(inside);
+      }
+      if (rayQueryGetIntersectionType(inside, true) == gpu_RayQueryCommittedIntersectionTriangle &&
+          !rayQueryGetIntersectionFrontFace(inside, true)) {
+        uint inst = rayQueryGetIntersectionInstanceId(inside, true);
+        uint prim = rayQueryGetIntersectionPrimitiveIndex(inside, true);
+        uint4 entry = floatBitsToUint(srt.scene.ray_coverage[2u * inst]);
+        uint normal_bits = srt.scene.tri_normal_buf[entry.x + prim].w;
+        uint slot = min(normal_bits & 65535u, max(entry.z, 1u) - 1u);
+        float4 info = srt.scene.ray_coverage[entry.y + slot * 3u];
+        float3 n = ddgi::oct_decode(unpackSnorm4x8(normal_bits).zw);
+        float4x3 m = rayQueryGetIntersectionWorldToObject(inside, true);
+        n = safe_normalize(transpose(float3x3(m[0], m[1], m[2])) * n);
+        /* The closest same-draw blocker must be the exit of this material.
+         * Do not skip a mismatched layer to reach a farther exit. */
+        if ((!srt.sss_boundary || entry.y + slot * 3u == entry_address) &&
+            dot(n, -N) > 0.2f && entry.z > 0u && info.x == 1.0f && info.y < 0.0f &&
+            (int(info.w) & 9) == 0) {
+          float chord = rayQueryGetIntersectionT(inside, true);
+          float3 Q = P - N * chord;
+          float3 back = ddgi::eval_direct_lights_impl(srt.scene, srt.sss_lights, inst, Q,
+              n, n, n, float3(1.0f), float4(0.0f), 1.0f, uint3(uint2(p), 29u), 2, true);
+          float3 tail = exp(-chord / (3.0f * d));
+          float3 transmitted = 0.25f * tail * tail * tail + 0.75f * tail;
+          /* Bound by the brighter of the two estimates. The deferred cache
+           * may already include transmitted lighting from this emitter. */
+          float neutral = dot(transmitted, float3(1.0f / 3.0f));
+          transmitted = mix(transmitted, float3(neutral), spread * 0.85f);
+          float alignment = saturate(dot(n, -N));
+          float3 flux = back * transmitted * (escape * alignment);
+          diffuse_d = max(diffuse_d, flux);
+        }
+      }
+    }
+  }
+  imageStoreFast(srt.out_direct_light_img, int3(p, 0), uint4(rgb9e5_encode(diffuse_d)));
+  imageStoreFast(srt.out_indirect_light_img, p, float4(sum_i / weights, 0.0f));
+}
+
+PipelineCompute rt_convolve(rt_main);
+
 
 PipelineCompute setup(setup_main);
 PipelineCompute convolve(convolve_main);

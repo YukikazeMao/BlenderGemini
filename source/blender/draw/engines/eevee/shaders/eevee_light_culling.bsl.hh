@@ -29,6 +29,7 @@ struct Cull {
   [[storage(2, write)]] LightData (&out_light_buf)[];
   [[storage(3, write)]] float (&out_zdist_buf)[];
   [[storage(4, write)]] uint (&out_key_buf)[];
+  [[push_constant]] const int di_stride;
 };
 
 [[compute, local_size(CULLING_SELECT_GROUP_SIZE)]]
@@ -42,6 +43,14 @@ void cull_main([[resource_table]] Cull &srt,
     return;
   }
 
+  uint stride = uint(srt.di_stride);
+  if (stride > 0u) {
+    srt.out_key_buf[2u * stride + l_idx] = ~0u;
+    /* Directional outputs occupy the suffix, populated by their own invocations. */
+    if (l_idx < srt.light_cull_buf.local_lights_len) {
+      srt.out_key_buf[stride + l_idx] = ~0u;
+    }
+  }
   LightData light = srt.in_light_buf[l_idx];
 
   /* Sun lights are packed at the end of the array. Perform early copy. */
@@ -58,7 +67,12 @@ void cull_main([[resource_table]] Cull &srt,
       /* NOTE: Use the radius from UI instead of auto sun size for now. */
     }
     /* NOTE: We know the index because sun lights are packed at the start of the input buffer. */
-    srt.out_light_buf[srt.light_cull_buf.local_lights_len + l_idx] = light;
+    uint dst = srt.light_cull_buf.local_lights_len + l_idx;
+    srt.out_light_buf[dst] = light;
+    if (stride > 0u) {
+      srt.out_key_buf[stride + dst] = l_idx;
+      srt.out_key_buf[2u * stride + l_idx] = dst;
+    }
     return;
   }
 
@@ -125,7 +139,8 @@ struct Sort {
 
   [[storage(1, read)]] const LightData (&in_light_buf)[];
   [[storage(2, read)]] const float (&in_zdist_buf)[];
-  [[storage(3, read)]] const uint (&in_key_buf)[];
+  [[storage(3, read_write)]] uint (&in_key_buf)[];
+  [[push_constant]] const int di_stride;
 
   [[storage(4, write)]] LightData (&out_light_buf)[];
 };
@@ -185,6 +200,11 @@ void sort_main([[resource_table]] Sort &srt,
     /* Copy sorted light to render light buffer. */
     uint input_index = srt.in_key_buf[src_index];
     srt.out_light_buf[prefix_sum] = srt.in_light_buf[input_index];
+    uint stride = uint(srt.di_stride);
+    if (stride > 0u) {
+      srt.in_key_buf[stride + prefix_sum] = input_index;
+      srt.in_key_buf[2u * stride + input_index] = prefix_sum;
+    }
   }
 }
 
@@ -396,6 +416,11 @@ void tile_main([[resource_table]] const draw::View &views,
   uint l_idx = word_idx * 32u;
   uint l_end = min(l_idx + 32u, srt.light_cull_buf.visible_count);
   uint word = 0u;
+  uint exact_word = 0u;
+  uint volume_z = 0u;
+  uint depth_offset = srt.light_cull_buf.depth_offset;
+  uint volume_word = 0u;
+  uint shadow_word = 0u;
   for (; l_idx < l_end; l_idx++) {
     LightData light = srt.light_buf[l_idx];
 
@@ -410,6 +435,24 @@ void tile_main([[resource_table]] const draw::View &views,
       v_right = -v_right;
     }
 
+    /* The first 1024 tiles also build the transposed Z masks. Use the
+     * exact view convention of zbin_main and guard both endpoint bins.
+     * The screen tile currently processed must not affect these masks. */
+    if (depth_offset != 0u && tile_idx < 1024u) {
+      float z = dot(view.forward(), light.position()) - dot(view.forward(), view.position());
+      float scale = srt.light_cull_buf.zbin_scale;
+      float center = z * scale + srt.light_cull_buf.zbin_bias;
+      float delta = abs(center - (float(tile_idx) * 4.0f + 2.0f));
+      float guard = 4.0f + 0.0001f * (abs(center) + abs(scale) *
+                    (length(light.position()) + length(view.position())));
+      float inv_v = light.local.local.influence_radius_invsqr_volume;
+      float extent = is_area_light(light.type) ? length(light.area.size) : 0.0f;
+      bool boundary = tile_idx == 0u || tile_idx == 1023u;
+      uint mask = 1u << (l_idx % 32u);
+      if (boundary || !(inv_v > 0.0f && delta > guard + abs(scale) * (inversesqrt(inv_v) + extent))) {
+        volume_z |= mask;
+      }
+    }
     Sphere sphere = shape_sphere(vP, radius);
     bool intersect_tile = tile.intersect(view, sphere);
 
@@ -445,11 +488,34 @@ void tile_main([[resource_table]] const draw::View &views,
     }
 
     if (intersect_tile) {
-      word |= 1u << (l_idx % 32u);
+      const uint bit = 1u << (l_idx % 32u);
+      word |= bit;
+      if (srt.light_cull_buf.volume_offset != 0u) {
+        if (power_get(light, LIGHT_VOLUME) != 0.0f) {
+          volume_word |= bit;
+        }
+        if (light.tilemap_index != LIGHT_NO_SHADOW) {
+          shadow_word |= bit;
+        }
+      }
+      if (srt.light_cull_buf.di_exact_offset != 0u && !di_eligible(light)) {
+        exact_word |= 1u << (l_idx % 32u);
+      }
     }
   }
 
   srt.out_light_tile_buf[global_id.x] = word;
+  uint stride = srt.light_cull_buf.volume_offset;
+  if (stride != 0u) {
+    srt.out_light_tile_buf[stride + global_id.x] = volume_word;
+    srt.out_light_tile_buf[2u * stride + global_id.x] = shadow_word;
+    if (depth_offset != 0u && tile_idx < 1024u) {
+      srt.out_light_tile_buf[depth_offset + global_id.x] = volume_z;
+    }
+  }
+  if (srt.light_cull_buf.di_exact_offset != 0u) {
+    srt.out_light_tile_buf[srt.light_cull_buf.di_exact_offset + global_id.x] = exact_word;
+  }
 }
 
 PipelineCompute cull(cull_main);
@@ -511,7 +577,7 @@ template void light::foreach<culling::NoCullCtx, LightRenderData>(const LightRen
                                                                   LightRenderData &);
 
 template void light::foreach_visible<culling::WithCullCtx, LightRenderData>(
-    const LightRenderData &, float2, float, culling::WithCullCtx &, LightRenderData &);
+    const LightRenderData &, float2, float, uint, culling::WithCullCtx &, LightRenderData &);
 
 }  // namespace eevee::light
 
@@ -536,7 +602,7 @@ void debug_frag([[resource_table]] const draw::View &views,
   light::foreach(lrd, no_cull, lrd);
 
   WithCullCtx with_cull = {.P = P};
-  light::foreach_visible(lrd, frag_co.xy, vP_z, with_cull, lrd);
+  light::foreach_visible(lrd, frag_co.xy, vP_z, 0u, with_cull, lrd);
 
   float4 color = float4(heatmap_gradient(no_cull.light_count / 4.0f), 1.0f);
 

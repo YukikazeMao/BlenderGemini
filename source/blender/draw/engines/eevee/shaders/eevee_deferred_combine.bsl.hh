@@ -77,10 +77,15 @@ struct Combine {
   [[specialization_constant(false)]] bool render_passes_denoising_diffuse_albedo_enabled;
   [[specialization_constant(false)]] bool render_passes_denoising_specular_albedo_enabled;
   [[specialization_constant(false)]] bool use_albedo_roughness_weighting;
+  [[specialization_constant(false)]] bool rr_guides;
   [[specialization_constant(false)]] bool use_radiance_feedback;
   [[specialization_constant(true)]] bool use_split_radiance;
   [[specialization_constant(false)]] bool use_fast_gi;
   [[specialization_constant(false)]] bool use_raytracing;
+
+  /* Sparse, per-render evidence of invalid lighting, independent of scene colors. */
+  [[specialization_constant(false)]] bool track_invalid_light;
+  [[storage(0, read_write)]] uint (&invalid_light_buf)[];
 
   /* Inputs. */
   [[sampler(2)]] usampler2DArray direct_radiance_txs;
@@ -145,7 +150,8 @@ void combine_frag_impl(Combine &srt,
                   const VolumeT &ddgi,
                   const float4 frag_co,
                   const CombineVertOut &v_out,
-                  CombineFragOut &frag_out)
+                  CombineFragOut &frag_out,
+                  int display)
 {
   int2 texel = int2(frag_co.xy);
 
@@ -164,6 +170,8 @@ void combine_frag_impl(Combine &srt,
   float3 specular_direct =
       render_passes.load_color(texel, uni.uniform_buf.render_pass.specular_light_id).rgb;
   float3 specular_indirect = float3(0.0f);
+  float3 reflected_indirect = float3(0.0f);
+  bool invalid_indirect = false;
   float3 out_direct = diffuse_direct + specular_direct;
   float3 out_indirect = float3(0.0f);
   float3 ddgi_diffuse = float3(0.0f);
@@ -187,6 +195,9 @@ void combine_frag_impl(Combine &srt,
   }
   /* Denoising render pass data. */
   float average_roughness = 0.0f;
+  float rr_reflectance = 0.0f;
+  float rr_roughness = 0.0f;
+  float3 rr_normal = float3(0.0f);
   float3 diffuse_albedo = diffuse_color;
   float3 specular_albedo = specular_color;
 
@@ -202,6 +213,12 @@ void combine_frag_impl(Combine &srt,
 
         if (srt.use_split_radiance) {
           closure_indirect_light = srt.load_radiance_indirect(texel, layer_index);
+          /* A single NaN, including Inf times zero, must not poison all BSDFs, the
+           * light passes, or the screen radiance used by subsequent samples. */
+          if (any(isnan(closure_indirect_light)) || any(isinf(closure_indirect_light))) {
+            invalid_indirect = true;
+            closure_indirect_light = float3(0.0f);
+          }
           if (cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
             /* Replace before tint, VBAO, denoising passes, feedback and clamping. */
             closure_indirect_light = ddgi.diffuse_receiver(texel, closure_indirect_light);
@@ -222,6 +239,12 @@ void combine_frag_impl(Combine &srt,
            * - EEVEE: square(closure_apparent_roughness_get(cl)) */
           float closure_roughness = closure_apparent_roughness_get(cl);
           average_roughness += closure_roughness * closure_weight;
+          /* Diffuse albedo must not make a smooth dielectric look rough to RR. */
+          if (srt.rr_guides && cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
+            rr_reflectance += closure_weight;
+            rr_roughness += to_closure_reflection(cl).roughness * closure_weight;
+            rr_normal += cl.N * closure_weight;
+          }
           if (srt.use_albedo_roughness_weighting) {
             float roughness_sq = square(closure_roughness);
             float diffuse_weight = smoothstep(0.0f, 0.15f, roughness_sq);
@@ -269,6 +292,7 @@ void combine_frag_impl(Combine &srt,
             break;
           }
           case CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID:
+            reflected_indirect += closure_indirect_light * cl.color;
             if (ddgi_enabled && ddgi_scale > 0.0f) {
               ClosureReflection reflection = to_closure_reflection(cl);
               /* The probe atlas supports broad glossy lobes. Leave sharper paths to
@@ -326,7 +350,9 @@ void combine_frag_impl(Combine &srt,
     float3 out_radiance = imageLoad(srt.radiance_feedback_img, texel).rgb;
     out_radiance += out_direct + out_indirect;
     /* Prevent NaNs from propagating. */
-    out_radiance = any(isnan(out_radiance)) ? float3(0.0f) : out_radiance;
+    if (any(isnan(out_radiance)) || any(isinf(out_radiance))) {
+      out_radiance = float3(0.0f);
+    }
     imageStore(srt.radiance_feedback_img, texel, float4(out_radiance, 0.0f));
   }
 
@@ -396,6 +422,9 @@ void combine_frag_impl(Combine &srt,
   }
   if (srt.render_passes_denoising_normal_enabled) {
     const ViewMatrices view = views.get(0);
+    if (srt.rr_guides && dot(rr_normal, rr_normal) > 1.0e-8f) {
+      average_normal = normalize(rr_normal);
+    }
     average_normal = view.normal_world_to_view(average_normal);
     /* For compatibility with Cycles */
     average_normal.z *= -1.0f;
@@ -416,14 +445,46 @@ void combine_frag_impl(Combine &srt,
     if (sum_weight > 0.0f) {
       average_roughness /= sum_weight;
     }
+    if (srt.rr_guides && rr_reflectance > 1.0e-5f) {
+      average_roughness = rr_roughness / rr_reflectance;
+    }
     render_passes.store_value(
         texel, uni.uniform_buf.render_pass.denoising_roughness_id, average_roughness);
   }
 
-  frag_out.combined = float4(out_direct + out_indirect, 0.0f);
-  frag_out.combined = any(isnan(frag_out.combined)) ? float4(1.0f, 0.0f, 1.0f, 0.0f) :
-                                                      frag_out.combined;
-  frag_out.combined = colorspace::safe_color(frag_out.combined);
+  /* Only the HWRT diagnostic variant can pass a nonzero display mode. Keep
+   * the GGX reflection channel separate from transmission. A black control
+   * lets captures subtract background and any later forward contributions. */
+  if (display >= 5) {
+    float3 value = float3(0.0f);
+    if (display == 5) {
+      value = diffuse_direct;
+    }
+    if (display == 6) {
+      value = diffuse_indirect;
+    }
+    if (display == 7) {
+      value = specular_direct;
+    }
+    if (display == 8) {
+      value = colorspace::brightness_clamp_max(reflected_indirect, clamp_indirect) *
+              uni.uniform_buf.clamp.indirect_scale;
+    }
+    frag_out.combined = float4(colorspace::safe_color(float4(value, 1.0f)).rgb, 1.0f);
+    return;
+  }
+  /* Keep valid contributions. Magenta belongs to the material error shader only.
+   * Sample one pixel per 8x8 block to bound contention during large failures. */
+  bool bad_direct = any(isnan(out_direct)) || any(isinf(out_direct));
+  bool bad_indirect = any(isnan(out_indirect)) || any(isinf(out_indirect));
+  if (srt.track_invalid_light && (invalid_indirect || bad_direct || bad_indirect) &&
+      ((texel.x | texel.y) & 7) == 0)
+  {
+    atomicAdd(srt.invalid_light_buf[invalid_indirect ? 0 : (bad_direct ? 1 : 2)], 1u);
+  }
+  float3 direct = bad_direct ? float3(0.0f) : out_direct;
+  float3 indirect = bad_indirect ? float3(0.0f) : out_indirect;
+  frag_out.combined = colorspace::safe_color(float4(direct + indirect, 0.0f));
 }
 
 template void combine_frag_impl<eevee::ddgi::DDGIResources>(
@@ -437,7 +498,8 @@ template void combine_frag_impl<eevee::ddgi::DDGIResources>(
     const eevee::ddgi::DDGIResources &,
     const float4,
     const CombineVertOut &,
-    CombineFragOut &);
+    CombineFragOut &,
+    int);
 template void combine_frag_impl<eevee::ddgi::NoVolume>(
     Combine &,
     RenderPassOutput &,
@@ -449,7 +511,8 @@ template void combine_frag_impl<eevee::ddgi::NoVolume>(
     const eevee::ddgi::NoVolume &,
     const float4,
     const CombineVertOut &,
-    CombineFragOut &);
+    CombineFragOut &,
+    int);
 
 template void combine_frag_impl<HardwareDiffuse>(
     Combine &,
@@ -462,7 +525,8 @@ template void combine_frag_impl<HardwareDiffuse>(
     const HardwareDiffuse &,
     const float4,
     const CombineVertOut &,
-    CombineFragOut &);
+    CombineFragOut &,
+    int);
 
 [[fragment, early_fragment_tests]]
 void combine_frag([[resource_table]] Combine &srt,
@@ -477,7 +541,7 @@ void combine_frag([[resource_table]] Combine &srt,
                   [[in]] const CombineVertOut &v_out,
                   [[out]] CombineFragOut &frag_out)
 {
-  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out);
+  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out, 0);
 }
 
 [[fragment, early_fragment_tests]]
@@ -493,7 +557,7 @@ void combine_surface_frag([[resource_table]] Combine &srt,
                   [[out]] CombineFragOut &frag_out)
 {
   const eevee::ddgi::NoVolume ddgi = {false};
-  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out);
+  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out, 0);
 }
 
 [[fragment, early_fragment_tests]]
@@ -509,8 +573,8 @@ void combine_gi_frag([[resource_table]] Combine &srt,
                   [[in]] const CombineVertOut &v_out,
                   [[out]] CombineFragOut &frag_out)
 {
-  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out);
-  if (ddgi.gi_display != 0) {
+  combine_frag_impl(srt, render_passes, views, uni, hiz, reader, vbao, ddgi, frag_co, v_out, frag_out, ddgi.gi_display);
+  if ((ddgi.gi_display > 0 && ddgi.gi_display < 5) || ddgi.gi_display >= 10) {
     frag_out.combined = ddgi.diagnostic(int2(frag_co.xy));
   }
 }

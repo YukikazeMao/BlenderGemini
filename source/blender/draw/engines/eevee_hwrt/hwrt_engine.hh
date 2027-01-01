@@ -19,7 +19,7 @@ struct Engine : public DrawEngine::Pointer {
 
 bool supported();
 constexpr char unsupported_message[] =
-    "EEVEE HWRT requires Vulkan with hardware ray queries. Select EEVEE for this backend.";
+    "EEVEE_RT requires Vulkan with hardware ray queries. Select EEVEE for this backend.";
 
 }  // namespace eevee_hwrt
 }  // namespace blender

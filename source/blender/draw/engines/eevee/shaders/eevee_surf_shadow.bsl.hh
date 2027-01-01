@@ -53,10 +53,30 @@ void surf_shadow([[resource_table]] KernelGlobals &kg,
                  [[front_facing]] const bool front_face,
                  [[frag_coord]] const float4 frag_co)
 {
-  float linear_depth = length(shadow_clip.position);
-
   /* Clip to light shape. */
   if (dot(shadow_clip.vector, shadow_clip.vector) < 1.0f) {
+    gpu_discard_fragment();
+    return;
+  }
+
+  int2 texel_co = int2(frag_co.xy);
+
+  /* Using bitwise ops is way faster than integer ops. */
+  constexpr int page_shift = SHADOW_PAGE_LOD;
+  constexpr int page_mask = int(~(0xFFFFFFFFu << SHADOW_PAGE_LOD));
+
+  int2 tile_co = texel_co >> page_shift;
+  int2 texel_page = texel_co & page_mask;
+
+  int view_index = shadow_iface.shadow_view_id;
+
+  int render_page_index = shadow_render_page_index_get(view_index, tile_co);
+  uint page_packed = srt.render_map_buf[render_page_index];
+
+  /* A sparse viewport contains holes. Reject them before evaluating alpha,
+   * texture lookups and stochastic transparency. Page boundaries are aligned
+   * to complete derivative quads. Valid fragments keep their original RNG. */
+  if (page_packed >= SHADOW_MAX_PAGE) {
     gpu_discard_fragment();
     return;
   }
@@ -96,30 +116,11 @@ void surf_shadow([[resource_table]] KernelGlobals &kg,
     }
   }
 
-  int2 texel_co = int2(frag_co.xy);
-
-  /* Using bitwise ops is way faster than integer ops. */
-  constexpr int page_shift = SHADOW_PAGE_LOD;
-  constexpr int page_mask = int(~(0xFFFFFFFFu << SHADOW_PAGE_LOD));
-
-  int2 tile_co = texel_co >> page_shift;
-  int2 texel_page = texel_co & page_mask;
-
-  int view_index = shadow_iface.shadow_view_id;
-
-  int render_page_index = shadow_render_page_index_get(view_index, tile_co);
-  uint page_packed = srt.render_map_buf[render_page_index];
-
   int3 page = int3(shadow_page_unpack(page_packed));
-  /* If the page index is invalid this page shouldn't be rendered,
-   * however shadow_page_unpack clamps the result to a valid page.
-   * Instead of doing an early return (and introducing branching),
-   * we simply ensure the page layer is out-of-bounds. */
-  page.z = page_packed < SHADOW_MAX_PAGE ? page.z : -1;
-
   int3 out_texel = int3((page.xy << page_shift) | texel_page, page.z);
 
-  uint u_depth = floatBitsToUint(linear_depth);
+  /* Delay the radial depth until shape, page and stochastic alpha tests have passed. */
+  uint u_depth = floatBitsToUint(length(shadow_clip.position));
 
   /* Bias to avoid rounding errors on very large clip values.
    * This can happen easily after the addition of the world volume

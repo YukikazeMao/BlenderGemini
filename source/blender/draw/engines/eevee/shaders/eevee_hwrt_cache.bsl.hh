@@ -18,6 +18,7 @@ struct CacheCandidate {
   uint cone;
   uint slot;
   bool usable;
+  float4 hint;
 };
 
 uint cache_slot_hash(uint4 key, uint mask)
@@ -58,7 +59,7 @@ struct SurfaceCache {
   void state(uint pixel, uint status) {}
 
   bool lookup(uint pixel, bool glossy, float r, float distance, float3 P, float3 N, float3 Ng,
-              float cone, uint3 surface, CacheCandidate &item, float3 &value)
+              float cone, float footprint, uint3 surface, CacheCandidate &item, float3 &value)
   {
     item.usable = false;
     if (!glossy) {

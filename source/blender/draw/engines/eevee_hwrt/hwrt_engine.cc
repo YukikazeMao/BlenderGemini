@@ -27,7 +27,7 @@ class UnsupportedViewport final : public DrawEngine {
  public:
   StringRefNull name_get() final
   {
-    return "EEVEE HWRT";
+    return "EEVEE_RT";
   }
   void init() final
   {
@@ -63,7 +63,7 @@ RenderEngineType DRW_engine_viewport_eevee_hwrt_type = {
     /*next*/ nullptr,
     /*prev*/ nullptr,
     /*idname*/ "BLENDER_EEVEE_HWRT",
-    /*name*/ N_("EEVEE HWRT"),
+    /*name*/ N_("EEVEE_RT"),
     /*flag*/ RE_INTERNAL | RE_USE_PREVIEW | RE_USE_STEREO_VIEWPORT | RE_USE_GPU_CONTEXT,
     /*update*/ nullptr,
     /*render*/ &eevee_hwrt::render,

@@ -136,6 +136,20 @@ void ShaderOperation::construct_material(void *thunk, GPUMaterial *material)
 
     operation->populate_results_for_node(*node);
   }
+  /* A compile unit with only meter inputs has no image domain. Its result
+   * remains a full precision scalar. Regular images retain their precision. */
+  bool scalar = !operation->inputs_to_linked_outputs_map_.is_empty() &&
+                operation->implicit_inputs_to_input_identifiers_map_.is_empty();
+  for (const std::string &key : operation->inputs_to_linked_outputs_map_.keys()) {
+    scalar &= key.starts_with("meter");
+  }
+  if (scalar) {
+    for (StringRef identifier : operation->output_sockets_to_output_identifiers_map_.values()) {
+      Result &output = operation->get_result(identifier);
+      output.set_precision(ResultPrecision::Full);
+      output.meta_data.fields.add_new("__blender_compositor_viewport_meter_f32", "1");
+    }
+  }
 }
 
 void ShaderOperation::link_node_inputs(const bNode &node)
@@ -538,13 +552,19 @@ void ShaderOperation::declare_operation_input(const bNodeSocket &input_socket,
                                               const bNodeSocket &output_socket)
 {
   const int input_index = output_to_material_attribute_map_.size();
-  std::string input_identifier = "input" + std::to_string(input_index);
+  const Result &source = node_tree_evaluator_.get_result_from_output_socket(output_socket);
+  const bool scalar = source.type() == ResultType::Float && source.domain().data_size == int2(1) &&
+                      source.meta_data.fields.contains("__blender_compositor_viewport_meter_f32");
+  std::string input_identifier = (scalar ? "meter" : "input") + std::to_string(input_index);
 
   /* Declare the input descriptor for this input and prefer to declare its type to be the same as
    * the type of the output because doing type conversion in the shader is much cheaper.  */
   InputDescriptor input_descriptor = input_descriptor_from_input_socket(&input_socket);
   input_descriptor.type = this->get_source_output_type(input_socket, output_socket);
 
+  if (scalar) {
+    input_descriptor.realization_mode = InputRealizationMode::None;
+  }
   declare_input_descriptor(input_identifier, input_descriptor);
 
   /* Add a new GPU attribute representing an input to the GPU material. Instead of using the
@@ -1242,7 +1262,9 @@ std::string ShaderOperation::generate_code_for_inputs(GPUMaterial *material,
       const std::string swizzle = glsl_swizzle_from_result_type(input_descriptor.type);
       const std::string type = glsl_type_from_result_type(input_descriptor.type);
       initialize_attributes << type << "(texture_load(" << attribute.name;
-      initialize_attributes << ", ivec2(gl_GlobalInvocationID.xy))." << swizzle << ");\n";
+      initialize_attributes << (StringRef(attribute.name).startswith("meter") ?
+                                    ", ivec2(0))." :
+                                    ", ivec2(gl_GlobalInvocationID.xy)).") << swizzle << ");\n";
     }
   }
   initialize_attributes << "\n";

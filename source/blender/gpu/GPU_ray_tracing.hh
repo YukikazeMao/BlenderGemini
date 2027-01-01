@@ -47,7 +47,17 @@ class TopLevelAS {
   virtual void update_instance(InstanceID instance_id,
                                const float4x4 &mat,
                                uint8_t mask = 0xFF) = 0;
+  /** Make this instance a candidate for rays without explicit opacity flags.
+   * Unsupported backends must keep the all-candidate shader path. */
+  virtual bool set_instance_non_opaque(InstanceID /*instance_id*/)
+  {
+    return false;
+  }
   virtual void build() = 0;
+  virtual bool build_succeeded() const
+  {
+    return true;
+  }
   virtual void bind(int slot) = 0;
 };
 
@@ -77,10 +87,21 @@ class BottomLevelAS {
    * index_buffer must use GPU_PRIM_TRIS.
    */
   virtual void add_geometry(IndexBuf &index_buffer, VertBuf &vertex_buffer) = 0;
+
+  /** One pair of tightly packed xyz vertices per object-space bounding box.
+   * The caller must provide intersection code in every query using this mask.
+   * A backend without procedural geometry support leaves the BLAS untouched. */
+  virtual bool add_aabbs(VertBuf & /*bounds*/)
+  {
+    return false;
+  }
+
   virtual void build() = 0;
 };
 }  // namespace blender::gpu
 
+/** True only on backends implementing both procedural BLAS and candidate intersection. */
+bool GPU_ray_query_aabb_support();
 blender::gpu::TopLevelAS *GPU_ray_tracing_tlas_alloc(const char *name);
 blender::gpu::BottomLevelAS *GPU_ray_tracing_blas_alloc(const char *name);
 void GPU_ray_tracing_tlas_discard(blender::gpu::TopLevelAS *tlas);

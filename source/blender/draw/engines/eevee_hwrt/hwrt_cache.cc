@@ -61,8 +61,8 @@ bool RayTraceBuffer::ReflectionCache::prepare(Instance &inst,
     inst.info_append_i18n("Reflection cache unavailable. Using uncached ray traced GI");
     return false;
   };
-  if (simulate || !GPU_ray_query_support() || GPU_max_shader_storage_buffer_bindings() < 16 ||
-      GPU_max_compute_shader_storage_blocks() < 16 || GPU_max_work_group_count(0) < capacity / 64)
+  if (simulate || !GPU_ray_query_support() || GPU_max_shader_storage_buffer_bindings() < 18 ||
+      GPU_max_compute_shader_storage_blocks() < 18 || GPU_max_work_group_count(0) < capacity / 64)
   {
     return unavailable(1);
   }

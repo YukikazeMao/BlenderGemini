@@ -254,10 +254,11 @@ struct DDGIResources {
       float dist_to_probe = length(to_probe);
       float3 dir_to_probe = to_probe / max(dist_to_probe, 1e-6f);
 
-      /* Suppress probes behind the receiver, with a transition near the tangent plane. */
+      /* A probe direction denotes a sample location, not an incident light direction.
+       * A narrow cutoff at the tangent plane turns probe contrast into contours on
+       * smoothly varying normals. Use a continuous wrap lobe with zero rear weight. */
       float facing = dot(dir_to_probe, N_world);
-      float wrap_shading = (facing + 1.0f) * 0.5f;
-      float weight = ((wrap_shading * wrap_shading) + 0.1f) * smoothstep(-0.25f, 0.0f, facing);
+      float direction_weight = square(saturate(0.5f * facing + 0.5f));
 
       /* Chebyshev visibility test in world-space distance (moments clamped to max_probe_dist). */
       float3 biased_to_probe = probe_pos_world - P_biased_world;
@@ -274,14 +275,11 @@ struct DDGIResources {
         /* Reduce the influence of probes whose distance footprint straddles an occluder. */
         chebyshev = square(square(chebyshev));
       }
-      weight *= chebyshev;
-
-      /* Suppress weak visibility with a smooth join to fully supported probes. */
+      /* Crush only uncertain visibility. Applying this nonlinearity to the
+       * combined weight also rejects fully visible probes at grazing angles. */
       constexpr float crush_threshold = 0.23f;
-      if (weight < crush_threshold) {
-        weight *= square(smoothstep(0.0f, crush_threshold, weight));
-      }
-
+      float visibility = chebyshev * square(smoothstep(0.0f, crush_threshold, chebyshev));
+      float weight = direction_weight * visibility;
       float3 trilinear = mix(1.0f - alpha, alpha, float3(offset));
       weight *= trilinear.x * trilinear.y * trilinear.z;
       if (weight <= 0.0f) {

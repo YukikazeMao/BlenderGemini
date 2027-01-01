@@ -15,6 +15,8 @@
 
 #include "BLI_function_ref.hh"
 #include "BLI_gsqueue.hh"
+#include "BLI_path_utils.hh"
+#include "BLI_task.hh"
 #include "BLI_task_c.hh"
 #include "BLI_time.hh"
 
@@ -173,14 +175,38 @@ void calculate_pending_parents_for_node(const DepsgraphEvalState *state, Operati
   }
 }
 
+/* Restrict the preparation fast paths to large background EEVEE render graphs.
+ * Evaluation, callbacks and every visibility transition retain their normal order. */
+bool use_parallel_preparation(const Depsgraph &graph)
+{
+  return graph.operations.size() >= 16384 && graph.mode == DAG_EVAL_RENDER && G.background &&
+         !(G.debug & G_DEBUG_DEPSGRAPH_NO_THREADS) &&
+         STREQ(graph.scene->r.engine, "BLENDER_EEVEE");
+}
+
 void calculate_pending_parents_if_needed(DepsgraphEvalState *state)
 {
   if (!state->need_update_pending_parents) {
     return;
   }
 
-  for (OperationNode *node : state->graph->operations) {
-    calculate_pending_parents_for_node(state, node);
+  Depsgraph *graph = state->graph;
+  const Span<OperationNode *> operations = graph->operations.as_span();
+  const bool parallel = use_parallel_preparation(*graph) && !BLI_getenv("EEVEE_SERIAL_PARENTS");
+  /* This stage only writes each operation's own pending count and scheduled flag.
+   * All relation, visibility and update flags remain immutable until the join.
+   * Preserve the complete ordered root scan, including the single-threaded fallback. */
+  if (parallel) {
+    threading::parallel_for(operations.index_range(), 2048, [&](const IndexRange range) {
+      for (OperationNode *node : operations.slice(range)) {
+        calculate_pending_parents_for_node(state, node);
+      }
+    });
+  }
+  else {
+    for (OperationNode *node : operations) {
+      calculate_pending_parents_for_node(state, node);
+    }
   }
 
   state->need_update_pending_parents = false;
@@ -324,6 +350,17 @@ void schedule_node(DepsgraphEvalState *state,
 void schedule_graph(DepsgraphEvalState *state,
                     const FunctionRef<void(OperationNode *node)> schedule_fn)
 {
+  const bool filter = use_parallel_preparation(*state->graph) && !BLI_getenv("EEVEE_FULL_SCAN");
+  if (filter) {
+    /* Reject clean operations before chasing owner pointers. Recheck all other
+     * conditions in schedule_node and preserve the original visitation order. */
+    for (OperationNode *node : state->graph->operations) {
+      if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) != 0) {
+        schedule_node(state, node, false, schedule_fn);
+      }
+    }
+    return;
+  }
   for (OperationNode *node : state->graph->operations) {
     schedule_node(state, node, false, schedule_fn);
   }

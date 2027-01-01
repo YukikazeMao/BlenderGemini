@@ -230,6 +230,7 @@ class LightProbeModule {
   eLightProbeResolution sphere_object_resolution_ = LIGHT_PROBE_RESOLUTION_128;
 
  public:
+  bool has_planars() const { return !planar_map_.is_empty(); }
   LightProbeModule(Instance &inst);
   ~LightProbeModule() {};
 

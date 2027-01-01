@@ -264,6 +264,27 @@ struct Accumulator {
                                              signed_coc_px,
                                              dof_buf.bokeh_dispersion_invert_fg);
 
+      /* Dispersion on an uncut iris needs only disk coverage and the
+       * original per-channel lookup. Preserve the signed UV and edge fade. */
+      if (dof_buf.bokeh_cats_eye == 0.0f && dof_buf.bokeh_hood_cut == 0.0f &&
+          dof_buf.bokeh_donut_radius == 0.0f && dof_buf.bokeh_coma == 0.0f &&
+          dof_buf.bokeh_outline_strength == 0.0f && dof_buf.bokeh_dirt_strength == 0.0f &&
+          dof_buf.bokeh_bubble == 0.0f)
+      {
+        float3 radius = float3(length(k_r), length(k_g), length(k_b));
+        out_rgb = saturate(0.5f - (radius - 1.0f) / aa_norm);
+        if (dof_buf.use_custom_bokeh != 0) {
+          float scale = is_fg ? -0.5f : 0.5f;
+          float3 tint;
+          tint.r = textureLod(custom_bokeh_tx, saturate(k_r * scale + 0.5f), 0.0f).r;
+          tint.g = textureLod(custom_bokeh_tx, saturate(k_g * scale + 0.5f), 0.0f).g;
+          tint.b = textureLod(custom_bokeh_tx, saturate(k_b * scale + 0.5f), 0.0f).b;
+          out_rgb *= tint * step(radius, float3(1.001f));
+        }
+        out_alpha = dot(out_rgb, float3(1.0f / 3.0f));
+        out_shape_mask = 1.0f;
+        return;
+      }
       out_rgb.r = dof_gather_eval_channel_weight(
           k_r, screen_ndc, is_fg, true, stylize_fade, aa_norm, 0);
       out_rgb.g = dof_gather_eval_channel_weight(

@@ -16,17 +16,22 @@ namespace blender::gpu::render_graph {
 /**
  * Information stored inside the render graph node. See `VKRenderGraphNode`.
  */
-struct VKDispatchIndirectData {
+/* Links retain the resource handle. Command recording only needs the
+ * Vulkan handle. Keep diagnostic labels within the existing node budget. */
+template<typename Buffer> struct VKDispatchIndirectPayload {
   VKPipelineData pipeline_data;
-  VKResourceWithHandle<VkBuffer> buffer;
+  Buffer buffer;
   VkDeviceSize offset;
+  const char *profile_label;
 };
 
 /**
  * Information needed to add a node to the render graph.
  */
+using VKDispatchIndirectData = VKDispatchIndirectPayload<VkBuffer>;
+
 struct VKDispatchIndirectCreateInfo : NonCopyable {
-  VKDispatchIndirectData dispatch_indirect_node = {};
+  VKDispatchIndirectPayload<VKResourceWithHandle<VkBuffer>> dispatch_indirect_node = {};
   const VKResourceAccessInfo &resources;
   VKDispatchIndirectCreateInfo(const VKResourceAccessInfo &resources) : resources(resources) {}
 };
@@ -52,7 +57,8 @@ class VKDispatchIndirectNode
   template<typename Node, typename Storage>
   static void set_node_data(Node &node, Storage & /* storage */, const CreateInfo &create_info)
   {
-    node.dispatch_indirect = create_info.dispatch_indirect_node;
+    const auto &src = create_info.dispatch_indirect_node;
+    node.dispatch_indirect = {src.pipeline_data, src.buffer.vk_handle, src.offset, src.profile_label};
   }
 
   /**
@@ -82,7 +88,13 @@ class VKDispatchIndirectNode
                                     r_bound_pipelines.compute,
                                     VK_PIPELINE_BIND_POINT_COMPUTE,
                                     VK_SHADER_STAGE_COMPUTE_BIT);
+    if (data.profile_label) {
+      command_buffer.profile_begin(data.profile_label);
+    }
     command_buffer.dispatch_indirect(data.buffer, data.offset);
+    if (data.profile_label) {
+      command_buffer.profile_end();
+    }
   }
 };
 }  // namespace blender::gpu::render_graph

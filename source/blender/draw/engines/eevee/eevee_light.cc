@@ -11,12 +11,15 @@
 #include "draw_debug.hh"
 
 #include "BLI_path_utils.hh"
+#include "GPU_context.hh"
 #include "BLI_hash_c.hh"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 
 #include "eevee_instance.hh"
+#include "eevee_offline_schedule.hh"
+#include "engines/eevee_hwrt/hwrt_options.hh"
 
 #include "eevee_light.hh"
 
@@ -26,6 +29,7 @@
 #include "DNA_node_types.h"
 #include "DNA_sdna_type_ids.hh"
 
+#include "BKE_idprop.hh"
 #include "BKE_image.hh"
 #include "BKE_image_gpu.hh"
 #include "BKE_light.h"
@@ -343,7 +347,8 @@ void Light::sync(ShadowModule &shadows,
                  const blender::Light *la,
                  uint64_t light_set_membership,
                  uint64_t shadow_set_membership,
-                 float threshold)
+                 float threshold,
+                 bool hwrt)
 {
   using namespace blender::math;
 
@@ -418,8 +423,20 @@ void Light::sync(ShadowModule &shadows,
     }
   }
 
-  shape_parameters_set(
-      la, scale, object_to_world.z_axis(), threshold, shadows.get_data().use_jitter);
+  /* For a face-on Lambertian area emitter, the unit diffuse response in the
+   * far field is power / (pi^2 * distance^2). Keep the raster and ray
+   * estimates in the same units. The legacy power / 100 cutoff attenuates
+   * near-field fill long before it reaches the configured threshold. */
+  float area_surface_power = 0.0f;
+  if (hwrt && is_area_light(this->type) && !(la->mode & LA_CUSTOM_ATTENUATION)) {
+    area_surface_power = reduce_max(this->color) * fabsf(base_power) * float(M_1_PI * M_1_PI);
+  }
+  shape_parameters_set(la,
+                       scale,
+                       object_to_world.z_axis(),
+                       threshold,
+                       area_surface_power,
+                       shadows.get_data().use_jitter);
 
   const bool diffuse_visibility = (visibility_flag & OB_HIDE_DIFFUSE) == 0;
   const bool glossy_visibility = (visibility_flag & OB_HIDE_GLOSSY) == 0;
@@ -522,6 +539,7 @@ void Light::shape_parameters_set(const blender::Light *la,
                                  const float3 &scale,
                                  const float3 &z_axis,
                                  const float threshold,
+                                 const float area_surface_power,
                                  const bool use_jitter)
 {
   using namespace blender::math;
@@ -532,7 +550,7 @@ void Light::shape_parameters_set(const blender::Light *la,
     const float max_power = reduce_max(BKE_light_color(*la)) *
                             fabsf(BKE_light_power(*la) / 100.0f);
     const float surface_max_power = max(max(la->diff_fac, la->spec_fac), la->transmission_fac) *
-                                    max_power;
+                                    max(max_power, area_surface_power);
     const float volume_max_power = la->volume_fac * max_power;
 
     float influence_radius_surface = attenuation_radius_get(la, threshold, surface_max_power);
@@ -702,8 +720,11 @@ void Light::debug_draw()
 /** \name LightModule
  * \{ */
 
+void shadow_clusters_free(ShadowModule &owner);
+
 LightModule::~LightModule()
 {
+  shadow_clusters_free(inst_.shadows);
   /* WATCH: Destructor order. Expect shadow module to be destructed later. */
   for (Light &light : light_map_.values()) {
     light.shadow_discard_safe(inst_.shadows);
@@ -742,13 +763,23 @@ void LightModule::add_world_sun_light(const ObjectKey &key, bool use_diffuse, bo
   Light &light = light_map_.lookup_or_add_default(key);
   light.used = true;
   light.resource_id = 0;
+  /* Cascade selection tags a Sun as LIGHT_SUN_ORTHO at the end of sync. The
+   * World Sun is recreated from a placeholder every redraw. Restore its
+   * source type before Light::sync so it doesn't destroy all cached cascades.
+   * The regular clip, transform, caster and tile invalidation still applies. */
+  if (inst_.is_viewport() && !inst_.is_image_render && !inst_.is_hwrt_engine &&
+      light.directional && light.type == LIGHT_SUN_ORTHO && !BLI_getenv("EEVEE_REBUILD_SUN"))
+  {
+    light.type = LIGHT_SUN;
+  }
   light.sync(inst_.shadows,
              float4x4::identity(),
              visibility_flag,
              &la,
              draw::LIGHT_LINK_MASK_ALL,
              draw::LIGHT_LINK_MASK_ALL,
-             light_threshold_);
+             light_threshold_,
+             inst_.is_hwrt_engine);
 
   sun_lights_len_ += 1;
 }
@@ -772,6 +803,31 @@ void LightModule::begin_sync()
     blocker_sdf_bind_ = blocker_sdf_dummy_tx_.gpu_texture();
   }
   pending_receivers_.clear();
+  receiver_draw_ids_.clear();
+  hwrt_links_.clear();
+  record_ids_ = inst_.is_hwrt_engine &&
+                ((inst_.wants_hwrt_gi() && (inst_.scene->hwrt.gi_features & 4) != 0) ||
+                 inst_.use_rt_reconstruction() || inst_.film.temporal_geometry_requested() ||
+                 inst_.film.sequence_requested() ||
+                 (hwrt::options().extended_shadows(inst_.scene->hwrt.shadow_policy) && inst_.wants_hwrt_shadows()) ||
+                 (hwrt::options().budget > 0 &&
+                ((inst_.wants_hwrt_gi() && hwrt::options().gi != hwrt::Options::Classic) ||
+                 (inst_.wants_hwrt_shadows() && hwrt::options().filter == hwrt::Options::PerLight))));
+  if (record_ids_) {
+    if (!receiver_tokens_) {
+      receiver_tokens_ = std::make_unique<ReceiverTokens>("HWRTStableReceivers");
+    }
+    receiver_bank_ ^= 1u;
+    receiver_ids_[receiver_bank_].clear();
+    receiver_tokens_->clear_and_trim();
+    receiver_tokens_->append(uint4(0));
+  }
+  else if (receiver_tokens_) {
+    receiver_ids_[0].clear();
+    receiver_ids_[1].clear();
+    receiver_tokens_.reset();
+  }
+
 
   if (assign_if_different(use_scene_lights_, inst_.use_scene_lights())) {
     if (inst_.is_viewport()) {
@@ -805,6 +861,31 @@ void LightModule::begin_sync()
   }
 }
 
+void LightModule::publish_direct_view()
+{
+  if (!di_pending_) {
+    return;
+  }
+  di_pending_ = false;
+  if (!di_auto_ || !inst_.is_viewport() || inst_.is_viewport_image_render ||
+      !inst_.sampling.interactive_mode())
+  {
+    return;
+  }
+  const bool changing = di_route_ ? di_demote_ : di_promote_;
+  di_hold_ = changing ? di_hold_ + 1 : 0;
+  if (di_hold_ >= 8) {
+    di_route_ = !di_route_;
+    di_hold_ = 0;
+    inst_.sampling.reset();
+  }
+  if (hwrt::options().stats) {
+    std::fprintf(stderr,
+                 "HWRTSchedule local=%d coverage=%.4f hold=%d next=%d\n",
+                 di_count_, di_coverage_, di_hold_, int(di_route_));
+  }
+}
+
 void LightModule::sync_light(const ObjectRef &ob_ref)
 {
   const blender::Light &la = DRW_object_get_data_for_drawing<const blender::Light>(*ob_ref.object);
@@ -826,6 +907,7 @@ void LightModule::sync_light(const ObjectRef &ob_ref)
   ResourceHandleRange handle = inst_.manager->unique_handle(ob_ref);
   inst_.manager->extract_all_object_attributes(handle, ob_ref);
   light.resource_id = handle.index();
+  const float previous_glossy = light.initialized ? light.power_factor[LIGHT_SPECULAR] : -1.0f;
   if (inst_.get_recalc_flags(ob_ref) != 0 || !light.initialized || la.nodetree != nullptr) {
     if (inst_.get_recalc_flags(ob_ref) != 0) {
       light.style_nodetree_dirty = true;
@@ -834,13 +916,38 @@ void LightModule::sync_light(const ObjectRef &ob_ref)
       }
     }
     light.initialized = true;
+    if (inst_.is_viewport() && !inst_.is_image_render && !inst_.is_hwrt_engine &&
+        la.type == LA_SUN && light.directional && light.type == LIGHT_SUN_ORTHO &&
+        !BLI_getenv("EEVEE_REBUILD_SUN"))
+    {
+      light.type = LIGHT_SUN;
+    }
     light.sync(inst_.shadows,
                ob_ref.object_to_world(),
                ob_ref.object->visibility_flag,
                &la,
                ob_ref.get_light_set_membership(),
                ob_ref.get_shadow_set_membership(),
-               light_threshold_);
+               light_threshold_,
+               inst_.is_hwrt_engine);
+  }
+  /* Cycles uses glossy ray visibility for area emitters. Keep the original
+   * EEVEE specular multiplier unless the scene explicitly requests parity.
+   * Refresh each sync so toggling the scene property never leaves stale lights. */
+  if (inst_.is_hwrt_engine && la.type == LA_AREA) {
+    const IDProperty *option = IDP_GetPropertyFromGroup_null(
+        inst_.scene->id.properties, "EEVEE_RT_Cycles_Area_Glossy");
+    const bool parity = option && option->type == IDP_BOOLEAN && IDP_bool_get(option);
+    const bool visible = !(ob_ref.object->visibility_flag & OB_HIDE_GLOSSY);
+    const float factor = visible ? (parity ? 1.0f : la.spec_fac) : 0.0f;
+    light.power_factor[LIGHT_SPECULAR] = factor;
+    if (previous_glossy >= 0.0f && previous_glossy != factor && inst_.is_viewport()) {
+      inst_.sampling.reset();
+    }
+    if (hwrt::options().stats) {
+      std::fprintf(stderr, "EEVEE_RT_AREA name=%s parity=%d spec=%.3f active=%.3f\n",
+                   ob_ref.object->id.name + 2, int(parity), double(la.spec_fac), double(factor));
+    }
   }
   sun_lights_len_ += int(is_sun_light(light.type));
   local_lights_len_ += int(!is_sun_light(light.type));
@@ -851,10 +958,71 @@ void LightModule::sync_receiver_object(const ObjectHandle &ob_handle)
   if (ob_handle.object == nullptr || !ob_handle.res_handle.is_valid()) {
     return;
   }
-  const IndexRange id_range = ob_handle.res_handle.id_range();
-  const uint32_t start = uint32_t(id_range.first());
-  const uint32_t count = std::max(uint32_t(id_range.size()), uint32_t(1u));
+  /* ID ranges retain the handedness bit. Only index() addresses the resource table. */
+  const ResourceIDRange handles = ob_handle.res_handle;
+  const uint32_t start = handles.first.index();
+  const uint32_t count = handles.count;
+  if (count == 0) {
+    return;
+  }
   pending_receivers_.append({ob_handle.object, nullptr, start, count, ob_handle.object_to_world()});
+  if (record_ids_) {
+    auto &ids = *receiver_tokens_;
+    while (ids.size() < start + count) {
+      ids.append(uint4(0));
+    }
+    for (uint i = 0; i < count; i++) {
+      if (start + i == 0 || (i && !ob_handle.is_range())) {
+        continue;
+      }
+      ObjectKey key(ob_handle, i);
+      receiver_draw_ids_.add_overwrite(key, start + i);
+      uint token = receiver_ids_[receiver_bank_ ^ 1u].lookup_default(key, 0u);
+      if (token == 0) {
+        token = ++next_receiver_id_;
+      }
+      receiver_ids_[receiver_bank_].add_overwrite(key, token);
+      ids[start + i] = uint4(token, uint(ob_handle.object->id.session_uid), 0u, 0u);
+    }
+  }
+
+}
+
+void LightModule::receiver_material_signature(uint index, uint signature)
+{
+  if (has_receiver_tokens() && index > 0 && index < receiver_tokens_->size()) {
+    uint4 &entry = (*receiver_tokens_)[index];
+    entry.y = (entry.y * 16777619u) ^ signature;
+  }
+}
+
+void LightModule::receiver_discontinuous(uint index)
+{
+  if (has_receiver_tokens() && index > 0 && index < (*receiver_tokens_)[0].x) {
+    (*receiver_tokens_)[index].w = 1u;
+    receiver_upload_pending_ = true;
+  }
+}
+
+void LightModule::receiver_motion(uint index, const float4x4 &delta)
+{
+  if (!has_receiver_tokens() || index == 0 || index >= (*receiver_tokens_)[0].x) {
+    return;
+  }
+  /* Append matrices after the indexed region, only for proven rigid changes.
+   * Prefix length is fixed at end_sync. Rays use the old position for depth
+   * validation even when the projected displacement is subpixel. */
+  auto &table = *receiver_tokens_;
+  table[index].z = uint(table.size());
+  table[index].w = 0u;
+  for (int i = 0; i < 3; ++i) {
+    table.append(uint4(float_as_uint(delta[0][i]),
+                       float_as_uint(delta[1][i]),
+                       float_as_uint(delta[2][i]),
+                       float_as_uint(delta[3][i])));
+  }
+  table[0].y = uint(table.size());
+  receiver_upload_pending_ = true;
 }
 
 uint64_t LightModule::get_object_override_mask(const blender::Object *ob) const
@@ -984,6 +1152,31 @@ void LightModule::end_sync()
   /* Indices inside GPU data array. */
   int sun_lights_idx = 0;
   int local_lights_idx = sun_lights_len_;
+  const bool di_audit = inst_.is_hwrt_engine && BLI_getenv("BLENDER_HWRT_DI_AUDIT");
+  using O = hwrt::Options;
+  const O &options = hwrt::options();
+  const bool previous_di = BLI_getenv("BLENDER_HWRT_NATIVE_DI") != nullptr;
+  const bool requested_di = inst_.is_hwrt_engine &&
+                            (options.direct == O::Resample || options.direct == O::Auto ||
+                             (options.direct == O::Current && previous_di));
+  const bool di = di_audit || requested_di;
+  di_tables_ = di;
+  di_auto_ = options.stage >= 2 && requested_di &&
+             (options.direct == O::Auto ||
+              (options.direct == O::Current && BLI_getenv("BLENDER_HWRT_DI_AUTO")));
+  di_count_ = 0;
+  di_coverage_ = 0.0f;
+  di_pending_ = false;
+  if (di) {
+    if (di_audit) {
+      std::fprintf(stderr, "NativeDI begin enabled=%d\n", int(requested_di));
+    }
+    di_ids_.fill(0);
+    di_previous_to_current_.clear();
+    di_previous_to_current_.resize(di_current_to_previous_.size(), -1);
+    di_current_to_previous_.clear();
+    di_current_to_previous_.resize(lights_allocated, -1);
+  }
 
   /* Fill GPU data with scene data. */
   for (gpu::Texture *tex : cookie_src_textures_) {
@@ -1010,6 +1203,11 @@ void LightModule::end_sync()
   uint64_t blocker_sig = 0x517cc1b727220a95ULL;
 
   hwrt_shadow_count_ = 0;
+  hwrt_map_count_ = 0;
+  soft_count_ = 0;
+  soft_keys_.fill(0);
+  soft_slots_.fill(0);
+
   /* The budget selects emitters, not the visibility value. Overflow, opted-out and
    * shadow-linked lights use their complete existing VSM path. Camera motion cannot
    * change the ordering. Never use transient GPU culling indices as stable IDs. */
@@ -1021,7 +1219,8 @@ void LightModule::end_sync()
   };
   /* Geometry absent from the TLAS must still cast shadows. Keep every direct
    * light on its raster route when a raster-only shadow caster is visible. */
-  const bool trace = inst_.wants_hwrt_shadows() && !inst_.hwrt_map_casters;
+  const bool trace = inst_.wants_hwrt_shadows() && !inst_.hwrt_map_casters &&
+                     hwrt::options().direct != hwrt::Options::VSM;
   const bool trace_stats = trace && BLI_getenv("BLENDER_EEVEE_RT_STATS");
   const bool primary_only = trace && inst_.scene->hwrt.shadow_mode == 1;
   Vector<Candidate, 8> candidates;
@@ -1043,7 +1242,9 @@ void LightModule::end_sync()
       else if (primary_only && !sun) {
         reason = "sun_only";
       }
-      else if (ob->light_linking && ob->light_linking->blocker_collection) {
+      else if (ob->light_linking && ob->light_linking->blocker_collection &&
+               (!hwrt::options().extended_shadows(inst_.scene->hwrt.shadow_policy) || !hwrt::Options::flag("BLENDER_HWRT_LINKS", true)))
+      {
         reason = "shadow_link";
       }
       else if (!candidate.directional && !candidate.punctual) {
@@ -1073,15 +1274,138 @@ void LightModule::end_sync()
   }
   const int budget = !trace ? 0 : (primary_only ? 1 : inst_.scene->hwrt.shadow_limit);
   Map<const Light *, bool> traced_lights;
+  Map<const Light *, int> soft_slots;
   for (const Candidate &cand : candidates) {
     if (budget == 0 || traced_lights.size() < budget) {
+      if (cand.light->emitter_object->light_linking &&
+          cand.light->emitter_object->light_linking->blocker_collection)
+      {
+        const uint2 mask = cand.light->shadow_set_membership;
+        if (!hwrt_links_.contains(mask)) {
+          if (hwrt_links_.size() == 255) {
+            if (trace_stats) {
+              std::fprintf(stderr, "HWRTShadow route=vsm reason=link_overflow\n");
+            }
+            continue;
+          }
+          hwrt_links_.append(mask);
+        }
+      }
       traced_lights.add_new(cand.light, cand.soft);
+      const bool sun = is_sun_light(cand.light->type);
+      if (requested_di && !sun && cand.light->point_power >= 0.0f &&
+          math::reduce_min(cand.light->color) >= 0.0f &&
+          math::reduce_max(cand.light->color) * cand.light->point_power < 1.0e15f)
+      {
+        /* Conservative screen area of the influence sphere's projected AABB. The
+         * shader still tests actual tile/spot and depth coverage per receiver. */
+        const auto &camera = inst_.camera.data_get();
+        const float radius = cand.light->local.local.influence_radius_max;
+        const float3 center = math::transform_point(camera.viewmat,
+                                                    cand.light->object_to_world.location());
+        float2 lo(1.0f), hi(-1.0f);
+        for (int k = 0; k < 8; ++k) {
+          const float3 p = center + radius * float3(k & 1 ? 1 : -1, k & 2 ? 1 : -1, k & 4 ? 1 : -1);
+          const float4 clip = camera.winmat * float4(p, 1.0f);
+          if (clip.w > 0.0f) {
+            const float2 point = math::clamp(clip.xy() / clip.w, float2(-1), float2(1));
+            lo = math::min(lo, point);
+            hi = math::max(hi, point);
+          }
+        }
+        if (radius > 0.0f && center.z - radius < 0.0f && center.z + radius >= 0.0f &&
+            math::length_squared(center) <= radius * radius) {
+          lo = float2(-1);
+          hi = float2(1);
+        }
+        const float2 span = math::max(hi - lo, float2(0));
+        const float area = span.x * span.y * 0.25f;
+        di_count_ += int(area > 0.0f);
+        di_coverage_ += area;
+      }
+      const bool extended = hwrt::options().stage >= 2 || inst_.use_rt_reconstruction();
+      const int cap = extended ? 5 : 1;
+      if (cand.soft && (sun || extended) && soft_count_ < cap &&
+          (hwrt::options().filter == hwrt::Options::PerLight ||
+           (inst_.use_rt_reconstruction() && hwrt::options().filter != hwrt::Options::Off)) &&
+          hwrt::options().budget > 0) {
+        soft_slots.add_new(cand.light, soft_count_++);
+      }
     }
     else if (trace_stats) {
       std::fprintf(stderr, "HWRTShadow name=%s route=vsm reason=budget\n",
                    cand.light->emitter_object->id.name + 2);
     }
   }
+  di_promote_ = di_count_ >= 6 && di_coverage_ >= 1.0f;
+  di_demote_ = di_count_ <= 4 || di_coverage_ < 0.5f;
+  const bool offline = !inst_.is_viewport() || inst_.is_viewport_image_render;
+  if (!di_auto_) {
+    di_hold_ = 0;
+    di_route_ = false;
+  }
+  /* Offline decisions are frozen for this render, including subsequent motion steps. */
+  if (di_auto_ && offline && !di_offline_frozen_ && trace) {
+    di_route_ = di_promote_;
+    di_offline_frozen_ = true;
+  }
+  const bool modern_di = options.stage >= 2;
+  const int2 di_extent = inst_.film.render_extent_get();
+  const uint64_t pixels = uint64_t(std::max(1, di_extent.x)) * uint64_t(std::max(1, di_extent.y));
+  const uint64_t direct_footprint = pixels * (offline ? 72u : 128u);
+  /* Sample once per layout. Re-reading the heap after our own allocations
+   * would make a stable viewport oscillate between policies. Keep headroom
+   * for F12, the scene AS and other engines. This is not an allocation guarantee. */
+  if (inst_.is_hwrt_engine && (options.stage > 0 || inst_.use_rt_reconstruction()) &&
+      filter_extent_ != di_extent) {
+    filter_extent_ = di_extent;
+    filter_cap_ = uint64_t(options.budget) << 20;
+    int device = 0, free_kib = 0;
+    if (GPU_mem_stats_supported()) {
+      GPU_mem_stats_get(&device, &free_kib);
+    }
+    if (device > 0 && free_kib >= 0) {
+      const uint64_t free_bytes = uint64_t(free_kib) * 1024u;
+      const uint64_t reserve = std::min<uint64_t>(uint64_t(device) * 128u, 1536ull << 20);
+      const uint64_t headroom = free_bytes > reserve ? (free_bytes - reserve) / 2u : 0u;
+      filter_cap_ = std::min(filter_cap_, headroom);
+    }
+    else {
+      filter_cap_ = std::min<uint64_t>(filter_cap_, 768ull << 20);
+    }
+    if (di_extent.x > GPU_max_texture_size() || di_extent.y > GPU_max_texture_size() ||
+        GPU_max_texture_layers() < 6) {
+      filter_cap_ = 0;
+    }
+    if (options.stats) {
+      std::fprintf(stderr, "HWRTBudget size=%dx%d device_kib=%d free_kib=%d cap=%llu\n",
+                   di_extent.x, di_extent.y, device, free_kib, (unsigned long long)filter_cap_);
+    }
+  }
+  const uint64_t gi_reserve = inst_.wants_hwrt_gi() ? pixels * (offline ? 72u : 96u) : 0;
+  const uint64_t sun_reserve = soft_count_ > 0 ? pixels * (offline ? 24u : 32u) : 0;
+  suppress_di_ = modern_di && requested_di &&
+                 (direct_footprint + gi_reserve + sun_reserve > filter_cap_);
+  if (inst_.is_hwrt_engine && suppress_di_) {
+    inst_.info_append("硬件光追显存预算不足，局部灯改用逐灯精确计算");
+  }
+  const bool permit_di = !modern_di || (trace && inst_.render_buffers.data.shadow_id == -1 &&
+                                         !suppress_di_);
+  di_active_ = requested_di && permit_di && (!di_auto_ || di_route_) &&
+               (!modern_di || di_count_ > 0);
+  di_pending_ = di_auto_ && permit_di;
+  if (modern_di && di_active_) {
+    /* Sun slots survive. Local-light A and B are mutually exclusive. */
+    soft_slots.remove_if([](const auto &entry) { return !is_sun_light(entry.key->type); });
+    soft_count_ = int(soft_slots.size());
+  }
+  if (inst_.is_hwrt_engine && modern_di && options.stats) {
+    std::fprintf(stderr,
+                 "HWRTDirect total=%d eligible=%d coverage=%.5f active=%d auto=%d slots=%d offline=%d\n",
+                 local_lights_len_, di_count_, di_coverage_, int(di_active_), int(di_auto_),
+                 soft_count_, int(offline));
+  }
+
   auto it_end = light_map_.items().end();
   for (auto it = light_map_.items().begin(); it != it_end; ++it) {
     Light &light = (*it).value;
@@ -1096,6 +1420,36 @@ void LightModule::end_sync()
       light_map_.remove(it);
       continue;
     }
+  }
+
+  struct LightEntry {
+    const ObjectKey *key;
+    Light *light;
+  };
+  Vector<LightEntry> ordered;
+  ordered.reserve(light_map_.size());
+  for (auto item : light_map_.items()) {
+    ordered.append({&item.key, &item.value});
+  }
+  if (inst_.is_hwrt_engine && modern_di) {
+    /* World extraction addresses the first one or two Sun records by source
+     * index. Keep their fixed order before sorting named emitters. */
+    std::stable_sort(ordered.begin(), ordered.end(), [&](const LightEntry &a, const LightEntry &b) {
+      const auto *x = a.light->emitter_object;
+      const auto *y = b.light->emitter_object;
+      if (!x || !y) {
+        if (x || y) {
+          return !x;
+        }
+        return *a.key == world_sunlight_key_[0] && !(*b.key == world_sunlight_key_[0]);
+      }
+      const int cmp = std::strcmp(x->id.name, y->id.name);
+      return cmp == 0 ? a.key->hash() < b.key->hash() : cmp < 0;
+    });
+  }
+  for (const LightEntry &ordered_light : ordered) {
+    Light &light = *ordered_light.light;
+
 
     light.style_cookie_layer = -1;
     std::unique_ptr<CookieBakeItem> pending_bake;
@@ -1152,7 +1506,7 @@ void LightModule::end_sync()
 
         pending_bake = std::make_unique<CookieBakeItem>();
         pending_bake->gpumat = gpumat;
-        pending_bake->light_key = (*it).key;
+        pending_bake->light_key = *ordered_light.key;
         if (is_spot_light(light.type)) {
           pending_bake->light_bake_type = 0;
           pending_bake->spot_tan = light.spot.spot_tan;
@@ -1293,6 +1647,40 @@ void LightModule::end_sync()
     int dst_idx = is_sun_light(light.type) ? sun_lights_idx++ : local_lights_idx++;
     /* Put all light data into global data SSBO. */
     light_buf_[dst_idx] = light;
+    if (inst_.is_hwrt_engine && !light.emitter_object) {
+      light_buf_[dst_idx].flags = LightFlag(light.flags | LIGHT_HWRT_WORLD);
+      /* GPU sun extraction replaces only color and direction. Its shadow still needs
+       * an owner, even if extraction yields zero energy this sample. */
+      if (trace && !budget && light.directional &&
+          hwrt::options().map_policy(inst_.scene->hwrt.shadow_policy) != hwrt::Options::Legacy)
+      {
+        LightData &gpu = light_buf_[dst_idx];
+        gpu.flags = LightFlag(gpu.flags | LIGHT_HWRT_SHADOW |
+                              (inst_.world.sun_angle() > 0.0f ? uint(LIGHT_HWRT_SOFT) : 0u));
+        hwrt_shadow_count_++;
+      }
+    }
+    if (di && light.emitter_object) {
+      if (light.di_identity == 0) {
+        light.di_identity = ++di_serial_;
+      }
+      const int prev = light.di_slot;
+      if (prev >= 0 && prev < di_previous_to_current_.size()) {
+        di_previous_to_current_[prev] = dst_idx;
+        di_current_to_previous_[dst_idx] = prev;
+      }
+      light.di_slot = dst_idx;
+      const int local_id = dst_idx - sun_lights_len_;
+      if (local_id >= 0 && local_id < 32) {
+        di_ids_[local_id] = light.di_identity;
+      }
+      if (di_audit) {
+        std::fprintf(stderr, "NativeDI id=%llu prev=%d slot=%d candidate=%d name=%s\n",
+                     (unsigned long long)light.di_identity, prev, dst_idx,
+                     int(!is_sun_light(light.type) && traced_lights.contains(&light)),
+                     light.emitter_object->id.name + 2);
+      }
+    }
     if (trace) {
       if (const bool *soft = traced_lights.lookup_ptr(&light)) {
         LightData &gpu_light = light_buf_[dst_idx];
@@ -1300,8 +1688,22 @@ void LightModule::end_sync()
          * handles, so scramble alpha/soft visibility by persistent emitter name instead. */
         const uint scramble = BLI_hash_string(light.emitter_object->id.name + 2) & 255u;
         gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SHADOW | (scramble << 16u));
+        if (light.emitter_object->light_linking &&
+            light.emitter_object->light_linking->blocker_collection)
+        {
+          const uint code = uint(hwrt_links_.first_index_of(light.shadow_set_membership)) + 1u;
+          gpu_light.flags = LightFlag(uint(gpu_light.flags) | (code << 24u));
+        }
         if (*soft) {
           gpu_light.flags = LightFlag(gpu_light.flags | LIGHT_HWRT_SOFT);
+          if (const int *slot = soft_slots.lookup_ptr(&light)) {
+            gpu_light.flags = LightFlag(gpu_light.flags | (uint(*slot + 1) << 8u));
+            soft_slots_[*slot] = dst_idx;
+            soft_direction_[*slot] = is_sun_light(gpu_light.type) ?
+                                         math::normalize(float3(gpu_light.sun.direction)) :
+                                         float3(0.0f);
+            soft_keys_[*slot] = ordered_light.key->hash();
+          }
         }
         hwrt_shadow_count_++;
         if (trace_stats) {
@@ -1314,6 +1716,11 @@ void LightModule::end_sync()
                        int(light.type));
         }
       }
+    }
+    if (inst_.is_hwrt_engine && light.tilemap_index != LIGHT_NO_SHADOW &&
+        !(light_buf_[dst_idx].flags & LIGHT_HWRT_SHADOW))
+    {
+      hwrt_map_count_++;
     }
     /* Volume state is final only now. Override the GPU copy so removing fog restores the
      * original light immediately, even when the light data itself has not been edited. */
@@ -1389,6 +1796,17 @@ void LightModule::end_sync()
 
   const bool has_overrides = !override_buf_.is_empty();
   inst_.uniform_data.data.scene.light_override_active = has_overrides ? 1u : 0u;
+  /* Bit zero requests receiver IDs. Bit one limits secondary history in Film. */
+  inst_.uniform_data.data.scene.hwrt_surface_ids = uint(record_ids_) |
+      ((record_ids_ && inst_.use_rt_reconstruction()) ? 2u : 0u);
+  if (record_ids_) {
+    const uint size = uint(receiver_tokens_->size());
+    (*receiver_tokens_)[0] = uint4(size, size, 0u, 0u);
+    /* The TLAS comparison runs after light sync. Upload once when the final
+     * table is bound, after any rigid transforms have been appended. */
+    receiver_upload_pending_ = true;
+  }
+
   if (has_overrides) {
     uint32_t max_res_id = 1u;
     for (const PendingReceiver &rec : pending_receivers_) {
@@ -1501,10 +1919,14 @@ void LightModule::end_sync()
     inst_.info_append_i18n("Error: Too many lights in the scene.");
   }
   lights_len_ = sun_lights_len_ + local_lights_len_;
+  if ((inst_.is_viewport() && BLI_getenv("EEVEE_VIEW_TRACE")) || BLI_getenv("EEVEE_SCHEDULE_AUDIT")) {
+    std::fprintf(stderr, "ViewLights sun=%d local=%d\n", int(sun_lights_len_), int(local_lights_len_));
+  }
 
   /* Resize to the actual number of lights after pruning. */
   lights_allocated = ceil_to_multiple_u(max_ii(lights_len_, 1), LIGHT_CHUNK);
-  culling_key_buf_.resize(lights_allocated);
+  /* Original compact keys, sorted -> source, source -> sorted. */
+  culling_key_buf_.resize(lights_allocated * (di ? 3 : 1));
   culling_zdist_buf_.resize(lights_allocated);
   culling_light_buf_.resize(lights_allocated);
 
@@ -1541,7 +1963,18 @@ void LightModule::end_sync()
     culling_data_buf_.local_lights_len = local_lights_len_;
     culling_data_buf_.sun_lights_len = sun_lights_len_;
   }
-  culling_tile_buf_.resize(total_word_count_);
+  const bool partitioned = di_active_ && modern_di;
+  culling_data_buf_.di_exact_offset = partitioned ? total_word_count_ : 0u;
+  const bool split = !partitioned && !inst_.is_hwrt_engine && inst_.is_image_render &&
+                     !inst_.is_viewport() && !inst_.is_baking() && !inst_.ddgi_active() &&
+                     GPU_backend_get_type() == GPU_BACKEND_VULKAN && local_lights_len_ >= 8 &&
+                     total_word_count_ <= max_word_count_threshold / 4 &&
+                     !BLI_getenv("EEVEE_UNIFIED_LIGHTS");
+  culling_data_buf_.volume_offset = split ? total_word_count_ : 0u;
+  const uint tile_count = culling_data_buf_.tile_x_len * culling_data_buf_.tile_y_len;
+  const bool depth = split && tile_count >= 1024 && !BLI_getenv("EEVEE_NO_DEPTH_MASK");
+  culling_data_buf_.depth_offset = depth ? total_word_count_ * 3 : 0u;
+  culling_tile_buf_.resize(total_word_count_ * (depth ? 4 : split ? 3 : partitioned ? 2 : 1));
 
   culling_pass_sync();
   update_pass_sync();
@@ -1575,10 +2008,12 @@ void LightModule::culling_pass_sync()
 
   /* NOTE: We reference the buffers that may be resized or updated later. */
 
+  const int di_stride = di_tables_ ? lights_len_ : 0;
   culling_ps_.init();
   {
     auto &sub = culling_ps_.sub("Select");
     sub.shader_set(inst_.shaders.static_shader_get(LIGHT_CULLING_SELECT));
+    sub.push_constant("di_stride", di_stride);
     sub.bind_ubo("sunlight_buf", &inst_.world.sunlight);
     sub.bind_ssbo("light_cull_buf", &culling_data_buf_);
     sub.bind_ssbo("in_light_buf", light_buf_);
@@ -1591,6 +2026,7 @@ void LightModule::culling_pass_sync()
   {
     auto &sub = culling_ps_.sub("Sort");
     sub.shader_set(inst_.shaders.static_shader_get(LIGHT_CULLING_SORT));
+    sub.push_constant("di_stride", di_stride);
     sub.bind_ssbo("light_cull_buf", &culling_data_buf_);
     sub.bind_ssbo("in_light_buf", light_buf_);
     sub.bind_ssbo("out_light_buf", culling_light_buf_);
@@ -1631,8 +2067,8 @@ void LightModule::update_pass_sync()
   pass.shader_set(inst_.shaders.static_shader_get(LIGHT_SHADOW_SETUP));
   pass.bind_ssbo("light_buf", &culling_light_buf_);
   pass.bind_ssbo("light_cull_buf", &culling_data_buf_);
-  pass.bind_ssbo("tilemaps_buf", &inst_.shadows.tilemap_pool.tilemaps_data);
-  pass.bind_ssbo("tilemaps_clip_buf", &inst_.shadows.tilemap_pool.tilemaps_clip);
+  pass.bind_ssbo("tilemaps_buf", &inst_.shadows.map_binding_);
+  pass.bind_ssbo("tilemaps_clip_buf", &inst_.shadows.clip_binding_);
   pass.bind_resources(inst_.uniform_data);
   pass.bind_resources(inst_.sampling);
   pass.dispatch(int3(shadow_setup_dispatch_size, 1, 1));
@@ -1697,8 +2133,36 @@ void LightModule::set_view(View &view, const int2 extent)
     GPU_memory_barrier(GPU_BARRIER_TEXTURE_FETCH);
   }
 
+  offline_mark(inst_, "LightSetup.Cull");
   inst_.manager->submit(culling_ps_, view);
-  inst_.manager->submit(update_ps_, view);
+  if (inst_.is_hwrt_engine && lights_len_ > 0 && BLI_getenv("BLENDER_HWRT_DI_AUDIT")) {
+    /* Readback is restricted to validation runs. Visibility is per view. */
+    GPU_memory_barrier(GPU_BARRIER_BUFFER_UPDATE);
+    Array<uint> keys(culling_key_buf_.size());
+    GPU_storagebuf_read(culling_key_buf_, keys.data());
+    int visible = 0;
+    int errors = 0;
+    for (int slot = 0; slot < lights_len_; ++slot) {
+      const uint sorted = keys[2 * lights_len_ + slot];
+      if (sorted != ~0u) {
+        ++visible;
+        errors += sorted >= uint(lights_len_) || keys[lights_len_ + sorted] != uint(slot);
+      }
+      const uint src = keys[lights_len_ + slot];
+      if (src != ~0u) {
+        errors += src >= uint(lights_len_) || keys[2 * lights_len_ + src] != uint(slot);
+      }
+      const int prev = di_current_to_previous_[slot];
+      if (prev >= 0) {
+        errors += prev >= di_previous_to_current_.size() || di_previous_to_current_[prev] != slot;
+      }
+    }
+    std::fprintf(stderr, "NativeDIMap total=%d visible=%d errors=%d\n", lights_len_, visible, errors);
+  }
+  if (!inst_.shadows.pending_pages_) {
+    offline_mark(inst_, "LightSetup.Shadow");
+    inst_.manager->submit(update_ps_, view);
+  }
 }
 
 void LightModule::debug_draw(View &view, gpu::FrameBuffer *view_fb)

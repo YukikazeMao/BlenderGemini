@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include <array>
+
 #include <memory>
 
 #include "DNA_light_types.h"
@@ -52,6 +54,9 @@ using LightCullingZdistBuf = draw::StorageArrayBuffer<float, LIGHT_CHUNK, true>;
 using LightDataBuf = draw::StorageArrayBuffer<LightData, LIGHT_CHUNK>;
 
 struct Light : public LightData, NonCopyable {
+  /* Persistent ObjectKey entry, independent of view culling and display name. */
+  uint64_t di_identity = 0;
+  int di_slot = -1;
  public:
   bool initialized = false;
   bool used = false;
@@ -108,7 +113,8 @@ struct Light : public LightData, NonCopyable {
             const blender::Light *la,
             uint64_t light_set_membership,
             uint64_t shadow_set_membership,
-            float threshold);
+            float threshold,
+            bool hwrt);
 
   void shadow_ensure(ShadowModule &shadows);
   void shadow_discard_safe(ShadowModule &shadows);
@@ -123,6 +129,7 @@ struct Light : public LightData, NonCopyable {
                             const float3 &scale,
                             const float3 &z_axis,
                             float threshold,
+                            float area_surface_power,
                             bool use_jitter);
   float shape_radiance_get();
   float point_radiance_get();
@@ -151,6 +158,32 @@ class LightModule {
   /** Map of light objects data. Converted to flat array each frame. */
   Map<ObjectKey, Light> light_map_;
   int hwrt_shadow_count_ = 0;
+  int hwrt_map_count_ = 0;
+  int soft_count_ = 0;
+  std::array<int, 5> soft_slots_{};
+  std::array<float3, 5> soft_direction_{};
+  std::array<uint64_t, 5> soft_keys_{};
+
+  uint64_t di_serial_ = 0;
+  /* Per Engine/viewport. Advance only after a real primary view was rendered. */
+  bool di_route_ = false;
+  bool di_offline_frozen_ = false;
+  int2 filter_extent_ = int2(-1);
+  uint64_t filter_cap_ = 0;
+  bool suppress_di_ = false;
+  bool di_auto_ = false;
+  bool di_promote_ = false;
+  bool di_demote_ = false;
+  bool di_active_ = false;
+  bool di_pending_ = false;
+  bool di_tables_ = false;
+  int di_hold_ = 0;
+  int di_count_ = 0;
+  float di_coverage_ = 0.0f;
+
+  std::array<uint64_t, 32> di_ids_{};
+  Vector<int> di_previous_to_current_;
+  Vector<int> di_current_to_previous_;
   /**
    * In order to treat the world sun lights the same way as regular lights,
    * an #ObjectKey needs to be associated to each of them.
@@ -247,6 +280,17 @@ class LightModule {
   };
   Map<const blender::Mesh *, BlockerSDFCache> blocker_sdf_cache_;
   Vector<PendingReceiver> pending_receivers_;
+  Map<ObjectKey, uint> receiver_ids_[2];
+  Map<ObjectKey, uint> receiver_draw_ids_;
+  Vector<uint2, 8> hwrt_links_;
+
+  uint next_receiver_id_ = 0;
+  uint receiver_bank_ = 0;
+  bool record_ids_ = false;
+  bool receiver_upload_pending_ = false;
+  using ReceiverTokens = draw::StorageVectorBuffer<uint4, 64>;
+  std::unique_ptr<ReceiverTokens> receiver_tokens_;
+
   Map<const blender::Object *, uint64_t> object_override_map_;
   draw::StorageVectorBuffer<LightBlockerData, 16> blocker_buf_ = {"LightBlockerBuf"};
   draw::StorageVectorBuffer<LightCollectionOverrideData, 16> override_buf_ = {"LightOverrideBuf"};
@@ -278,6 +322,65 @@ class LightModule {
 
   /** Zero-radius emitters cast hard shadows. Preserve their exact edge when
    * there is no soft source to denoise in the combined diffuse lighting. */
+  const std::array<uint64_t, 32> &di_ids() const { return di_ids_; }
+  int di_local_count() const { return local_lights_len_; }
+  bool no_light_sources() const { return lights_len_ == 0; }
+  bool di_active() const { return di_active_; }
+  uint64_t filter_budget() const { return filter_cap_; }
+  void publish_direct_view();
+
+  void bind_di_keys(PassSimple &pass)
+  {
+    pass.bind_ssbo("di_keys", &culling_key_buf_);
+    pass.push_constant("di_stride", lights_len_);
+  }
+
+  void receiver_material_signature(uint index, uint signature);
+  void receiver_discontinuous(uint index);
+  void receiver_motion(uint index, const float4x4 &delta);
+  void bind_receiver_tokens(PassSimple &pass)
+  {
+    if (receiver_upload_pending_) {
+      receiver_tokens_->push_update();
+      receiver_upload_pending_ = false;
+    }
+    pass.bind_ssbo("u_receivers", &*receiver_tokens_);
+  }
+  bool has_receiver_tokens() const
+  {
+    return record_ids_ && receiver_tokens_ != nullptr;
+  }
+
+  uint receiver_draw_id(const ObjectKey &key) const
+  {
+    return receiver_draw_ids_.lookup_default(key, 0u);
+  }
+  Span<uint2> shadow_links() const
+  {
+    return hwrt_links_.as_span();
+  }
+
+  float3 soft_direction(int slot) const { return soft_direction_[slot]; }
+  int soft_count() const
+  {
+    return soft_count_;
+  }
+  const std::array<uint64_t, 5> &soft_keys() const
+  {
+    return soft_keys_;
+  }
+  void bind_soft(PassSimple &pass)
+  {
+    pass.bind_ssbo("u_lamps", &light_buf_);
+    pass.push_constant("u_slots", int4(soft_slots_[0], soft_slots_[1], soft_slots_[2], soft_slots_[3]));
+    pass.push_constant("u_fifth", soft_slots_[4]);
+  }
+
+  int hwrt_map_count() const
+  {
+    return hwrt_map_count_;
+  }
+
   int hwrt_shadow_count() const
   {
     return hwrt_shadow_count_;

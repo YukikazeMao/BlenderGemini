@@ -55,7 +55,7 @@ struct [[host_shared]] SceneData {
   float time;
   float frame;
   uint light_override_active;
-  uint _pad1;
+  uint hwrt_surface_ids;
 };
 
 /* Light Clamping. */

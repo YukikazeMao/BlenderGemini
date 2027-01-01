@@ -307,6 +307,29 @@ static PyTypeObject BPyPersistent_Type = {
 
 static PyObject *py_cb_array[BKE_CB_EVT_TOT] = {nullptr};
 
+/* Background sequence output must remain synchronous when scripts observe
+ * the file or change scene state between frames. */
+bool BPY_render_write_observed();
+bool BPY_render_write_observed()
+{
+  if (!Py_IsInitialized()) {
+    return true;
+  }
+  const PyGILState_STATE state = PyGILState_Ensure();
+  bool observed = false;
+  for (const int event : {BKE_CB_EVT_RENDER_PRE, BKE_CB_EVT_RENDER_POST,
+                          BKE_CB_EVT_RENDER_WRITE, BKE_CB_EVT_RENDER_STATS,
+                          BKE_CB_EVT_FRAME_CHANGE_PRE, BKE_CB_EVT_FRAME_CHANGE_POST})
+  {
+    if (!py_cb_array[event] || PyList_GET_SIZE(py_cb_array[event]) != 0) {
+      observed = true;
+      break;
+    }
+  }
+  PyGILState_Release(state);
+  return observed;
+}
+
 static PyObject *make_app_cb_info()
 {
   PyObject *app_cb_info;

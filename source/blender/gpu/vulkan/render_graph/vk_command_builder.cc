@@ -7,6 +7,7 @@
  */
 
 #include "vk_command_builder.hh"
+#include <functional>
 #include "BLI_index_range.hh"
 #include "vk_backend.hh"
 #include "vk_render_graph.hh"
@@ -15,6 +16,10 @@
 #include <sstream>
 
 namespace blender::gpu::render_graph {
+
+/* Bound on the submission thread for graphs with offline pass markers only. */
+thread_local std::function<void(int64_t)> offline_node_stamp;
+thread_local VkCommandBuffer blas_recording = VK_NULL_HANDLE;
 
 static VkImageLayout to_default_image_layout(VkImageAspectFlags aspect, bool use_local_read)
 {
@@ -69,6 +74,41 @@ void VKCommandBuilder::groups_init(const VKRenderGraph &render_graph,
       node_group = nodes_range.slice(0, node_group.size() + 1);
     }
 
+    /* Only group consecutive independent fresh bottom-level builds. Never
+     * cross another command, a shared buffer, a refit, or a top-level build.
+     * The regular graph still extracts each node's full set of barriers. */
+    if (blas_recording && node.type == VKNodeType::BUILD_ACCELERATION_STRUCTURE &&
+        !(G.debug & G_DEBUG_GPU))
+    {
+      Set<ResourceHandle> used;
+      for (int i = 0; i < std::min<int64_t>(nodes_range.size(), 128); ++i) {
+        NodeHandle h = node_handles[nodes_range[i]];
+        const auto &candidate = render_graph.nodes_[h];
+        if (candidate.type != VKNodeType::BUILD_ACCELERATION_STRUCTURE)
+          break;
+        const auto &data =
+            render_graph.storage_.build_acceleration_structure[candidate.storage_index];
+        const auto &info = data.vk_acceleration_structure_build_geometry_info;
+        if (info.pNext != nullptr ||
+            info.flags != VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR ||
+            info.dstAccelerationStructure == VK_NULL_HANDLE || !info.scratchData.deviceAddress ||
+            info.type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR ||
+            info.mode != VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR ||
+            info.srcAccelerationStructure != VK_NULL_HANDLE ||
+            data.vk_acceleration_structure_geometries.size() != 1 ||
+            data.vk_acceleration_structure_geometries[0].geometryType !=
+                VK_GEOMETRY_TYPE_TRIANGLES_KHR ||
+            data.vk_acceleration_structure_build_range_infos.size() != 1)
+          break;
+        bool independent = true;
+        for (const auto &link : render_graph.linked_buffers(h)) {
+          independent &= used.add(link.resource.handle);
+        }
+        if (!independent)
+          break;
+        node_group = nodes_range.slice(0, i + 1);
+      }
+    }
     group_nodes_.append(node_group);
     nodes_range = nodes_range.drop_front(node_group.size());
   }
@@ -405,6 +445,11 @@ void VKCommandBuilder::groups_build_commands(VKRenderGraph &render_graph,
       send_pipeline_barriers(command_buffer, barrier, false);
     }
 
+    const bool combined = blas_recording && group_node_handles.size() > 1 &&
+                          render_graph.nodes_[group_node_handles[0]].type ==
+                              VKNodeType::BUILD_ACCELERATION_STRUCTURE;
+    Vector<VkAccelerationStructureBuildGeometryInfoKHR, 0> batch;
+    Vector<const VkAccelerationStructureBuildRangeInfoKHR *, 0> offsets;
     /* Record group node commands. */
     for (NodeHandle node_handle : group_node_handles) {
       VKRenderGraphNode &node = render_graph.nodes_[node_handle];
@@ -452,7 +497,27 @@ void VKCommandBuilder::groups_build_commands(VKRenderGraph &render_graph,
                 << ", node_type=" << node.type
                 << ", debug group=" << render_graph.full_debug_group(node_handle) << "\n";
 #endif
-      node.build_commands(command_buffer, render_graph.storage_, active_pipelines);
+      if (offline_node_stamp) {
+        offline_node_stamp(node_handle);
+      }
+      if (combined) {
+        const auto &data = render_graph.storage_.build_acceleration_structure[node.storage_index];
+        auto info = data.vk_acceleration_structure_build_geometry_info;
+        info.geometryCount = uint32_t(data.vk_acceleration_structure_geometries.size());
+        info.pGeometries = data.vk_acceleration_structure_geometries.data();
+        batch.append(info);
+        offsets.append(data.vk_acceleration_structure_build_range_infos.data());
+      }
+      else {
+        node.build_commands(command_buffer, render_graph.storage_, active_pipelines);
+      }
+    }
+    if (combined) {
+      if (offline_node_stamp && std::getenv("EEVEE_VIEW_TRACE")) {
+        fprintf(stderr, "BlasBatch %lld\n", (long long)batch.size());
+      }
+      VKBackend::get().device.functions.vkCmdBuildAccelerationStructuresKHR(
+          blas_recording, uint32_t(batch.size()), batch.data(), offsets.data());
     }
 
     if (rendering_active) {

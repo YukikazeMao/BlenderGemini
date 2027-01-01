@@ -20,6 +20,7 @@
  * without dealing with none-closures.
  */
 
+#include "draw_view.bsl.hh"
 #include "eevee_gbuffer_types.bsl.hh"
 
 namespace gbuffer::detail {
@@ -91,6 +92,26 @@ struct Layers {
     return this->layer[0].type == CLOSURE_NONE_ID;
   }
 };
+
+/* Reconstruct along the pixel ray using linear view Z. At large z/near,
+ * unprojecting the rounded depth alone can put a ray inside its receiver. */
+float3 receiver_world(const ViewMatrices &view,
+                      usampler2DArray headers,
+                      int2 pixel,
+                      float2 uv,
+                      float depth)
+{
+  if (textureSize(headers, 0).z < 3) {
+    return view.point_screen_to_world(float3(uv, depth));
+  }
+  float z = uintBitsToFloat(texelFetch(headers, int3(pixel, 2), 0).r);
+  float3 v = view.point_screen_to_view(float3(uv, 0.0f));
+  if (view.is_perspective()) {
+    v.xy *= z / v.z;
+  }
+  v.z = z;
+  return view.point_view_to_world(v);
+}
 
 struct Reader {
   [[sampler(GBUF_HEADER_TEX_SLOT)]] usampler2DArray gbuf_header_tx;

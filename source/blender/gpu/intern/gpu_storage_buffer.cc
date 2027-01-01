@@ -15,6 +15,7 @@
 
 #include "gpu_backend.hh"
 
+#include "GPU_context.hh"
 #include "GPU_storage_buffer.hh"
 #include "GPU_vertex_buffer.hh" /* For GPUUsageType. */
 
@@ -89,6 +90,22 @@ void GPU_storagebuf_usage_size_set(gpu::StorageBuf *ssbo, size_t usage_size)
 size_t GPU_storagebuf_usage_size_get(const gpu::StorageBuf *ssbo)
 {
   return ssbo->usage_size_get();
+}
+
+#ifdef WITH_VULKAN_BACKEND
+namespace gpu {
+bool vk_upload_triangle_runs(StorageBuf *, const uint4 *, const int2 *, int, int);
+}
+#endif
+bool GPU_upload_triangle_runs(
+    gpu::StorageBuf *dst, const uint4 *data, const int2 *runs, int length, int total)
+{
+#ifdef WITH_VULKAN_BACKEND
+  if (GPU_backend_get_type() == GPU_BACKEND_VULKAN) {
+    return gpu::vk_upload_triangle_runs(dst, data, runs, length, total);
+  }
+#endif
+  return false;
 }
 
 void GPU_storagebuf_update(gpu::StorageBuf *ssbo, const void *data)

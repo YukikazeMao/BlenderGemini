@@ -443,7 +443,7 @@ static void rna_def_light(BlenderRNA *brna)
   RNA_def_property_boolean_negative_sdna(prop, nullptr, "mode", LA_HWRT_USE_SHADOW_MAP);
   RNA_def_property_ui_text(prop,
                            "Allow Ray-Traced Shadow",
-                           "Allow EEVEE HWRT to replace shadow map visibility on opaque surfaces");
+                           "Allow EEVEE_RT to replace shadow map visibility on opaque surfaces");
   RNA_def_property_update(prop, 0, "rna_Light_draw_update");
 
   prop = RNA_def_property(srna, "hwrt_primary_sun", PROP_BOOLEAN, PROP_NONE);

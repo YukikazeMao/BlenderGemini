@@ -18,6 +18,8 @@
 
 #include "COM_closure_zone_operation.hh"
 #include "COM_context.hh"
+#include "GPU_texture.hh"
+#include "GPU_state.hh"
 #include "COM_domain.hh"
 #include "COM_group_node_operation.hh"
 #include "COM_implicit_input_operation.hh"
@@ -37,7 +39,26 @@
 #include "COM_utilities.hh"
 #include "COM_zone_tree_operation.hh"
 
+#include "BLI_path_utils.hh"
+#include "GPU_debug.hh"
+
 namespace blender::compositor {
+
+/* Queue timestamps require literal labels that outlive the evaluated node tree. */
+static void trace_compositor(Context &context, const char *id)
+{
+  if (BLI_getenv("EEVEE_PASS_TRACE") && context.use_gpu() &&
+      (!context.is_viewport() || BLI_getenv("EEVEE_VIEW_TRACE"))) {
+    const char *label = !id ? "Comp.Pixels" :
+                        STREQ(id, "CompositorNodeGlare") ? "Comp.Glare" :
+                        STREQ(id, "CompositorNodeBlur") ? "Comp.Blur" :
+                        STREQ(id, "CompositorNodeLevels") ? "Comp.Levels" :
+                        STREQ(id, "CompositorNodeLensdist") ? "Comp.Lens" :
+                        STREQ(id, "CompositorNodeImage") ? "Comp.Image" :
+                        "Comp.Other";
+    GPU_offline_mark(label, 0, context.get_frame_number(), 0, true);
+  }
+}
 
 NodeTreeEvaluator::NodeTreeEvaluator(Context &context,
                                      const Schedule &schedule,
@@ -181,6 +202,27 @@ NodeOperation *NodeTreeEvaluator::create_node_operation(const bNode &node)
   return node.typeinfo->get_compositor_operation(this->context(), node);
 }
 
+static bool is_viewport_meter(const Result &result)
+{
+  return !result.is_single_value() && result.type() == ResultType::Float &&
+         result.domain().data_size == int2(1) && result.precision() == ResultPrecision::Full &&
+         result.meta_data.fields.contains("__blender_compositor_viewport_meter_f32");
+}
+
+/* Preserve CPU single-value semantics at non-pixel consumers. Ordinary group
+ * forwarding shares the texture and its metadata until the final consumer. */
+static void resolve_meter(Result &result)
+{
+  GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+  float *value = static_cast<float *>(GPU_texture_read(result.gpu_texture(), GPU_DATA_FLOAT, 0));
+  const float scalar = *value;
+  MEM_delete(value);
+  result.free();
+  result.meta_data.fields.remove("__blender_compositor_viewport_meter_f32");
+  result.allocate_single_value();
+  result.set_single_value(scalar);
+}
+
 void NodeTreeEvaluator::evaluate_node(const bNode &node)
 {
   NodeOperation *operation = this->create_node_operation(node);
@@ -194,6 +236,7 @@ void NodeTreeEvaluator::evaluate_node(const bNode &node)
 
   operation->compute_results_reference_counts(this->schedule());
 
+  trace_compositor(this->context(), node.idname);
   operation->evaluate();
 }
 
@@ -233,6 +276,12 @@ void NodeTreeEvaluator::map_node_operation_inputs_to_their_results(const bNode &
     }
 
     Result &result = this->get_result_from_output_socket(*output);
+    if (is_viewport_meter(result) &&
+        (!(node.is_group() || node.is_group_output()) ||
+         get_node_socket_result_type(input) != ResultType::Float))
+    {
+      resolve_meter(result);
+    }
     operation->map_input_to_result(input->identifier, &result);
   }
 }
@@ -242,6 +291,35 @@ PixelOperation *NodeTreeEvaluator::create_pixel_operation()
   /* Use multi-function procedure to execute the pixel compile unit for CPU contexts or if the
    * compile unit is single value and would thus be more efficient to execute on the CPU. */
   const bool is_single_value = this->is_pixel_compile_unit_single_value();
+  if (is_single_value && context_.use_gpu() && context_.is_viewport()) {
+    Set<Result *> meters;
+    bool supported = pixel_compile_unit_.size() <= 6;
+    for (const bNode *node : pixel_compile_unit_) {
+      supported &= STREQ(node->idname, "ShaderNodeMath") ||
+                   (STREQ(node->idname, "ShaderNodeMapRange") &&
+                    node->output_sockets()[0]->is_available());
+      for (const bNodeSocket *input : node->input_sockets()) {
+        if (!is_socket_available(input) || schedule_.unneeded_inputs.contains(input)) {
+          continue;
+        }
+        const bNodeSocket *output = get_output_linked_to_input(*input);
+        if (output && !pixel_compile_unit_.contains(&output->owner_node())) {
+          Result &result = get_result_from_output_socket(*output);
+          if (is_viewport_meter(result)) {
+            meters.add(&result);
+          }
+        }
+      }
+    }
+    if (!meters.is_empty()) {
+      if (supported && meters.size() <= ShaderOperation::maximum_inputs_count) {
+        return new ShaderOperation(this->context(), *this, compute_context_);
+      }
+      for (Result *meter : meters) {
+        resolve_meter(*meter);
+      }
+    }
+  }
   if (!this->context().use_gpu() || is_single_value) {
     return new MultiFunctionProcedureOperation(
         this->context(), *this, is_single_value, compute_context_);
@@ -293,6 +371,7 @@ void NodeTreeEvaluator::evaluate_pixel_compile_unit()
 
   operation->compute_results_reference_counts(this->schedule());
 
+  trace_compositor(this->context(), nullptr);
   operation->evaluate();
 
   this->reset_pixel_compile_unit();
@@ -437,6 +516,41 @@ bool NodeTreeEvaluator::should_compile_pixel_compile_unit(const bNode &node)
     return true;
   }
 
+  /* Isolate only scalar branches rooted in an actual metering result.
+   * Do not move unrelated CPU math onto the GPU. */
+  if (is_pixel_compile_unit_single_value_ && context_.use_gpu() && context_.is_viewport()) {
+    auto meter_input = [&](const bNode &n, const bool internal) {
+      for (const bNodeSocket *input : n.input_sockets()) {
+        if (!is_socket_available(input) || schedule_.unneeded_inputs.contains(input)) {
+          continue;
+        }
+        const bNodeSocket *output = get_output_linked_to_input(*input);
+        if (!output) {
+          continue;
+        }
+        if (pixel_compile_unit_.contains(&output->owner_node())) {
+          if (internal) {
+            return true;
+          }
+          continue;
+        }
+        if (is_viewport_meter(get_result_from_output_socket(*output)))
+        {
+          return true;
+        }
+      }
+      return false;
+    };
+    const bool resident = meter_input(*pixel_compile_unit_[0], false);
+    if (resident != meter_input(node, resident) ||
+        (resident && (pixel_compile_unit_.size() >= 6 ||
+                      !(STREQ(node.idname, "ShaderNodeMath") ||
+                        STREQ(node.idname, "ShaderNodeMapRange")))))
+    {
+      return true;
+    }
+  }
+
   /* For non single value compile units, if the computed domain of the node doesn't matches the
    * domain of the pixel compile unit, then it can't be added to the pixel compile unit and the
    * pixel compile unit is considered complete and should be compiled. */
@@ -510,7 +624,7 @@ bool NodeTreeEvaluator::is_pixel_node_single_value(const bNode &node)
     }
 
     const Result &result = get_result_from_output_socket(*output);
-    if (!result.is_single_value()) {
+    if (!result.is_single_value() && !is_viewport_meter(result)) {
       return false;
     }
   }
@@ -575,7 +689,7 @@ Domain NodeTreeEvaluator::compute_pixel_node_domain(const bNode &node)
     const Result &result = get_result_from_output_socket(*output);
 
     /* A single value input can't be a domain input. */
-    if (result.is_single_value() || input_descriptor.expects_single_value) {
+    if (result.is_single_value() || is_viewport_meter(result) || input_descriptor.expects_single_value) {
       continue;
     }
 

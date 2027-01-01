@@ -53,6 +53,9 @@ class CompositorInputData {
 /* Execute compositor. */
 void RE_compositor_execute(render::CompositorInputData input_data);
 
+/* Release frame-dependent caches, keeping only precision-keyed programs. */
+void RE_compositor_release_frame(Render &render);
+
 /* Free compositor caches. */
 void RE_compositor_free(Render &render);
 

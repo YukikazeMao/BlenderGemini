@@ -61,6 +61,7 @@ enum [[host_shared]] LightFlag : uint32_t {
   /** Only used by the deferred HWRT shader. Keep VSM allocations for all other paths. */
   LIGHT_HWRT_SHADOW = 1u << 4u,
   LIGHT_HWRT_SOFT = 1u << 5u,
+  LIGHT_HWRT_WORLD = 1u << 6u,
 };
 
 #define LIGHT_STYLE_NONE 0
@@ -366,9 +367,11 @@ struct [[host_shared]] LightCullingData {
   uint tile_word_len;
   /** Is the view being processed by light culling flipped (true for light probe planes). */
   bool32_t view_is_flipped;
-  uint _pad0;
-  uint _pad1;
-  uint _pad2;
+  /** Offset of exact-only words, zero for the original culling layout. */
+  uint di_exact_offset;
+  /** Per-tile word offsets. Zero selects the original table. */
+  uint volume_offset;
+  uint depth_offset;
 };
 
 /** \} */

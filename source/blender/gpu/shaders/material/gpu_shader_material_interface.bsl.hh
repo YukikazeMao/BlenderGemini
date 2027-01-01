@@ -500,6 +500,16 @@ float3 node_ray_portal_sample_impl([[resource_table]] KernelGlobals & /*kg*/,
 
 /* Image Texture Node. */
 
+float2 derivative_axes_get([[resource_table]] KernelGlobals & /*kg*/)
+{
+  return float2(1.0f);
+}
+
+float2 texture_lod_axes_get([[resource_table]] KernelGlobals & /*kg*/)
+{
+  return float2(0.0f);
+}
+
 float texture_lod_bias_get([[resource_table]] KernelGlobals & /*kg*/)
 {
   return 0.0;

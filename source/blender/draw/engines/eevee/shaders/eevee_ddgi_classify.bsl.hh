@@ -39,77 +39,67 @@ void classify_main([[global_invocation_id]] const uint3 global_id,
   bool use_classification = (flags & DDGI_FLAG_CLASSIFICATION) != 0;
 
   int rays_per_probe = max(srt.ddgi_data.probe_counts_and_rays.w, 1);
-  int check_rays = (probe_meta.w > 0.5f) ? min(rays_per_probe, 32) : rays_per_probe;
-  float backface_threshold = srt.ddgi_data.params.w;
-
-  int backface_count = 0;
-  int near_backface_count = 0;
-  float closest_backface_dist = 1e6f;
-  float3 closest_backface_dir = float3(0.0f);
-  float closest_frontface_dist = 1e6f;
-  float3 closest_frontface_dir = float3(0.0f);
+  bool was_inactive = probe_meta.w > 0.5f;
+  int check_rays = was_inactive ? min(rays_per_probe, 32) : rays_per_probe;
   float min_spacing_world = max(srt.ddgi_data.intensity_and_bounce.w, 0.05f);
-  float trap_dist_threshold = min_spacing_world * 0.6f;
+  float trap_distance = min_spacing_world * 0.6f;
+  float clearance = min(0.15f, min_spacing_world * 0.25f);
+  int near_backfaces = 0;
+  float exit_distance = trap_distance;
+  float3 exit_direction = float3(0.0f);
+  float3 separation = float3(0.0f);
+  float front_weight = 0.0f;
 
+  /* A closest front hit changes identity on every rotation of the Fibonacci
+   * sphere. Accumulating that displacement performs an unbounded random walk
+   * across an animated surface. Use the vector moment of the whole clearance
+   * cone, so opposing surfaces cancel and grazing outliers have little weight. */
   for (int r = 0; r < check_rays; r++) {
     float hit_t = texelFetch(srt.ddgi_ray_hit_tx, int2(r, probe_idx), 0).w;
-    if (hit_t < 0.0f) {
-      backface_count++;
-      float actual_dist = -hit_t;
-      if (actual_dist < trap_dist_threshold) {
-        near_backface_count++;
-      }
-      if (actual_dist < closest_backface_dist) {
-        closest_backface_dist = actual_dist;
-        closest_backface_dir = ray_direction(r, rays_per_probe, srt.ddgi_data.random_rotation_quat);
+    if (hit_t < 0.0f && -hit_t < trap_distance) {
+      near_backfaces++;
+      if (-hit_t < exit_distance) {
+        exit_distance = -hit_t;
+        exit_direction = ray_direction(r, check_rays, srt.ddgi_data.random_rotation_quat);
       }
     }
-    else if (hit_t < closest_frontface_dist) {
-      closest_frontface_dist = hit_t;
-      closest_frontface_dir = ray_direction(r, rays_per_probe, srt.ddgi_data.random_rotation_quat);
+    else if (use_relocation && hit_t >= 0.0f && hit_t < clearance) {
+      float penetration = 1.0f - hit_t / clearance;
+      float w = penetration * penetration;
+      separation -= ray_direction(r, check_rays, srt.ddgi_data.random_rotation_quat) * w;
+      front_weight += w;
     }
   }
 
-  /* Treat a probe as trapped inside solid geometry when surrounded by close backfaces,
-   * or when backface ratio exceeds backface_threshold with close proximity. */
-  float backface_ratio = float(backface_count) / float(max(check_rays, 1));
-  float near_backface_ratio = float(near_backface_count) / float(max(check_rays, 1));
-  bool trapped_inside_solid = (near_backface_ratio > 0.85f) ||
-                              (backface_ratio > backface_threshold &&
-                               closest_backface_dist < trap_dist_threshold &&
-                               near_backface_ratio > backface_threshold);
-
+  float ratio = float(near_backfaces) / float(check_rays);
+  float threshold = srt.ddgi_data.params.w;
+  /* Do not chatter at the classification threshold as the sample set rotates. */
+  float band = min(0.0625f, threshold * 0.25f);
+  bool trapped = ratio > (was_inactive ? threshold - band : threshold + band);
   if (use_relocation) {
-    float3 spacing_local = float3(srt.ddgi_data.origin_and_spacing_x.w,
-                                  srt.ddgi_data.spacing_yz_and_bias.xy);
-    float3 max_offset = spacing_local * 0.45f;
-    float min_front_dist = min(0.15f, min_spacing_world * 0.25f);
-
-    float3 push_world = float3(0.0f);
-    if (trapped_inside_solid && closest_backface_dist < trap_dist_threshold) {
-      /* Inside solid geometry: push toward closest backface exit. */
-      push_world = closest_backface_dir * (closest_backface_dist + 0.05f);
+    float3 spacing = float3(srt.ddgi_data.origin_and_spacing_x.w,
+                            srt.ddgi_data.spacing_yz_and_bias.xy);
+    float3 limit = spacing * 0.45f;
+    float3 push = float3(0.0f);
+    if (trapped && ratio > 0.5f) {
+      /* Require a majority before following an exit through a back face.
+       * A nearby thin, two-sided sheet alone is not a reliable solid. */
+      push = exit_direction * min((exit_distance + 0.05f) * 0.2f, clearance);
     }
-    else if (closest_frontface_dist < min_front_dist) {
-      /* Too close to wall surface: gently nudge away. */
-      push_world = -closest_frontface_dir * (min_front_dist - closest_frontface_dist) * 0.25f;
+    else if (!trapped) {
+      float coverage = front_weight / float(check_rays);
+      float support = smoothstep(0.015625f, 0.125f, coverage);
+      push = separation * (0.05f * clearance * support / max(front_weight, 1e-6f));
     }
-
-    if (dot(push_world, push_world) > 1e-8f) {
-      float3 push_local = (srt.ddgi_data.world_to_volume * float4(push_world, 0.0f)).xyz;
-      float3 candidate = offset_local + push_local * 0.2f;
-      offset_local = clamp(candidate, -max_offset, max_offset);
+    if (dot(push, push) > 1e-8f) {
+      float3 step_local = (srt.ddgi_data.world_to_volume * float4(push, 0.0f)).xyz;
+      offset_local = clamp(offset_local + step_local, -limit, limit);
     }
   }
   else {
     offset_local = float3(0.0f);
   }
-
-  float inactive = 0.0f;
-  if (use_classification) {
-    inactive = trapped_inside_solid ? 1.0f : 0.0f;
-  }
-
+  float inactive = (use_classification && trapped) ? 1.0f : 0.0f;
   imageStore(srt.ddgi_probe_data_img, meta_texel, float4(offset_local, inactive));
 }
 

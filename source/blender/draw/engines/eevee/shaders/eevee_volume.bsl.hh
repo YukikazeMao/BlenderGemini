@@ -10,6 +10,7 @@
 #include "eevee_colorspace_lib.bsl.hh"
 #include "eevee_hiz.bsl.hh"
 #include "eevee_light_eval.bsl.hh" /* IWYU pragma: export */
+#include "eevee_hwrt_shadow_lib.bsl.hh"
 #include "eevee_light_lib.bsl.hh"
 #include "eevee_light_shared.hh"
 #include "eevee_light_blocker_lib.bsl.hh"
@@ -108,6 +109,7 @@ float3 volume_shadow(const Uniform &uni,
 
 struct ScatterConstants {
   [[compilation_constant]] const bool use_volume_light;
+  [[compilation_constant]] const bool use_volume_hwrt;
 };
 
 struct Scatter {
@@ -117,13 +119,14 @@ struct Scatter {
   [[resource_table]] draw::View views_;
   [[resource_table]] LightRenderData light_data;
   [[resource_table]] ShadowRenderData shadow_data;
+  [[resource_table, condition(use_volume_hwrt)]] hwrt::ShadowQuery query;
   [[resource_table]] LightprobeVolumeRenderData lightprobe_volume_data;
   [[resource_table]] eevee::light::LightBlockerVolumeResources light_blocker_data;
 
   [[sampler(0)]] sampler3D scattering_history_tx;
   [[sampler(1)]] sampler3D extinction_history_tx;
   /* Alias of UnifiedVolumeProperties::in_extinction_img but as a sampler. */
-  [[sampler(9), condition(use_volume_light)]] sampler3D extinction_tx;
+  [[sampler(10), condition(use_volume_light)]] sampler3D extinction_tx;
   [[sampler(LIGHT_COOKIE_TEX_SLOT)]] sampler2DArray cookie_tx;
 
   [[image(5, write, UFLOAT_11_11_10)]] image3D out_scattering_img;
@@ -150,13 +153,15 @@ struct LightEvalCtx {
   float3 V;
   float anisotropy;
 
+  float3 noise;
+
   float3 light_eval_single(Scatter &srt, LightData light, const bool is_directional)
   {
     ShadowRenderData &srd = srt.shadow_data;
     const Uniform &uni = srt.uniforms;
     const draw::View &views = srt.views_;
 
-    /* TODO(fclem): Own light list for volume without lights that have 0 volume influence. */
+    /* Directional lights and the unified fallback still need this check. */
     if (eevee::light::power_get(light, LIGHT_VOLUME) == 0.0f) {
       return float3(0);
     }
@@ -190,7 +195,26 @@ struct LightEvalCtx {
     }
 
     float visibility = attenuation;
-    if (light.tilemap_index != LIGHT_NO_SHADOW) {
+    float surface = -1.0f;
+    if (srt.constants.use_volume_hwrt) [[static_branch]] {
+      if ((light.flags & LIGHT_HWRT_SHADOW) != 0) {
+        LightVector target = LightVector::get(light, is_directional, P);
+        float3 u = fract(noise + float((uint(light.flags) >> 16u) & 255u) *
+                                   float3(0.56984029f, 0.75487767f, 0.41f));
+        if ((light.flags & LIGHT_HWRT_SOFT) != 0) {
+          surface = srt.query.emitter(light, is_directional, P, float3(0.0f),
+                                      target, u.xy, u.z, false).x;
+        }
+        else {
+          surface = srt.query.ray_visibility(P, float3(0.0f), target.L, target.dist,
+                                             is_directional, u.z, uint(light.flags) >> 24u);
+        }
+      }
+    }
+    if (surface >= 0.0f) {
+      visibility *= surface;
+    }
+    else if (light.tilemap_index != LIGHT_NO_SHADOW) {
       float delta = srd.shadow_sample(is_directional, light, P);
       if (delta > 0.0f) {
         return float3(0);
@@ -221,7 +245,8 @@ struct LightEvalCtx {
     float3 Li = volume_light(light, is_directional, lv) * style_col * visibility;
 
     if (srt.constants.use_volume_light) [[static_branch]] {
-      if (light.tilemap_index != LIGHT_NO_SHADOW) {
+      /* Radiometric extinction stays independent of the surface occlusion source. */
+      if (light.tilemap_index != LIGHT_NO_SHADOW || surface >= 0.0f) {
         float3 vshadow = volume_shadow(uni, views.get(0), light, is_directional, P, lv, srt.extinction_tx);
         if (vol_contrast > 1e-4f) {
           vshadow = pow(saturate(vshadow), float3(1.0f + vol_contrast * 0.75f));
@@ -248,7 +273,7 @@ struct LightEvalCtx {
 
 namespace eevee::light {
 template void foreach_visible<volume::LightEvalCtx, volume::Scatter>(
-    const LightRenderData &, float2, float, volume::LightEvalCtx &, volume::Scatter &);
+    const LightRenderData &, float2, float, uint, volume::LightEvalCtx &, volume::Scatter &);
 }
 
 namespace eevee::volume {
@@ -264,6 +289,16 @@ void scatter_main([[resource_table]] Scatter &srt,
                   [[global_invocation_id]] const uint3 global_id)
 {
   int3 froxel = int3(global_id);
+  /* Exchange the low Z bit with bit 2 of X in pairs of workgroups.
+   * The unpaired tail keeps its original coordinates. */
+  if (srt.constants.use_volume_light) [[static_branch]] {
+    if (srt.light_data.light_cull_buf.depth_offset != 0u &&
+        (froxel.x | 7) < uni.uniform_buf.volumes.tex_size.x)
+    {
+      froxel.x = (int(global_id.x) & ~4) | ((int(global_id.z) & 1) << 2);
+      froxel.z = (int(global_id.z) & ~1) | ((int(global_id.x) >> 2) & 1);
+    }
+  }
 
   if (any(greaterThanEqual(froxel, uni.uniform_buf.volumes.tex_size))) {
     return;
@@ -277,8 +312,18 @@ void scatter_main([[resource_table]] Scatter &srt,
 
   float3 s_scattering = imageLoadFast(props.in_scattering_img, froxel).rgb;
 
+  if ((uni.uniform_buf.volumes.validate_history & 2) != 0 && is_zero(s_scattering) &&
+      is_zero(scattering) && is_zero(extinction))
+  {
+    /* The new medium is exactly empty. Reject stale volume lighting at the
+     * old location instead of carrying it into an uncovered voxel. */
+    imageStoreFast(srt.out_scattering_img, froxel, float4(0.0f));
+    imageStoreFast(srt.out_extinction_img, froxel, float4(0.0f));
+    return;
+  }
+
   float offset = sampling.rng_1D_get(SAMPLING_VOLUME_W);
-  float jitter = volume_froxel_jitter(froxel.xy, offset);
+  float jitter = volume_froxel_jitter(uni, froxel.xy, offset);
   float3 uvw = (float3(froxel) + float3(0.5f, 0.5f, 0.5f - jitter)) *
                uni.uniform_buf.volumes.inv_tex_size;
   float3 vP = volume_jitter_to_view(uni, view, uvw);
@@ -300,17 +345,24 @@ void scatter_main([[resource_table]] Scatter &srt,
           .P = P,
           .V = V,
           .anisotropy = s_anisotropy,
+          .noise = fract(sampling.rng_3D_get(SAMPLING_SHADOW_U) +
+                         float3(froxel) * 0.618034f + float3(froxel.yzx) * 0.414214f),
       };
 
       float2 pixel = ((float2(froxel.xy) + 0.5f) * uni.uniform_buf.volumes.inv_tex_size.xy) *
                      uni.uniform_buf.volumes.main_view_extent;
 
-      light::foreach_visible(srt.light_data, pixel, vP.z, ctx, srt);
+      light::foreach_visible(srt.light_data, pixel, vP.z, srt.light_data.light_cull_buf.volume_offset, ctx, srt);
       direct_radiance = ctx.radiance;
     }
   }
 
-  float3 indirect_radiance = srt.volume_lightprobe_eval(sampling, P, V, s_anisotropy).xyz;
+  /* With zero scattering, emission and extinction still participate in
+   * reprojection and integration. The probe contribution is identically zero. */
+  float3 indirect_radiance = float3(0.0f);
+  if (!is_zero(s_scattering)) {
+    indirect_radiance = srt.volume_lightprobe_eval(sampling, P, V, s_anisotropy).xyz;
+  }
 
   direct_radiance *= s_scattering;
   indirect_radiance *= s_scattering;
@@ -331,8 +383,30 @@ void scatter_main([[resource_table]] Scatter &srt,
     if (uvw_history.x != -1.0f) {
       float3 scattering_history = texture(srt.scattering_history_tx, uvw_history).rgb;
       float3 extinction_history = texture(srt.extinction_history_tx, uvw_history).rgb;
-      scattering = mix(scattering, scattering_history, uni.uniform_buf.volumes.history_opacity);
-      extinction = mix(extinction, extinction_history, uni.uniform_buf.volumes.history_opacity);
+      float reuse = uni.uniform_buf.volumes.history_opacity;
+      float light_reuse = reuse;
+      if ((uni.uniform_buf.volumes.validate_history & 1) != 0) {
+        /* Moving media invalidate both terms. A flash in stationary fog
+         * invalidates only in-scattering. Test RGB to catch isoluminant cuts.
+         * Froxel boundaries have incomplete trilinear history support. */
+        float3 border = min(uvw_history, float3(1.0f) - uvw_history) *
+                        float3(uni.uniform_buf.volumes.tex_size);
+        float medium_error = reduce_max(abs(extinction - extinction_history)) /
+                             max(1e-5f, reduce_max(max(extinction, extinction_history)));
+        float light_error = reduce_max(abs(scattering - scattering_history)) /
+                            max(1e-5f, reduce_max(max(scattering, scattering_history)));
+        reuse *= saturate(2.0f * reduce_min(border)) *
+                 (1.0f - smoothstep(0.08f, 0.55f, medium_error));
+        light_reuse = reuse * (1.0f - smoothstep(0.24f, 0.82f, light_error));
+        if (any(isnan(scattering_history)) || any(isinf(scattering_history)) ||
+            any(isnan(extinction_history)) || any(isinf(extinction_history))) {
+          reuse = light_reuse = 0.0f;
+          scattering_history = scattering;
+          extinction_history = extinction;
+        }
+      }
+      scattering = mix(scattering, scattering_history, light_reuse);
+      extinction = mix(extinction, extinction_history, reuse);
     }
   }
 
@@ -396,7 +470,9 @@ void integration_main([[resource_table]] Integrate &srt,
     prev_ray_len = view_cell.z;
   }
 
-  for (int i = 0; i <= uni.uniform_buf.volumes.tex_size.z; i++) {
+  bool sparse_medium = (uni.uniform_buf.volumes.validate_history & 2) != 0;
+  /* All three textures have exactly tex_size.z slices. */
+  for (int i = 0; i < uni.uniform_buf.volumes.tex_size.z; i++) {
     int3 froxel = int3(texel, i);
 
     float3 froxel_scattering = texelFetch(srt.in_scattering_tx, froxel, 0).rgb;
@@ -418,7 +494,17 @@ void integration_main([[resource_table]] Integrate &srt,
       step_len = abs(ray_len - prev_ray_len);
       prev_ray_len = ray_len;
     }
-    float3 froxel_transmittance = exp(-extinction * step_len);
+    if (sparse_medium && ((is_zero(extinction) && is_zero(froxel_scattering)) ||
+                          is_zero(transmittance)))
+    {
+      /* Sampling at any depth must remain valid for transparent objects.
+       * Advance the depth above even when the current slice is empty. */
+      imageStoreFast(srt.out_scattering_img, froxel, float4(scattering, 1.0f));
+      imageStoreFast(srt.out_transmittance_img, froxel, float4(transmittance, 1.0f));
+      continue;
+    }
+    float3 optical_depth = extinction * step_len;
+    float3 froxel_transmittance = exp(-optical_depth);
     /* NOTE: Original calculation carries precision issues when compiling for AMD GPUs
      * and running Metal. This version of the equation retains precision well for all
      * macOS HW configurations.
@@ -433,6 +519,14 @@ void integration_main([[resource_table]] Integrate &srt,
      * `froxel_step_opacity` as `extinction` approaches zero which is simply `step_len`. */
     bool3 is_invalid_extinction = equal(extinction, float3(0.0f));
     froxel_step_opacity = mix(froxel_step_opacity, float3(step_len), is_invalid_extinction);
+    if (sparse_medium) {
+      /* Avoid cancellation when 1 - exp(-tau) rounds to zero. Use an
+       * independent expansion for each wavelength, including pure emission. */
+      float3 x = min(optical_depth, float3(0.01f));
+      float3 limit = step_len * (1.0f + x * (-0.5f + x * (1.0f / 6.0f - x / 24.0f)));
+      froxel_step_opacity = mix(froxel_step_opacity, limit,
+                                lessThan(optical_depth, float3(0.01f)));
+    }
 
     /* Integrate along the current step segment. */
     froxel_scattering = froxel_scattering * froxel_step_opacity;
@@ -483,13 +577,17 @@ void resolve_frag([[resource_table]] const Uniform &uni,
 }
 
 PipelineCompute scatter(scatter_main,
-                        ScatterConstants{.use_volume_light = false},
+                        ScatterConstants{.use_volume_light = false, .use_volume_hwrt = false},
                         LightEvalConstants{.light_closure_count_reflect = 1,
                                            .light_closure_count_transmit = 1});
 PipelineCompute scatter_with_lights(scatter_main,
-                                    ScatterConstants{.use_volume_light = true},
+                                    ScatterConstants{.use_volume_light = true, .use_volume_hwrt = false},
                                     LightEvalConstants{.light_closure_count_reflect = 1,
                                                        .light_closure_count_transmit = 1});
+PipelineCompute scatter_hwrt(scatter_main,
+                             ScatterConstants{.use_volume_light = true, .use_volume_hwrt = true},
+                             LightEvalConstants{.light_closure_count_reflect = 1,
+                                                .light_closure_count_transmit = 1});
 PipelineCompute integration(integration_main,
                             LightEvalConstants{.light_closure_count_reflect = 1,
                                                .light_closure_count_transmit = 1});

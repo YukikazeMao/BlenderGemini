@@ -35,6 +35,7 @@ struct PipelineConstants {
   [[compilation_constant]] bool is_capture_pipe;
   [[compilation_constant]] bool is_occupancy_pipe;
   [[compilation_constant]] bool use_forward_lighting;
+  [[compilation_constant]] bool use_hwrt_fragment;
   [[compilation_constant]] bool use_multi_viewport;
   [[compilation_constant]] bool use_barycentric;
   [[compilation_constant]] int closure_bin_count;

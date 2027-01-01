@@ -26,6 +26,9 @@
 namespace blender {
 
 struct Camera;
+namespace gpu {
+struct PipelineWarmupBatch;
+}
 
 namespace eevee {
 
@@ -240,6 +243,11 @@ class ForwardPipeline {
 
  public:
   ForwardPipeline(Instance &inst) : inst_(inst) {}
+  bool has_receivers() const
+  {
+    return has_opaque_ || has_transparent_;
+  }
+
 
   void sync();
   void end_sync();
@@ -395,7 +403,21 @@ class DeferredLayer : DeferredLayerBase {
   Texture tile_mask_tx_ = {"tile_mask_tx_"};
 
   RayTraceResult indirect_result_;
+  bool raster_held_ = false;
+  Texture raster_sss_input_;
+  TextureFromPool di_result_ = {"HWRT.DI.Result"};
+  gpu::Texture *penumbra_tx_ = nullptr;
+  int di_neighbors_ = 0;
+  bool di_temporal_ = false;
+  bool di_separate_ = false;
+  /* Once per light type, closure count and transmission flag, including material resync. */
+  uint32_t warmed_light_variants_ = 0;
+  bool di_bound_ = false;
   bool use_hwrt_gi_ = false;
+  bool hwrt_transmit_ = false;
+  bool hwrt_amend_ = false;
+  bool needs_amend_ = false;
+
   gpu::Texture *hwrt_gi_result_ = nullptr;
 
   bool use_split_radiance_ = true;
@@ -406,6 +428,14 @@ class DeferredLayer : DeferredLayerBase {
   bool use_screen_reflection_ = false;
 
  public:
+  void release_raster_rays()
+  {
+    if (raster_held_) {
+      indirect_result_.release();
+      raster_held_ = false;
+    }
+  }
+
   DeferredLayer(Instance &inst) : DeferredLayerBase(inst), inst_(inst)
   {
     float4 data(0.0f);
@@ -416,7 +446,10 @@ class DeferredLayer : DeferredLayerBase {
   }
 
   void begin_sync();
-  void end_sync(bool is_first_pass, bool is_last_pass, bool next_layer_has_transmission);
+  void end_sync(bool is_first_pass,
+                bool is_last_pass,
+                bool next_layer_has_transmission,
+                gpu::PipelineWarmupBatch &warmup);
 
   PassMain::Sub *prepass_add(blender::Material *blender_mat,
                              GPUMaterial *gpumat,
@@ -469,6 +502,14 @@ class DeferredPipeline {
  public:
   DeferredPipeline(Instance &inst)
       : opaque_layer_(inst), refraction_layer_(inst), volumetric_layer_(inst) {};
+
+  bool can_group_surfaces() const
+  {
+    return refraction_layer_.is_empty() && !opaque_layer_.is_empty() &&
+           !(closure_bits_get() & (CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT | CLOSURE_SHADER_TO_RGBA));
+  }
+  void release_raster_rays() { opaque_layer_.release_raster_rays(); }
+
 
   void begin_sync();
   void end_sync();

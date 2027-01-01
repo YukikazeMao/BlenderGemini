@@ -21,6 +21,7 @@ struct VKDispatchData {
   uint32_t group_count_x;
   uint32_t group_count_y;
   uint32_t group_count_z;
+  const char *profile_label;
 };
 
 /**
@@ -75,7 +76,13 @@ class VKDispatchNode : public VKNodeInfo<VKNodeType::DISPATCH,
                                     r_bound_pipelines.compute,
                                     VK_PIPELINE_BIND_POINT_COMPUTE,
                                     VK_SHADER_STAGE_COMPUTE_BIT);
+    if (data.profile_label) {
+      command_buffer.profile_begin(data.profile_label);
+    }
     command_buffer.dispatch(data.group_count_x, data.group_count_y, data.group_count_z);
+    if (data.profile_label) {
+      command_buffer.profile_end();
+    }
   }
 };
 }  // namespace blender::gpu::render_graph
